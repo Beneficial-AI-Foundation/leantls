@@ -29,7 +29,7 @@ ships with Lean.
 ```sh
 curl https://elan.lean-lang.org/elan-init.sh -sSf | sh     # if you don't have elan yet
 git clone https://github.com/Beneficial-AI-Foundation/leantls
-cd leantls
+cd leantls/SRC/LEAN            # the Lake project
 lake build                     # checks every proof and spec (a few minutes)
 lake build tlsget lbrowse      # builds the two binaries
 mkdir -p ~/.local/bin && cp .lake/build/bin/lbrowse .lake/build/bin/tlsget ~/.local/bin/   # ~/.local/bin must be on PATH
@@ -96,12 +96,14 @@ Add the dependency to your `lakefile.toml`:
 name = "leantls"
 git = "https://github.com/Beneficial-AI-Foundation/leantls"
 rev = "main"
+subDir = "SRC/LEAN"
 ```
 
-Then:
+The Lake project lives in `SRC/LEAN`, and the library's modules are `CODE.LeanTLS.*` (for example
+`CODE.LeanTLS.Client`, `CODE.LeanTLS.Server`); the namespaces are unchanged (`LeanTLS.*`). Then:
 
 ```lean
-import LeanTLS.Client
+import CODE.LeanTLS.Client
 
 def main : IO Unit := do
   let trust ← LeanTLS.TrustStore.load            -- load the system roots once, reuse them
@@ -125,7 +127,7 @@ signature is invalid. The pure building blocks can also be used on their own: `S
 `recv`/`send`), so the caller keeps control of sockets and timeouts:
 
 ```lean
-import LeanTLS.Server
+import CODE.LeanTLS.Server
 open LeanTLS Server
 
 -- once, at startup
@@ -147,11 +149,24 @@ nonces) or RSA keys (`rsa_pss_rsae_sha256`), from PEM (`PRIVATE KEY`, `EC PRIVAT
 certificate. The callback receives the SNI name, so different names can get different
 certificates.
 
+## Repository layout
+
+| Path | Contents |
+|---|---|
+| `SRC/LEAN/CODE/` | the implementation: `LeanTLS/` (the library), `LeanBrowse/` (the browser), `TlsGet.lean` and `LBrowse.lean` (the two programs) |
+| `SRC/LEAN/SPEC/` | the specs: every guarantee as a named statement with a plain-English description (`SPECS_FOR_HUMANS/` by category, `SECONDARY_SPECS/` for the ones other proofs use), the data the known-answer specs are stated about (`Data/`), and the spec dependency graph (`DEPENDENCIES.md`) |
+| `SRC/LEAN/PROOF/` | the proofs: lemmas about each code module (`Lemmas/`), the known-answer checks (`Vectors/`), and one theorem per spec (`Specs/`) |
+| `SRC/TOOLS/SpecGraph.lean` | regenerates the spec dependency graph |
+| `SRC/packaging/` | the release build scripts VeriLib runs (`veriapps-build.toml`) |
+| `specs.csv` | the user-facing specs in plain English |
+
+See `AGENTS.md` for the conventions.
+
 ## What's implemented
 
 | Layer | Module | Notes |
 |---|---|---|
-| SHA-256, HMAC, HKDF | `LeanTLS/SHA256.lean`, `HKDF.lean` | FIPS 180-4, RFC 2104, RFC 5869 |
+| SHA-256, HMAC, HKDF | `SRC/LEAN/CODE/LeanTLS/SHA256.lean`, `HKDF.lean` | FIPS 180-4, RFC 2104, RFC 5869 |
 | SHA-384, SHA-512 | `SHA512.lean` | FIPS 180-4 |
 | ChaCha20, Poly1305, AEAD | `ChaCha20.lean`, `Poly1305.lean`, `AEAD.lean` | RFC 8439; Poly1305 runs a 26-bit-limb version proved equal to the spec (`macFast_eq`, compiled in via `@[csimp]`) |
 | X25519 | `X25519.lean` | RFC 7748, Montgomery ladder over `Nat` (GMP) |
@@ -190,6 +205,8 @@ Python's `ssl` and Go's `crypto/tls`.
 
 ## What's proved
 
+The plain-English list is `specs.csv`; each line names the Lean theorem that proves it. In Lean:
+
 **For all inputs:**
 
 - `AEAD.openMsg_sealMsg`: decrypting a sealed message returns the original.
@@ -212,24 +229,28 @@ Python's `ssl` and Go's `crypto/tls`.
 
 These theorems rely only on Lean's standard axioms (`propext`, `Classical.choice`, `Quot.sound`).
 
-**Specs, known-answer cases as theorems:**
+**Specs, known-answer cases as theorems** (in `SRC/LEAN/PROOF/LeanTLSProofs/Vectors/`). Those in
+`Kernel.lean`, `Native.lean` and `Server.lean`, the X25519 part of `RFC8448.lean`, the base points and
+the dates are checked by the Lean kernel (`decide +kernel`) and are specs in `specs.csv`. The others
+use `native_decide`, which also trusts Lean's compiler (`#print axioms` shows `Lean.ofReduceBool`), so
+they are tests, not specs:
 
-- `LeanTLS/Spec/Kernel.lean`: SHA-256, HMAC, ChaCha20, Poly1305 and X25519 vectors (FIPS, RFC 4231,
+- `Kernel.lean`: SHA-256, HMAC, ChaCha20, Poly1305 and X25519 vectors (FIPS, RFC 4231,
   RFC 8439, RFC 7748). These are checked by the Lean **kernel** (`decide +kernel`), so the compiler
   is not trusted.
-- `LeanTLS/Spec/Native.lean`: long-key HMAC, HKDF, the full RFC 8439 AEAD vector and a tamper check.
-- `LeanTLS/Spec/RFC8448.lean`: the RFC 8448 §3 handshake trace. It covers the shared secret,
+- `Native.lean`: long-key HMAC, HKDF, the full RFC 8439 AEAD vector and a tamper check.
+- `RFC8448.lean`: the RFC 8448 §3 handshake trace. It covers the shared secret,
   handshake and master secrets, traffic keys, both Finished MACs, application secrets, and message
   parsing.
-- `LeanTLS/Spec/Signatures.lean`:
+- `Signatures.lean`:
   - The P-256/P-384 base points are on their curves (kernel-checked) and have order `n`.
   - ECDSA and RSA signatures made by OpenSSL verify, and tampered ones do not.
-- `LeanTLS/Spec/X509.lean`:
+- `X509.lean`:
   - example.com's real chain validates at a fixed date. It fails for a wrong host, for a wildcard
     used across two labels, after expiry, without roots, and with one flipped signature bit.
   - RFC 8448's CertificateVerify verifies.
   - RFC 6125 hostname cases and P-256 key agreement.
-- `LeanTLS/Spec/Server.lean` (kernel-checked):
+- `Server.lean`:
   - The RFC 6979 §A.2.5 vector for ECDSA P-256 / SHA-256: the deterministic nonce and the
     signature `(r, s)`; the DER encoding parses back.
   - For all ClientHellos (`negotiate_accept`): the server accepts only TLS 1.3, ChaCha20-Poly1305,
@@ -238,16 +259,13 @@ These theorems rely only on Lean's standard axioms (`propext`, `Classical.choice
   - The client's ClientHello parses with the server's parser, and the server's ServerHello with
     the client's.
   - For all PEM inputs (`identity_ofPem_matches`): a loaded certificate/key pair belongs together.
-- `LeanBrowse/Spec/Examples.lean`: URL resolution, chunked decoding, HTTP response parsing and
+- `Examples.lean`: URL resolution, chunked decoding, HTTP response parsing and
   HTML rendering.
 
-Specs marked `native_decide` also trust Lean's compiler, and `#print axioms` shows this. They were
-too heavy for the kernel on a 3 GB build machine, or they work on `String`s, which the kernel
-does not evaluate.
 
 ### Remote proof checking
 
-`vd.sh` and `build-local.sh` split the work between two machines. A remote Linux box (host alias
+`SRC/LEAN/vd.sh` and `SRC/LEAN/build-local.sh` (run from `SRC/LEAN`) split the work between two machines. A remote Linux box (host alias
 `VD`) checks the proofs and generates C. `leanc` then compiles that C on your machine:
 
 ```sh
