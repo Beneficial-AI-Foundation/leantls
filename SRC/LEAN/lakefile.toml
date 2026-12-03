@@ -1,0 +1,38 @@
+name = "leantls"
+version = "0.2.0"
+# Libraries only: tools that analyse the default targets (VeriLib's probe-lean) load them into one
+# environment, and the two executables both define `main`. Build binaries with
+# `lake build tlsget lbrowse`.
+defaultTargets = ["CODE", "SPEC", "PROOF"]
+
+# Three layers (see AGENTS.md):
+#   CODE  — the implementation: LeanTLS (the TLS 1.3 library) and LeanBrowse (the browser, which
+#           uses only LeanTLS's public API). Imports neither SPEC nor PROOF.
+#   SPEC  — the spec statements and the data they are stated about. Imports CODE only.
+#   PROOF — the proofs of the specs, and the lemmas they need.
+# `lake build` checks every proof.
+
+[[lean_lib]]
+name = "CODE"
+roots = ["CODE.LeanTLS", "CODE.LeanBrowse"]
+globs = ["CODE.LeanTLS", "CODE.LeanTLS.+", "CODE.LeanBrowse", "CODE.LeanBrowse.+"]
+
+[[lean_lib]]
+name = "SPEC"
+roots = ["SPEC.LeanTLSSpec"]
+globs = ["SPEC.+"]
+
+[[lean_lib]]
+name = "PROOF"
+roots = ["PROOF.LeanTLSProofs"]
+globs = ["PROOF.+"]
+
+# HTTPS GET over LeanTLS: tlsget [--insecure] HOST [PATH] [PORT]
+[[lean_exe]]
+name = "tlsget"
+root = "CODE.TlsGet"
+
+# Terminal web browser: lbrowse [--dump] [--insecure] [URL]
+[[lean_exe]]
+name = "lbrowse"
+root = "CODE.LBrowse"
