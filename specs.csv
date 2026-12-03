@@ -1,0 +1,44 @@
+Folder,Topic,Specification description,Lean name
+Security,,,
+,Encryption,,
+,,"Whenever decryption accepts a message, the message was at least 16 bytes long and its last 16 bytes (the authentication tag) matched the tag computed from the rest of the message with the same key, nonce and associated data. A message whose tag does not match is never accepted.",LeanTLSProofs.openMsg_some_tag
+,Certificates,,
+,,A wildcard certificate name such as *.example.com never matches the bare parent name example.com.,LeanTLSProofs.matchLabels_wild_not_parent
+,,"A wildcard on a top-level domain alone, such as *.com, matches no site name at all.",LeanTLSProofs.matchLabels_wild_tld
+,Untrusted input,,
+,,"When the certificate reader finds an element in received data, the element starts where it was asked to look, its contents come after its header, and it ends inside the received data: it never points past the end of what arrived.",LeanTLSProofs.tlv_bounds
+,Server handshake,,
+,,"When the server accepts a connection, the client offered TLS 1.3, the ChaCha20-Poly1305 cipher and the signature method of the server's certificate, and the key the server uses is one the client sent, of the right size: a 32-byte X25519 key or a 65-byte P-256 point.",LeanTLSProofs.negotiate_accept
+,,"A client that does not offer TLS 1.3 is refused with the ""protocol version"" alert: the server never falls back to an older TLS version.",LeanTLSProofs.negotiate_tls13_only
+,,"When the server loads a certificate file and a private key file successfully, the first certificate can be read and the private key belongs to it. A key that does not match its certificate is never loaded.",LeanTLSProofs.identity_ofPem_matches
+,Browser links,,
+,,"After the browser tidies up a link's path, no "".."" (go up one folder) part is left, as long as there was none in the part already tidied. So a link can never climb above the top folder of a website.",LeanTLSProofs.removeDots_no_dotdot
+,,"After the browser tidies up a link's path, no ""."" (this folder) part is left, as long as there was none in the part already tidied.",LeanTLSProofs.removeDots_no_dot
+Privacy,,,
+Stability,,,
+Correctness,,,
+,Encryption,,
+,,"The fast Poly1305 message-authentication code that the program actually runs gives exactly the same result as the textbook definition from RFC 8439, for every key and message.",LeanTLSProofs.macFast_eq
+,Records,,
+,,"A protected TLS record, split into its 5-byte header and its body and opened with the same key, IV and sequence number, gives back exactly the original content and content type (any type except 0, which TLS reserves).",LeanTLSProofs.openRecord_sealRecord
+,,"The client's opening message (ClientHello), if its body is shorter than 16 MiB, is read back as a handshake message of type 1 with exactly that body, leaving the bytes after it untouched.",LeanTLSProofs.parseHs_clientHello
+,Byte encoding,,
+,,Writing a number below 65536 as two bytes and reading them back gives the same number.,LeanTLSProofs.rd16_be16
+,Sizes,,
+,,"The encryption key derived for a connection has exactly the requested length, and its IV is always 12 bytes.",LeanTLSProofs.trafficKeys_sizes
+,,"Before hashing, SHA-256 pads every message to a whole number of 64-byte blocks, and SHA-384/SHA-512 to a whole number of 128-byte blocks.",LeanTLSProofs.hash_padding_blocks
+,,"Every X25519 private key is adjusted (""clamped"") as RFC 7748 requires: the result is a multiple of 8, at least 2^254 and below 2^255.",LeanTLSProofs.x25519_clamp
+,,"The X25519 key-agreement computation always returns a number smaller than the prime 2^255 - 19, as the standard requires.",LeanTLSProofs.ladder_lt
+,Browser,,
+,,"A web page sent in pieces (""chunked"" transfer coding, RFC 9112) is put back together exactly: decoding the pieces gives the original bytes, provided no piece is empty.",LeanTLSProofs.decode_encode
+,Known answers,,
+,,"SHA-256 gives the published answers for the official test messages of FIPS 180-4: the empty message, ""abc"", and a 56-byte message that needs two blocks.",LeanTLSProofs.sha256_known_answers
+,,HMAC-SHA256 and HKDF give the published answers of the official test cases: RFC 4231 cases 2 and 6 (the second with a key longer than one block) and RFC 5869 case 1.,LeanTLSProofs.hmac_hkdf_known_answers
+,,"ChaCha20, Poly1305 and their combination give the published answers of RFC 8439 (the block function, the authentication tag and the encrypted sample text), and changing one bit of that encrypted text makes decryption refuse it.",LeanTLSProofs.chacha20_poly1305_known_answers
+,,"X25519 key agreement gives the published answers of RFC 7748: the first test vector and Alice's and Bob's public keys, and both sides compute the same shared secret.",LeanTLSProofs.x25519_known_answers
+,,The key exchange of the example TLS 1.3 handshake published in RFC 8448 (section 3) gives exactly the published values: both X25519 public keys and the shared secret.,LeanTLSProofs.rfc8448_key_exchange
+,,"The server's ECDSA P-256 signatures give the published answer of RFC 6979 (A.2.5, message ""sample""): the same secret per-signature number and the same signature, and the encoded signature reads back to the same two numbers.",LeanTLSProofs.ecdsa_rfc6979_known_answers
+,,The built-in base points of the P-256 and P-384 curves lie on their curves.,LeanTLSProofs.curve_known_answers
+,,"Certificate dates are turned into day numbers correctly in the checked cases: 1 January 1970 is day 0, 1 March 2000 is day 11017, and 2024 has a 29 February.",LeanTLSProofs.date_known_answers
+,Handshake messages,,
+,,"In a worked example, the server reads the client's opening message (ClientHello) and finds TLS 1.3, ChaCha20-Poly1305, the X25519 key, both key-exchange groups, HTTP/1.1 and the session id; and the client reads the server's reply (ServerHello) and finds TLS 1.3, ChaCha20-Poly1305 and the server's key.",LeanTLSProofs.handshake_messages_roundtrip
