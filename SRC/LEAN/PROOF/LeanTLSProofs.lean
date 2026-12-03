@@ -28,3 +28,15 @@ import PROOF.LeanTLSProofs.Vectors.RFC8448
 import PROOF.LeanTLSProofs.Vectors.Server
 import PROOF.LeanTLSProofs.Vectors.Signatures
 import PROOF.LeanTLSProofs.Vectors.X509
+import PROOF.LeanTLSProofs.Specs.Correctness.Browser
+import PROOF.LeanTLSProofs.Specs.Correctness.ByteEncoding
+import PROOF.LeanTLSProofs.Specs.Correctness.Encryption
+import PROOF.LeanTLSProofs.Specs.Correctness.HandshakeMessages
+import PROOF.LeanTLSProofs.Specs.Correctness.KnownAnswers
+import PROOF.LeanTLSProofs.Specs.Correctness.Records
+import PROOF.LeanTLSProofs.Specs.Correctness.Sizes
+import PROOF.LeanTLSProofs.Specs.Security.BrowserLinks
+import PROOF.LeanTLSProofs.Specs.Security.Certificates
+import PROOF.LeanTLSProofs.Specs.Security.Encryption
+import PROOF.LeanTLSProofs.Specs.Security.ServerHandshake
+import PROOF.LeanTLSProofs.Specs.Security.UntrustedInput
