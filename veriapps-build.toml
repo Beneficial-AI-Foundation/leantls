@@ -1,0 +1,47 @@
+# How LeanTLS is built for a release. VeriLib reads this file from the tagged commit, builds
+# the app on its own machines, offline and twice per platform (outputs must match), and
+# signs the result. It says WHAT is needed, never where to get it: no URLs.
+#
+# The release holds the two programs built on the LeanTLS library: `tlsget` (an HTTPS fetcher)
+# and `lbrowse` (a terminal web browser). Both read the trusted root certificates from the
+# system (or $SSL_CERT_FILE), so they target Linux and macOS; there is no Windows build.
+# LeanTLS has no Lake dependencies and no C code of its own. The one [[source]] (zlib, already
+# pinned by VeriLib) is not used by the build: VeriLib's Linux builder needs at least one source.
+
+[app]
+slug = "leantls"
+lean_toolchain = "leanprover/lean4:v4.36.0"   # must equal SRC/LEAN/lean-toolchain
+platform = "linux/amd64"
+output = "LeanTLS-linux-x86_64.tar.gz"
+reproducible = true
+
+[build]
+system_packages = ["binutils", "python3"]      # Debian 12 package names: strip, the axiom audit
+steps = [
+  "sh SRC/packaging/linux/build-release.sh /opt/lean /out/LeanTLS-linux-x86_64.tar.gz",
+]
+
+# The Lean code the certificate is about.
+[lean]
+src_dir = "SRC/LEAN"
+modules = ["CODE.LeanTLS", "CODE.LeanBrowse", "SPEC.LeanTLSSpec", "PROOF.LeanTLSProofs"]
+exe_root = "CODE.LBrowse"                      # also CODE.TlsGet (lean_exe tlsget)
+
+[[source]]
+name = "zlib"
+version = "1.4"
+file = "zlib-1.4.tar.gz"
+sha256 = "02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584"
+platforms = ["linux-x86_64"]
+
+[platform.macos-arm64]
+platform = "darwin/arm64"
+os = "macOS 15 on Apple silicon"
+minimum_macos = "14.0"
+lean_toolchain = "leanprover/lean4:v4.36.0"
+tools = ["/usr/bin/python3", "/usr/bin/strip", "/usr/bin/codesign", "/usr/bin/otool"]
+sources = []
+output = "LeanTLS-macos-arm64.zip"
+reproducible = true
+signing = "ad hoc (codesign --sign -); VeriLib signs the release"
+steps = ["bash SRC/packaging/macos/release.sh /deps /out"]
