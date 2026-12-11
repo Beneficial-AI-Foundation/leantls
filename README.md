@@ -491,17 +491,26 @@ work on `String`s, which the kernel does not evaluate.
   parsed `ServerHello`, `ClientHello` or extension types. `parseServerHello`, `parseClientHello`,
   `parseCertificateCtx` and PEM/base64 are trusted, apart from the facts proved about them
   (`run_ok`, `parseServerHello_isHRR`, `parseCertificateCtx_ctx`). The certificate parser
-  (`X509.parse`) is no longer in this list: it is specified and proved (T35–T38). Within it,
-  the order of SET OF elements in names is not checked, and names are compared as encoded
-  octets, not by the RFC 5280 §7.1 comparison rules. The private-key parsers in `Sign.lean`
+  (`X509.parse`) is no longer in this list: it is specified and proved (T35–T38). Names are
+  compared by `Der.nameMatch`, proved equal to `Der.NameMatch` (T66): RFC 5280 §7.1 as a
+  documented strict subset (SET OF order inside an RDN ignored; ASCII case and space folding
+  for PrintableString/UTF8String; no Unicode normalisation, so such names fail closed). The private-key parsers in `Sign.lean`
   (PKCS#1/SEC1/PKCS#8, server side) still use the older lenient `ASN1` reader; their result is
   checked against the certificate's key (`identity_ofPem_matches`).
-- **The cryptographic primitives are taken as given** by the protocol theorems. ChaCha20,
-  Poly1305, SHA-2, HMAC/HKDF, X25519, P-256/P-384 and RSA are checked by test vectors, not proved
-  correct. Not proved: that the X25519 and ECDSA formulas are the curves' group laws, and that a
-  valid RSA key always signs (that needs Fermat's little theorem and the CRT, which are not in
-  Lean's core library; the load-time self-test checks one message, and primality of `p` and `q`
-  is not checked). `X509.validate_sound` treats signature verification as a black box.
+- **The cryptographic primitives are taken as given** by the protocol theorems, except the
+  verification side of signatures: SHA-256/384/512 are proved equal to FIPS 180-4 (T62),
+  RSASSA-PKCS1-v1_5 and RSASSA-PSS verification to RFC 8017 (T63), and ECDSA verification on
+  P-256, P-384 and P-521 to SEC 1 §4.1.4 with the curve arithmetic proved against the SEC 1
+  group law (T64); every certificate signature path building accepts is one of those (T68).
+  Still trusted there: the associativity of the elliptic-curve group law (a mathematical fact,
+  used only to relate binary scalar multiplication to repeated addition; the specification
+  uses SEC 1's binary definition), and the primality of the P-521 group order (stated as a
+  hypothesis; P-256's and P-384's `p` and `n` and P-521's `p` have kernel-checked Pratt
+  certificates). ChaCha20, Poly1305, HMAC/HKDF, X25519, P-256 ECDH and all signing are
+  checked by test vectors, not proved correct. Not proved: that the X25519 formulas are the
+  curve's group law, and that a valid RSA key always signs (that needs Fermat's little theorem
+  and the CRT; the load-time self-test checks one message, and primality of `p` and `q` is not
+  checked).
 - **Randomness and the clock:** `IO.getRandomBytes` (ephemeral keys, randoms, PSS salts) and
   `unixNow` (certificate validity) are trusted.
 - **The compiled binary:** the Lean compiler, the C compiler, the Lean runtime and the GMP-backed
