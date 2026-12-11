@@ -180,22 +180,21 @@ theorem parse_wf {der : ByteArray} {c : Cert} (h : parse der = .ok c) :
     outer SEQUENCE header, followed by the signatureAlgorithm and signatureValue fields and
     nothing else. -/
 theorem parse_tbs {der : ByteArray} {c : Cert} (h : parse der = .ok c) :
-    ∃ C : Certificate, ∃ hdr, octets der = hdr ++ octets c.tbs ++ (algV C.sigAlg).encode ++
-      (bitsV C.sig).encode ∧ octets c.tbs = (tbsV C.tbs).encode ∧
-      hdr = [0x30] ++ encLen (encodeAll [tbsV C.tbs, algV C.sigAlg, bitsV C.sig]).length := by
+    ∃ C : Certificate, C.WF ∧ (certV C).WF ∧ octets der = (certV C).encode ∧
+      octets c.tbs = (tbsV C.tbs).encode ∧
+      octets der = [0x30] ++ encLen (encodeAll [tbsV C.tbs, algV C.sigAlg, bitsV C.sig]).length ++
+        octets c.tbs ++ (algV C.sigAlg).encode ++ (bitsV C.sig).encode := by
   obtain ⟨C, hC, ht⟩ := parse_ok h
-  obtain ⟨_, _, _, _, -, -, -, -⟩ := toCert_ok ht
-  have hs := (parseCertificate_iff _ _).1 hC
-  obtain ⟨_, _, h3, _, _, _, _, _⟩ := toCert_ok ht
+  obtain ⟨h1, h2, h3⟩ := (parseCertificate_iff _ _).1 hC
   have hlt := octets_lt der
   have he : octets der = [0x30] ++ encLen (encodeAll [tbsV C.tbs, algV C.sigAlg, bitsV C.sig]).length ++
       (tbsV C.tbs).encode ++ (algV C.sigAlg).encode ++ (bitsV C.sig).encode := by
-    rw [hs.2.2]; simp [certV, seqV, encode_cons, encodeAll_cons, encodeAll_nil]
+    rw [h3]; simp [certV, seqV, encode_cons, encodeAll_cons, encodeAll_nil]
   have htb : octets c.tbs = (tbsV C.tbs).encode := by
     rw [toCert_ok ht |>.2.2.2.1]
     apply octets_toBytes
     intro x hx; apply hlt; rw [he]; simp [hx]
-  exact ⟨C, _, by rw [he, htb], htb, rfl⟩
+  exact ⟨C, h1, h2, h3, htb, by rw [he, htb]⟩
 
 /-- **Every extension LeanTLS acts on is well formed** in an accepted certificate; a malformed
     basicConstraints, keyUsage, subjectAltName, extendedKeyUsage or nameConstraints value (and
@@ -232,8 +231,6 @@ theorem isNullParams_iff (p : Option Value) : isNullParams p = true ↔ p = some
     simp only [isNullParams, beq_iff_eq, Option.some.injEq]
     exact asNull_iff v
 
-theorem p256_fits : EC.P256.p ≤ 256 ^ EC.P256.len := by decide
-theorem p384_fits : EC.P384.p ≤ 256 ^ EC.P384.len := by decide
 
 theorem spkiKey_rsa {s : Spki} {pk : RSA.PublicKey} (h : spkiKey s = .ok (.rsa pk)) :
     s.alg = ⟨rsaArcs, some nullV⟩ ∧ s.key.unused = 0 ∧ s.key.bytes = (rsaPubV pk.n pk.e).encode ∧
@@ -320,7 +317,7 @@ theorem spkiKey_ec {s : Spki} {cv : String} {pt : ByteArray} (h : spkiKey s = .o
           · rename_i hd
             cases h
             subst h256
-            exact ⟨ho, hu', .inl ⟨rfl, hp, point_of p256_fits hd⟩⟩
+            exact ⟨ho, hu', .inl ⟨rfl, hp, point_of fits256 hd⟩⟩
           · cases h
         · split at h
           · rename_i h384
@@ -328,7 +325,7 @@ theorem spkiKey_ec {s : Spki} {cv : String} {pt : ByteArray} (h : spkiKey s = .o
             · rename_i hd
               cases h
               subst h384
-              exact ⟨ho, hu', .inr ⟨rfl, hp, point_of p384_fits hd⟩⟩
+              exact ⟨ho, hu', .inr ⟨rfl, hp, point_of fits384 hd⟩⟩
             · cases h
           · cases h
       · cases h

@@ -210,4 +210,29 @@ theorem decodePoint_iff (c : EC.Curve) (hp : c.p ≤ 256 ^ c.len) (b : ByteArray
         Nat.mod_eq_of_lt hy]
     rw [ex, ey, if_pos ((onCurve_iff c x y).mpr hon)]
 
+theorem fits256 : EC.P256.p ≤ 256 ^ EC.P256.len := by decide
+theorem fits384 : EC.P384.p ≤ 256 ^ EC.P384.len := by decide
+
+theorem beN_size (n x : Nat) : (beN n x).size = n := by
+  rw [← octets_length, octets_beN, padBE_length]
+
+/-- **P-256 ECDH** (`EC.p256Shared`, used by the client and the server for the secp256r1 key
+    share): it returns a value only for a peer share that is a valid uncompressed point
+    (RFC 8446 §4.2.8.2), and the shared secret is the x-coordinate as exactly 32 octets, leading
+    zeros kept (§7.4.2). -/
+theorem p256Shared_spec {d : Nat} {peer z : ByteArray} (h : EC.p256Shared d peer = some z) :
+    z.size = 32 ∧ ∃ x y, OnCurve EC.P256 x y ∧ peer = EC.P256.encodePoint x y := by
+  unfold EC.p256Shared at h
+  cases hq : EC.P256.decodePoint peer with
+  | none => simp [hq, bind, Option.bind] at h
+  | some q =>
+    obtain ⟨x, y, -, ho, he⟩ := (decodePoint_iff EC.P256 fits256 peer q).1 hq
+    refine ⟨?_, x, y, ho, he⟩
+    cases ha : EC.P256.toAffine (EC.P256.smulFixed d q) with
+    | none => simp [hq, ha, bind, Option.bind] at h
+    | some p =>
+      obtain ⟨x', y'⟩ := p
+      simp only [hq, ha, bind, Option.bind, pure, Option.some.injEq] at h
+      rw [← h, beN_size]
+
 end LeanTLS.Der
