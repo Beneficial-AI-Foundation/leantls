@@ -213,8 +213,9 @@ The only cipher suite is `TLS_CHACHA20_POLY1305_SHA256`. Key exchange is X25519,
 HelloRetryRequest. Accepted server signatures:
 - **CertificateVerify:** ECDSA P-256/P-384 and RSA-PSS.
 - **Certificates:** the same, plus RSA PKCS#1 v1.5 and RSASSA-PSS with RFC 4055 parameters
-  (SHA-256/384/512, MGF1 with the same hash, any salt length; RSA keys with the rsaEncryption
-  OID only, so no rsa_pss_pss).
+  (SHA-256/384/512, MGF1 with the same hash, salt length = hash length; RSA keys with the
+  rsaEncryption OID only, so no rsa_pss_pss). No MD5 or SHA-1. Certificate keys: RSA of 1024–8192
+  bits, P-256 and P-384.
 
 Tested against Cloudflare, Google, GitHub, Wikipedia, Hacker News, example.com and lean-lang.org
 (certificate chains validated against the system roots; lbrowse shows each page complete, including
@@ -320,9 +321,11 @@ implemented (TLS_AES_128_GCM_SHA256).
   serverAuth and, if it has keyUsage, digitalSignature. Above it is a path of at most 8 certificates the server sent,
   each one signed by the next one's key with matching names. Every issuer is a CA (`cA=TRUE`,
   `keyCertSign` if `keyUsage` is present), inside its validity period, without unknown critical
-  extensions, and with `pathLenConstraint` at least the number of intermediates below it. The top
-  certificate is a trusted root or is signed by a trusted root's key. Signature verification
-  itself is used as a black box here.
+  extensions, with serverAuth or anyExtendedKeyUsage if it has extendedKeyUsage, whose name
+  constraints the leaf's names satisfy (`CaValid`, `NcOk`), and with `pathLenConstraint` at
+  least the number of intermediates below it. The top certificate is a trusted root, or is
+  signed by a trusted root's key and that root is itself a `CaValid` CA (`validate_cas`).
+  Signature verification itself is used as a black box here.
 - `X509.validate_pathLen`, `pathLen_at`, `pathLenOk_iff`: the CA at position `k` of an accepted
   path (k intermediates below it) has `pathLen ≥ k`, as RFC 5280 requires.
 - `X509.hostMatches_iff`: the exact hostname rule. A certificate name matches a host iff, after
@@ -330,10 +333,19 @@ implemented (TLS_AES_128_GCM_SHA256).
   equals the host, or the name is `*.rest` with `rest` having at least two labels (none `*` or
   empty) and the host is one non-empty label, then `.`, then `rest`. No IDN rules. IP hosts do
   not go through this rule at all (`nameOk_ip`, `nameOk_dns`).
-- `X509.parseExts_unknownCritical`: every critical extension other than basicConstraints,
-  keyUsage, subjectAltName and extendedKeyUsage ends up in `unknownCritical`, so a critical
-  nameConstraints rejects its CA. `X509.bcCA_iff`: `cA` is the value of the BOOLEAN, so an
-  explicit `cA=FALSE` is not a CA.
+- Certificate parsing (`LeanTLS/Der/`, `LeanTLS/Spec/X509Parse.lean`, T35–T38): `Der.decode_iff`
+  and `Der.parseCertificate_iff` state that the DER parser and the certificate decoder accept
+  exactly the X.690 DER encodings of well-formed values and RFC 5280 certificates, written as a
+  separate encoder (`Der.Value.encode`, `Der.certV`); non-minimal and indefinite lengths, the high
+  tag form, explicit DEFAULT values, trailing bytes, impossible dates and an outer
+  signatureAlgorithm different from the TBS one are rejections. `X509.parse_tbs`: the signed
+  bytes are exactly the TBSCertificate. `X509.parse_exts_wf`: basicConstraints, keyUsage,
+  subjectAltName, extendedKeyUsage and nameConstraints are well formed in every accepted
+  certificate, critical or not (a malformed one is a rejection, not "absent"); any other critical
+  extension ends up in `unknownCritical`. `X509.parse_rsa_key`, `parse_ec_key`: rsaEncryption
+  keys with NULL parameters, 1024–8192-bit modulus, odd exponent below 2^32; P-256/P-384 points
+  on the curve (`Der.decodePoint_iff`, SEC1 §2.3.4). `X509.parse_signedBy_alg`: no MD5 or SHA-1
+  certificate signature is ever accepted.
 - `X509.matchLabels_wild_suffix`, `matchLabels_wild_one`, `matchLabels_wild_not_parent`,
   `matchLabels_wild_tld`: a wildcard stands for exactly one non-empty label, the other labels
   must be the pattern's, it never matches the bare parent domain, and `*.com` matches nothing.
@@ -503,11 +515,15 @@ work on `String`s, which the kernel does not evaluate.
   that `recv ms` returns within about `ms` milliseconds; the clock; `IO.Ref` used by one task at a
   time. Still by reading: that the handshake readers dispatch the proved CCS/flight decisions, the
   server's flight shape, and that lbrowse prints only through `Term.emit`/`Term.emitErr`.
-- **The parsers** are not specified as a whole: every protocol theorem is about the parsed
-  `ServerHello`, `ClientHello`, extension types or `Cert` fields. `parseServerHello`,
-  `parseClientHello`, `parseCertificateCtx`, `X509.parse`, PEM/base64 and `timeOf` are trusted,
-  apart from the facts proved about them (`run_ok`, `parseServerHello_isHRR`,
-  `parseCertificateCtx_ctx`, `parseExts_unknownCritical`, `bcCA_iff`).
+- **The TLS message parsers** are not specified as a whole: every protocol theorem is about the
+  parsed `ServerHello`, `ClientHello` or extension types. `parseServerHello`, `parseClientHello`,
+  `parseCertificateCtx` and PEM/base64 are trusted, apart from the facts proved about them
+  (`run_ok`, `parseServerHello_isHRR`, `parseCertificateCtx_ctx`). The certificate parser
+  (`X509.parse`) is no longer in this list: it is specified and proved (T35–T38). Within it,
+  the order of SET OF elements in names is not checked, and names are compared as encoded
+  octets, not by the RFC 5280 §7.1 comparison rules. The private-key parsers in `Sign.lean`
+  (PKCS#1/SEC1/PKCS#8, server side) still use the older lenient `ASN1` reader; their result is
+  checked against the certificate's key (`identity_ofPem_matches`).
 - **The cryptographic primitives are taken as given** by the protocol theorems. ChaCha20,
   Poly1305, SHA-2, HMAC/HKDF, X25519, P-256/P-384 and RSA are checked by test vectors, not proved
   correct. Not proved: that the X25519 and ECDSA formulas are the curves' group laws, and that a
@@ -548,6 +564,15 @@ locally.
   EOF without close_notify being reported as a clean end, a server that never sent a
   HelloRetryRequest, a client that sent no alerts and a server that sent plaintext alerts after
   the ServerHello. The requirements are T1–T27 and T42–T48.
+- X.509 (der stream, after the independent review): non-critical nameConstraints were ignored
+  (now enforced for dNSName and iPAddress in every CA, the trust anchor included, critical or
+  not; a CA with another constraint form is rejected); a trust anchor that signed another
+  certificate did not have to be a CA (now it must pass the same checks as an intermediate); an
+  intermediate's extendedKeyUsage was not checked (now serverAuth or anyExtendedKeyUsage); the
+  outer signatureAlgorithm was not compared with the TBS one; RSA keys and exponents were
+  unbounded (now 1024–8192 bits, `e < 2^32`); malformed keyUsage/extendedKeyUsage were read as
+  absent and month 13 was accepted; BER and non-DER encodings were accepted. Theorems:
+  `validate_cas`, `parse_wf`, `parse_exts_wf`, `parse_rsa_key`, `poolOf_keys` (T36–T40b).
 - X.509: a pathLenConstraint off-by-one let a pathLen-0 CA have a sub-CA below it
   (`validate_pathLen`); path building could be made to search about n^7 paths with a looping chain
   (now breadth-first over at most 8 certificates, `validate_sigChecks`); wildcard names with an
@@ -579,14 +604,16 @@ proofs, not constant-time proofs:
   exponent bit; the same pattern for every signature with a given key), exceptional-point branches
   in `EC.Curve.double`/`add`, and whatever the compiler does.
 
-**Not checked at all:** certificate revocation (CRL/OCSP), name constraints (a CA with a critical
-nameConstraints extension is rejected), primality of RSA `p` and `q`.
+**Not checked at all:** certificate revocation (CRL/OCSP), name constraints on the
+intermediates' own names (only the leaf's dNSName/iPAddress entries are checked against every
+CA's constraints), primality of RSA `p` and `q`.
 
 ## Not done yet
 
 - `TLS_AES_128_GCM_SHA256`: servers that refuse ChaCha20 fail the handshake.
 - Revocation (CRL / OCSP).
-- Name constraints: a CA with a critical nameConstraints extension is rejected.
+- Name constraints of forms other than dNSName and iPAddress (directoryName, rfc822Name, URI): a
+  CA that has one is rejected.
 - Ed25519 signatures inside certificates; RSA keys with the id-RSASSA-PSS key OID (rsa_pss_pss).
 - Session resumption and client certificates. The client has no certificate: it answers a
   CertificateRequest with an empty Certificate (RFC 8446 §4.4.2, `T42_final`); the server never

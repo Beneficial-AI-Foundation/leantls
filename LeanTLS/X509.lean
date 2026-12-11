@@ -1,24 +1,35 @@
 import LeanTLS.EC
 import LeanTLS.IP
+import LeanTLS.Der.X509Decode
 /-!
 # X.509 certificates (RFC 5280): parsing, signatures, hostname matching, path validation
 
 Everything here is pure; `LeanTLS.TrustStore` loads roots from disk and `LeanTLS.Client`
 calls `validate` with the current time.
 
+Parsing (`parse`): `Der.parseCertificate` accepts exactly the DER encodings (X.690) of RFC 5280
+certificates (`Der.parseCertificate_iff`; no BER, no trailing bytes, outer signatureAlgorithm
+equal to the TBS signature field, times that are real dates); `toCert` then reads the key, the
+signature parameters and the extensions, failing closed (`LeanTLS.Spec.X509Parse`).
+
 Policy (deliberately conservative):
+* keys: RSA (rsaEncryption, NULL parameters, modulus 1024–8192 bits, odd exponent `3 ≤ e < 2^32`),
+  EC P-256/P-384 named curves with a valid uncompressed point (SEC1 §2.3.4);
 * signatures: RSA PKCS#1 v1.5 with SHA-256/384/512, RSASSA-PSS (RFC 4055 parameters: SHA-256/
-  384/512, MGF1 with the same hash, any salt length, trailer 1; keys with the rsaEncryption OID),
-  ECDSA P-256/P-384 with SHA-256/384/512;
-* every certificate in the path must be inside its validity period (a trust anchor's own dates
-  are not checked);
-* every issuing certificate in the path must assert `basicConstraints cA=TRUE`, have
-  `keyCertSign` if `keyUsage` is present, and, if it has a `pathLenConstraint` `n`, have at most
-  `n` intermediate certificates below it (RFC 5280 §4.2.1.9; self-issued intermediates are
-  counted too, which is stricter than the RFC);
-* an unknown **critical** extension rejects the certificate; LeanTLS acts on basicConstraints,
-  keyUsage, subjectAltName and extendedKeyUsage only (`handledExts`), so a critical name
-  constraints extension rejects the CA that carries it (`parseExts_unknownCritical`);
+  384/512, MGF1 with the same hash, salt length = hash length, trailer 1; keys with the
+  rsaEncryption OID), ECDSA P-256/P-384 with SHA-256/384/512; nothing with MD5 or SHA-1;
+* every certificate in the path must be inside its validity period, including a trust anchor
+  that signs the next certificate;
+* every certificate that signs another one (intermediates and trust anchors alike) must assert
+  `basicConstraints cA=TRUE`, have `keyCertSign` if `keyUsage` is present, `serverAuth` or
+  `anyExtendedKeyUsage` if `extendedKeyUsage` is present, and the leaf's names must satisfy its
+  `nameConstraints` (dNSName and iPAddress forms, critical or not; a constraint of another form
+  rejects the CA); an intermediate with a `pathLenConstraint` `n` may have at most `n`
+  intermediate certificates below it (RFC 5280 §4.2.1.9; self-issued intermediates are counted
+  too, which is stricter than the RFC);
+* malformed basicConstraints, keyUsage, subjectAltName, extendedKeyUsage or nameConstraints
+  reject the certificate, critical or not; any other critical extension rejects it too
+  (`unknownCritical`);
 * the leaf must name the host in `subjectAltName` (CN is ignored, as browsers do): an IP address
   host only by an iPAddress entry with the same bytes, a DNS host only by a dNSName entry
   (`nameOk`); if it has `extendedKeyUsage`, it must include `serverAuth`; if it has `keyUsage`, it
@@ -26,16 +37,18 @@ Policy (deliberately conservative):
 * at most `maxPool` (8) certificates after the leaf are looked at, and the path search does at
   most `(n+1)·(n+R)` signature checks for `n` of them and `R` roots;
 * revocation (CRL/OCSP) and certificate policies are not checked; name constraints are not
-  supported (they are critical, so such a CA is rejected).
+  applied to the intermediates' own names.
 
 What is proved (in `LeanTLS.Spec.X509Props`, kernel-checked, no `native_decide`):
 * `validate_sound`: every chain `validate` accepts is a `ValidPath` (the conditions above, the
   top certificate signed by a trusted root's key), with `pathLen_at` giving the depth rule;
+  `validate_cas`: every CA in the path, the signing trust anchor included, is `CaValid`
+  (name constraints `NcOk` among it);
 * `hostMatches_iff`: the exact hostname rule; `validate_sigChecks`: the work bound.
 Signature verification itself (`signedBy`) is trusted here, not proved.
 -/
 namespace LeanTLS.X509
-open ASN1
+open Der
 
 inductive PubKey where
   | rsa (pk : RSA.PublicKey)
@@ -61,6 +74,12 @@ structure Cert where
   pss : Option (RSA.Hash × Nat) := none -- RSASSA-PSS signature parameters (hash, salt length)
   ekuServerAuth : Option Bool := none  -- `none` = no EKU extension
   unknownCritical : List String := []
+  /-- nameConstraints (RFC 5280 §4.2.1.10): permitted / excluded dNSName and iPAddress
+      subtrees (iPAddress as address ‖ mask). Empty lists = no constraint of that form. -/
+  ncPermDns : List String := []
+  ncExclDns : List String := []
+  ncPermIp : List ByteArray := []
+  ncExclIp : List ByteArray := []
   deriving Inhabited
 
 def OID_RSA := "1.2.840.113549.1.1.1"
@@ -70,237 +89,210 @@ def OID_P384 := "1.3.132.0.34"
 def OID_RSA_PSS := "1.2.840.113549.1.1.10"
 def OID_MGF1 := "1.2.840.113549.1.1.8"
 
-/-- The hash algorithms RSASSA-PSS parameters may name (SHA-1 and SHA-224 are refused). -/
-def hashOfOid : String → Option RSA.Hash
-  | "2.16.840.1.101.3.4.2.1" => some .sha256
-  | "2.16.840.1.101.3.4.2.2" => some .sha384
-  | "2.16.840.1.101.3.4.2.3" => some .sha512
+/-- Dotted rendering of an OID. -/
+def oidStr (arcs : List Nat) : String := ".".intercalate (arcs.map toString)
+
+/-! ## Algorithm identifiers -/
+
+/-- The certificate signature algorithms LeanTLS verifies, by OID: RSA PKCS#1 v1.5 with SHA-256/
+    384/512 (RFC 4055 §5), RSASSA-PSS (RFC 4055 §3), ECDSA with SHA-256/384/512 (RFC 5758 §3.2).
+    MD5, SHA-1 and SHA-224 algorithms are not in the table. -/
+def sigAlgNames : List (List Nat × String) :=
+  [([1, 2, 840, 113549, 1, 1, 11], "1.2.840.113549.1.1.11"),
+   ([1, 2, 840, 113549, 1, 1, 12], "1.2.840.113549.1.1.12"),
+   ([1, 2, 840, 113549, 1, 1, 13], "1.2.840.113549.1.1.13"),
+   ([1, 2, 840, 113549, 1, 1, 10], "1.2.840.113549.1.1.10"),
+   ([1, 2, 840, 10045, 4, 3, 2], "1.2.840.10045.4.3.2"),
+   ([1, 2, 840, 10045, 4, 3, 3], "1.2.840.10045.4.3.3"),
+   ([1, 2, 840, 10045, 4, 3, 4], "1.2.840.10045.4.3.4")]
+
+/-- The name `verifyWith` dispatches on: the dotted OID for the algorithms of `sigAlgNames`,
+    `unsupported:<oid>` (never accepted) for every other one. -/
+def algName (arcs : List Nat) : String :=
+  match sigAlgNames.lookup arcs with
+  | some s => s
+  | none => "unsupported:" ++ oidStr arcs
+
+def hashArcs : RSA.Hash → List Nat
+  | .sha256 => [2, 16, 840, 1, 101, 3, 4, 2, 1]
+  | .sha384 => [2, 16, 840, 1, 101, 3, 4, 2, 2]
+  | .sha512 => [2, 16, 840, 1, 101, 3, 4, 2, 3]
+
+/-- SHA-256/384/512 only: SHA-1 (`1.3.14.3.2.26`) and SHA-224 are refused. -/
+def hashOfArcs (a : List Nat) : Option RSA.Hash :=
+  if a = hashArcs .sha256 then some .sha256
+  else if a = hashArcs .sha384 then some .sha384
+  else if a = hashArcs .sha512 then some .sha512
+  else none
+
+def mgf1Arcs : List Nat := [1, 2, 840, 113549, 1, 1, 8]
+
+/-- A hash AlgorithmIdentifier with NULL or absent parameters (RFC 4055 §2.1: "implementations
+    MUST accept both"). -/
+def hashAlgV (h : RSA.Hash) (withNull : Bool) : Value :=
+  algV ⟨hashArcs h, if withNull then some nullV else none⟩
+
+/-- The RSASSA-PSS-params LeanTLS accepts (RFC 4055 §3.1, RFC 8446 §4.2.3): hash
+    SHA-256/384/512 (so `[0]` is present: its default is SHA-1), MGF1 with the same hash, salt
+    length equal to the hash length (so `[2]` is present: its default is 20), trailer field the
+    default 1 (so DER omits `[3]`). -/
+def pssV (h : RSA.Hash) (n1 n2 : Bool) : Value :=
+  seqV [.cons 0xa0 [hashAlgV h n1], .cons 0xa1 [algV ⟨mgf1Arcs, some (hashAlgV h n2)⟩],
+    .cons 0xa2 [intV h.len]]
+
+def decHashAlg (v : Value) : Option (RSA.Hash × Bool) :=
+  match decAlg v with
+  | some ⟨o, none⟩ => (hashOfArcs o).map (·, false)
+  | some ⟨o, some p⟩ => if asNull p = some () then (hashOfArcs o).map (·, true) else none
+  | none => none
+
+def decPss : Value → Option (RSA.Hash × Nat)
+  | .cons 0x30 [.cons 0xa0 [ha], .cons 0xa1 [ma], .cons 0xa2 [sl]] =>
+    match decHashAlg ha, decAlg ma, asNat sl with
+    | some (h, _), some ⟨mo, some mp⟩, some n =>
+      if mo = mgf1Arcs ∧ (decHashAlg mp).map (·.1) = some h ∧ n = h.len then some (h, n) else none
+    | _, _, _ => none
   | _ => none
 
-/-- The OID of an AlgorithmIdentifier. -/
-def algOid (b : ByteArray) (alg : TLV) : String :=
-  match (children b alg)[0]? with
-  | some o => if o.tag == TAG_OID then oidString b o else ""
-  | none => ""
+/-! ## Public keys -/
 
-/-- RSASSA-PSS-params (RFC 4055 §3.1) of a signature AlgorithmIdentifier `alg`:
-    `SEQUENCE { [0] hashAlgorithm, [1] maskGenAlgorithm, [2] saltLength DEFAULT 20,
-    [3] trailerField DEFAULT 1 }`, fields in this order, each at most once. The hash must be
-    SHA-256/384/512 (so `[0]` must be present: its default is SHA-1), the mask generation
-    MGF1 with the same hash, the trailer 1. Returns (hash, salt length). -/
-def parsePssParams (b : ByteArray) (alg : TLV) : Option (RSA.Hash × Nat) :=
-  match children b alg with
-  | [_, params] =>
-    if params.tag != TAG_SEQUENCE then none else
-    let fs := children b params
-    let tags := fs.map (·.tag)
-    let ordered := (tags.zip tags.tail).all (fun (x, y) => x < y) &&
-      tags.all (fun t => 0xa0 ≤ t && t ≤ 0xa3)
-    if !ordered then none else
-    let field (t : Nat) : Option TLV := (fs.find? (·.tag == t)).bind fun f => (children b f)[0]?
-    match field 0xa0, field 0xa1 with
-    | some hAlg, some mAlg =>
-      let hOid := algOid b hAlg
-      match hashOfOid hOid with
-      | none => none
-      | some h =>
-        let mgfOk := algOid b mAlg == OID_MGF1 &&
-          (match (children b mAlg)[1]? with
-           | some p => algOid b p == hOid
-           | none => false)
-        let salt := match field 0xa2 with
-          | some t => if t.tag == TAG_INTEGER then some (natOf b t) else none
-          | none => some 20
-        let trailerOk := match field 0xa3 with
-          | some t => t.tag == TAG_INTEGER && natOf b t == 1
-          | none => true
-        match salt with
-        | some sl => if mgfOk && trailerOk then some (h, sl) else none
-        | none => none
+def rsaArcs : List Nat := [1, 2, 840, 113549, 1, 1, 1]
+def ecArcs : List Nat := [1, 2, 840, 10045, 2, 1]
+def p256Arcs : List Nat := [1, 2, 840, 10045, 3, 1, 7]
+def p384Arcs : List Nat := [1, 3, 132, 0, 34]
+
+/-- `RSAPublicKey ::= SEQUENCE { modulus INTEGER, publicExponent INTEGER }` (RFC 8017 A.1.1). -/
+def rsaPubV (n e : Nat) : Value := seqV [intV n, intV e]
+
+def decRsaPub : Value → Option (Nat × Nat)
+  | .cons 0x30 [a, b] =>
+    match asNat a, asNat b with
+    | some n, some e => some (n, e)
     | _, _ => none
   | _ => none
 
-def child? (l : List TLV) (i : Nat) : Except String TLV :=
-  match l[i]? with
-  | some t => .ok t
-  | none => .error "truncated certificate"
+/-- Key-size policy: a modulus of 1024 to 8192 bits, an odd exponent `3 ≤ e < 2^32`. This bounds
+    the cost of every RSA verification (`powMod` on numbers below `2^8192`, at most 32 squarings). -/
+def rsaKeyOk (n e : Nat) : Bool :=
+  2 ^ 1023 ≤ n && n < 2 ^ 8192 && 3 ≤ e && e < 2 ^ 32 && e % 2 == 1
 
-def parseKey (b : ByteArray) (spki : TLV) : Except String PubKey := do
-  let parts := children b spki
-  let alg ← child? parts 0
-  let bitsT ← child? parts 1
-  let algParts := children b alg
-  let oid ← child? algParts 0
-  let keyBits := bits b bitsT
-  match oidString b oid with
-  | "1.2.840.113549.1.1.1" =>
-    let some seq := tlv keyBits 0 | throw "bad RSA key"
-    match children keyBits seq with
-    | [n, e] => return .rsa ⟨natOf keyBits n, natOf keyBits e⟩
-    | _ => throw "bad RSA key"
-  | "1.2.840.10045.2.1" =>
-    let curve ← child? algParts 1
-    return .ec (oidString b curve) keyBits
-  | o => throw s!"unsupported public key algorithm {o}"
-
-/-- The extensions LeanTLS acts on: basicConstraints, keyUsage, subjectAltName,
-    extendedKeyUsage. Every other extension marked critical rejects the certificate. -/
-def handledExts : List String := ["2.5.29.19", "2.5.29.15", "2.5.29.17", "2.5.29.37"]
-
-/-- basicConstraints `cA`: the first field is a BOOLEAN and its value is not FALSE (an absent
-    `cA` means FALSE, RFC 5280 §4.2.1.9). -/
-def bcCA (v : ByteArray) (fs : List TLV) : Bool :=
-  match fs[0]? with
-  | some t => t.tag == TAG_BOOLEAN && rd8 v t.start != 0
+def isNullParams : Option Value → Bool
+  | some v => asNull v == some ()
   | none => false
 
-theorem bcCA_iff (v : ByteArray) (fs : List TLV) :
-    bcCA v fs = true ↔ ∃ t, fs[0]? = some t ∧ t.tag = TAG_BOOLEAN ∧ rd8 v t.start ≠ 0 := by
-  unfold bcCA
-  split <;> simp_all
+/-- The key of a SubjectPublicKeyInfo: rsaEncryption with NULL parameters (RFC 3279 §2.3.1) and
+    an `RSAPublicKey` inside policy, or id-ecPublicKey with a named curve (RFC 5480 §2.1.1:
+    no implicit or specified curves) P-256 or P-384 and a valid uncompressed point (SEC1 §2.3.4,
+    `Der.decodePoint_iff`). The BIT STRING has no unused bits. -/
+def spkiKey (s : Spki) : Except String PubKey :=
+  if s.key.unused ≠ 0 then .error "public key BIT STRING with unused bits"
+  else if s.alg.oid = rsaArcs then
+    if !isNullParams s.alg.params then .error "rsaEncryption parameters must be NULL" else
+    match decValue decRsaPub s.key.bytes with
+    | some (n, e) =>
+      if rsaKeyOk n e then .ok (.rsa ⟨n, e⟩) else .error "RSA key size or exponent outside policy"
+    | none => .error "bad RSAPublicKey"
+  else if s.alg.oid = ecArcs then
+    match s.alg.params.bind asOid with
+    | some c =>
+      if c = p256Arcs then
+        if (EC.P256.decodePoint (toBytes s.key.bytes)).isSome then .ok (.ec OID_P256 (toBytes s.key.bytes))
+        else .error "EC public key is not a P-256 point"
+      else if c = p384Arcs then
+        if (EC.P384.decodePoint (toBytes s.key.bytes)).isSome then .ok (.ec OID_P384 (toBytes s.key.bytes))
+        else .error "EC public key is not a P-384 point"
+      else .error s!"unsupported curve {oidStr c}"
+    | none => .error "EC public key without a named curve"
+  else .error s!"unsupported public key algorithm {oidStr s.alg.oid}"
 
-/-- Apply the value `v` (its outer element `inner`) of a handled extension `oid`. -/
-def applyExt (oid : String) (v : ByteArray) (inner : TLV) (c : Cert) : Cert :=
-  match oid with
-  | "2.5.29.19" =>   -- basicConstraints
-    let fs := children v inner
-    let pl := (fs.find? (·.tag == TAG_INTEGER)).map (natOf v)
-    { c with isCA := bcCA v fs, pathLen := pl }
-  | "2.5.29.15" =>   -- keyUsage
-    { c with keyUsage := some (rd8 v (inner.start + 1) * 256 + rd8 v (inner.start + 2)) }
-  | "2.5.29.17" =>   -- subjectAltName: dNSName [2], iPAddress [7]
-    let gs := children v inner
-    let names := gs.filterMap fun g =>
-      if g.tag == 0x82 then some (String.ofList ((content v g).toList.map (fun x => Char.ofNat x.toNat)))
-      else none
-    let ips := gs.filterMap fun g => if g.tag == 0x87 then some (content v g) else none
-    { c with dnsNames := names, ipAddrs := ips }
-  | "2.5.29.37" =>   -- extendedKeyUsage
-    let oids := (children v inner).map (oidString v)
-    { c with ekuServerAuth := some (oids.contains "1.3.6.1.5.5.7.3.1" || oids.contains "2.5.29.37.0") }
-  | _ => c
+/-! ## Extensions -/
 
-theorem applyExt_unknownCritical (oid : String) (v : ByteArray) (inner : TLV) (c : Cert) :
-    (applyExt oid v inner c).unknownCritical = c.unknownCritical := by
-  unfold applyExt; split <;> rfl
+/-- 7-bit octets as a `String`. -/
+def asciiStr (l : List Nat) : String := String.ofList (l.map Char.ofNat)
 
-/-- Is extension `e` (a SEQUENCE `{extnID, critical BOOLEAN DEFAULT FALSE, extnValue}`) critical? -/
-def extCritical (b : ByteArray) (parts : List TLV) : Bool :=
-  match parts[1]? with
-  | some t => t.tag == TAG_BOOLEAN && rd8 b t.start != 0
-  | none => false
+def dnsOf : GName → Option String
+  | .dns s => some (asciiStr s)
+  | _ => none
 
-/-- Remember extension `oid` if it is critical and not handled. -/
-def markCritical (b : ByteArray) (parts : List TLV) (oid : String) (c : Cert) : Cert :=
-  if extCritical b parts && !handledExts.contains oid then
-    { c with unknownCritical := oid :: c.unknownCritical } else c
+def ipOf : GName → Option ByteArray
+  | .ip a => some (toBytes a)
+  | _ => none
 
-/-- Apply the value (the last part, an OCTET STRING) of extension `oid`. -/
-def applyVal (b : ByteArray) (parts : List TLV) (oid : String) (c : Cert) : Cert :=
-  match parts.getLast? with
-  | none => c
-  | some valT =>
-    match tlv (content b valT) 0 with
-    | none => c
-    | some inner => applyExt oid (content b valT) inner c
+/-- The first two octets of a KeyUsage BIT STRING, big-endian (bit 0 = `0x8000`). -/
+def kuBits (b : BitStr) : Nat := b.bytes.getD 0 0 * 256 + b.bytes.getD 1 0
 
-/-- One extension: remember it if it is critical and not handled, then apply it. -/
-def extStep (b : ByteArray) (c : Cert) (e : TLV) : Cert :=
-  match (children b e)[0]? with
-  | none => c
-  | some oidT =>
-    applyVal b (children b e) (oidString b oidT) (markCritical b (children b e) (oidString b oidT) c)
+/-- Apply one extension. The extensions LeanTLS acts on (basicConstraints, keyUsage,
+    subjectAltName, extendedKeyUsage, nameConstraints) must decode (`decValue`, exactly one DER
+    value of the RFC 5280 type), critical or not, or the certificate is rejected; any other
+    extension marked critical is remembered in `unknownCritical`; other non-critical ones are
+    ignored. -/
+def applyExt (c : Cert) (e : Ext) : Except String Cert :=
+  if e.oid = oidBasicConstraints then
+    match decValue decBC e.value with
+    | some b => .ok { c with isCA := b.ca, pathLen := b.pathLen }
+    | none => .error "malformed basicConstraints"
+  else if e.oid = oidKeyUsage then
+    match decValue decKU e.value with
+    | some b => .ok { c with keyUsage := some (kuBits b) }
+    | none => .error "malformed keyUsage"
+  else if e.oid = oidSubjectAltName then
+    match decValue decSAN e.value with
+    | some gs => .ok { c with dnsNames := gs.filterMap dnsOf, ipAddrs := gs.filterMap ipOf }
+    | none => .error "malformed subjectAltName"
+  else if e.oid = oidExtKeyUsage then
+    match decValue decEKU e.value with
+    | some l => .ok { c with ekuServerAuth := some (l.contains oidServerAuth || l.contains oidAnyEku) }
+    | none => .error "malformed extendedKeyUsage"
+  else if e.oid = oidNameConstraints then
+    match decValue decNC e.value with
+    | some n =>
+      let p := n.permitted.getD []
+      let x := n.excluded.getD []
+      .ok { c with ncPermDns := p.filterMap dnsOf, ncExclDns := x.filterMap dnsOf,
+                   ncPermIp := p.filterMap ipOf, ncExclIp := x.filterMap ipOf }
+    | none => .error "malformed or unsupported nameConstraints"
+  else if e.critical then .ok { c with unknownCritical := oidStr e.oid :: c.unknownCritical }
+  else .ok c
 
-/-- Parse the extensions we act on; remember unknown critical ones. -/
-def parseExts (b : ByteArray) (exts : TLV) (c : Cert) : Cert :=
-  (children b exts).foldl (extStep b) c
+def applyExts : Cert → List Ext → Except String Cert
+  | c, [] => .ok c
+  | c, e :: es =>
+    match applyExt c e with
+    | .ok c' => applyExts c' es
+    | .error m => .error m
 
-theorem applyVal_unknownCritical (b : ByteArray) (parts : List TLV) (oid : String) (c : Cert) :
-    (applyVal b parts oid c).unknownCritical = c.unknownCritical := by
-  unfold applyVal
-  split
-  · rfl
-  · split
-    · rfl
-    · exact applyExt_unknownCritical _ _ _ _
+/-- Unix seconds of a certificate time (`ASN1.daysFromCivil`). -/
+def unixTime (t : Time) : Int :=
+  ASN1.daysFromCivil t.year t.month t.day * 86400 + t.hour * 3600 + t.minute * 60 + t.second
 
-theorem markCritical_mono (b : ByteArray) (parts : List TLV) (oid o : String) (c : Cert)
-    (h : o ∈ c.unknownCritical) : o ∈ (markCritical b parts oid c).unknownCritical := by
-  unfold markCritical
-  split
-  · exact List.mem_cons_of_mem _ h
-  · exact h
+/-- The LeanTLS view of a decoded certificate. -/
+def toCert (der : ByteArray) (C : Certificate) : Except String Cert :=
+  if C.sig.unused ≠ 0 then .error "signature BIT STRING with unused bits" else
+  match spkiKey C.tbs.spki with
+  | .error m => .error m
+  | .ok key =>
+    let sigAlg := algName C.sigAlg.oid
+    let pss : Except String (Option (RSA.Hash × Nat)) :=
+      if sigAlg = OID_RSA_PSS then
+        match C.sigAlg.params.bind decPss with
+        | some p => .ok (some p)
+        | none => .error "bad or unsupported RSASSA-PSS parameters"
+      else .ok none
+    match pss with
+    | .error m => .error m
+    | .ok pss =>
+      applyExts {
+        der, tbs := toBytes (tbsV C.tbs).encode, sigAlg, signature := toBytes C.sig.bytes,
+        issuer := toBytes (nameV C.tbs.issuer).encode, subject := toBytes (nameV C.tbs.subject).encode,
+        notBefore := unixTime C.tbs.validity.notBefore, notAfter := unixTime C.tbs.validity.notAfter,
+        key, pss } (C.tbs.exts.getD [])
 
-theorem extStep_mono (b : ByteArray) (c : Cert) (e : TLV) (o : String)
-    (h : o ∈ c.unknownCritical) : o ∈ (extStep b c e).unknownCritical := by
-  unfold extStep
-  split
-  · exact h
-  · rw [applyVal_unknownCritical]; exact markCritical_mono _ _ _ _ _ h
-
-theorem foldl_extStep_mono (b : ByteArray) : ∀ (es : List TLV) (c : Cert) (o : String),
-    o ∈ c.unknownCritical → o ∈ (es.foldl (extStep b) c).unknownCritical
-  | [], _, _, h => h
-  | e :: es, c, o, h => foldl_extStep_mono b es _ o (extStep_mono b c e o h)
-
-/-- **Unknown critical extensions are remembered (RFC 5280 §4.2).** "A certificate-using system
-MUST reject the certificate if it encounters a critical extension it does not recognize". Every
-extension of the certificate whose OID is not one of the four handled ones
-(basicConstraints, keyUsage, subjectAltName, extendedKeyUsage) and that is marked critical ends
-up in `unknownCritical`, which `validate` requires to be empty for the leaf and every issuer
-(`validate_sound`). So, e.g., a critical nameConstraints (2.5.29.30) rejects its CA. -/
-theorem parseExts_unknownCritical (b : ByteArray) (exts : TLV) (c : Cert) (e oidT : TLV)
-    (he : e ∈ children b exts) (ho : (children b e)[0]? = some oidT)
-    (hc : extCritical b (children b e) = true)
-    (hn : oidString b oidT ∉ ["2.5.29.19", "2.5.29.15", "2.5.29.17", "2.5.29.37"]) :
-    oidString b oidT ∈ (parseExts b exts c).unknownCritical := by
-  unfold parseExts
-  obtain ⟨l1, l2, hsplit⟩ := List.append_of_mem he
-  rw [hsplit, List.foldl_append, List.foldl_cons]
-  apply foldl_extStep_mono
-  have hnc : handledExts.contains (oidString b oidT) = false := by
-    simp only [handledExts] at hn ⊢
-    simpa using hn
-  simp only [extStep, ho]
-  rw [applyVal_unknownCritical]
-  unfold markCritical
-  rw [hc, hnc]
-  simp only [Bool.not_false, Bool.and_self, ↓reduceIte]
-  exact List.mem_cons_self
-
-def parse (der : ByteArray) : Except String Cert := do
-  let some top := tlv der 0 | throw "not DER"
-  let parts := children der top
-  let tbsT ← child? parts 0
-  let sigAlgT ← child? parts 1
-  let sigT ← child? parts 2
-  let tbsParts := children der tbsT
-  let off := if (tbsParts[0]?.map (·.tag)) == some 0xa0 then 1 else 0
-  let issuerT ← child? tbsParts (off + 2)
-  let validityT ← child? tbsParts (off + 3)
-  let subjectT ← child? tbsParts (off + 4)
-  let spkiT ← child? tbsParts (off + 5)
-  let times := children der validityT
-  let some nb := (times[0]?).bind (timeOf der) | throw "bad notBefore"
-  let some na := (times[1]?).bind (timeOf der) | throw "bad notAfter"
-  let sigOid ← child? (children der sigAlgT) 0
-  let key ← parseKey der spkiT
-  let sigAlg := oidString der sigOid
-  let pss ← if sigAlg == OID_RSA_PSS then
-      match parsePssParams der sigAlgT with
-      | some p => pure (some p)
-      | none => throw "bad or unsupported RSASSA-PSS parameters"
-    else pure none
-  let c : Cert := {
-    der, tbs := whole der tbsT, sigAlg, signature := bits der sigT,
-    issuer := whole der issuerT, subject := whole der subjectT,
-    notBefore := nb, notAfter := na, key, pss }
-  match tbsParts.find? (·.tag == 0xa3) with
-  | some wrap =>
-    match children der wrap with
-    | [exts] => return parseExts der exts c
-    | _ => return c
-  | none => return c
+/-- Parse a DER certificate: `Der.parseCertificate` (sound and complete for DER and RFC 5280's
+    structure, `Der.parseCertificate_iff`), then `toCert`. -/
+def parse (der : ByteArray) : Except String Cert :=
+  match parseCertificate (octets der) with
+  | some C => toCert der C
+  | none => .error "not a DER-encoded X.509 certificate (RFC 5280)"
 
 /-! ## signatures -/
 
@@ -416,20 +408,68 @@ def KU_KEY_CERT_SIGN : Nat := 0x0400
 
 def timeOk (c : Cert) (now : Int) : Bool := c.notBefore ≤ now && now ≤ c.notAfter
 
-/-- Depth-independent checks on an issuing certificate: inside its validity period, no unknown
-    critical extension, `cA=TRUE`, and `keyCertSign` if it has a `keyUsage` extension. -/
+/-- Depth-independent checks on an issuing certificate (an intermediate or a trust anchor that
+    signs the next certificate): inside its validity period, no unknown critical extension,
+    `cA=TRUE`, `keyCertSign` if it has a `keyUsage` extension, and `serverAuth` or
+    `anyExtendedKeyUsage` if it has an `extendedKeyUsage` extension (CA/B Forum BR §7.1.2.2, as
+    OpenSSL and browsers apply it to intermediates). -/
 def issuerOk (now : Int) (i : Cert) : Bool :=
   timeOk i now && i.unknownCritical.isEmpty && i.isCA &&
-    i.keyUsage.all (fun ku => ku &&& KU_KEY_CERT_SIGN != 0)
+    i.keyUsage.all (fun ku => ku &&& KU_KEY_CERT_SIGN != 0) && i.ekuServerAuth.getD true
+
+/-! ### name constraints (RFC 5280 §4.2.1.10)
+
+A CA's `nameConstraints` restrict the leaf's subjectAltName dNSName and iPAddress entries
+(critical or not, `applyExt`). dNSName: a base is a suffix of whole labels (case-insensitive,
+`labels`); `example.com` covers `example.com` and every name under it, `.example.com` (leading
+dot, as OpenSSL reads it) only names under it, the empty base every name. A wildcard leaf name
+`*.rest` is excluded also when the excluded base lies under `rest` (the wildcard could stand
+for it). iPAddress: a base is address ‖ mask (8 or 32 octets); an address is covered when it has
+the same length and agrees with the base address on every bit of the mask. A name is
+acceptable when it is covered by a permitted base of its form (if there are any) and by no
+excluded base. -/
+
+/-- `name` (labels) lies in the subtree of the dNSName base `base` (labels). -/
+def dnsWithin (base name : List String) : Bool :=
+  match base with
+  | [""] => true
+  | "" :: rest => rest.isSuffixOf name && rest.length < name.length
+  | _ => base.isSuffixOf name
+
+/-- A wildcard name `*.rest` could stand for a name in the subtree of `base`. -/
+def wildReaches (base name : List String) : Bool :=
+  match name with
+  | "*" :: rest => rest.isSuffixOf base
+  | _ => false
+
+def dnsNameOk (perm excl : List String) (name : String) : Bool :=
+  (perm.isEmpty || perm.any (fun b => dnsWithin (labels b) (labels name))) &&
+    !excl.any (fun b => dnsWithin (labels b) (labels name) || wildReaches (labels b) (labels name))
+
+/-- `ip` lies in the iPAddress subtree `base` (address ‖ mask). -/
+def ipWithin (base ip : ByteArray) : Bool :=
+  base.size == 2 * ip.size &&
+    (List.range ip.size).all fun k =>
+      ((octets ip).getD k 0 &&& (octets base).getD (ip.size + k) 0) ==
+        ((octets base).getD k 0 &&& (octets base).getD (ip.size + k) 0)
+
+def ipNameOk (perm excl : List ByteArray) (ip : ByteArray) : Bool :=
+  (perm.isEmpty || perm.any (ipWithin · ip)) && !excl.any (ipWithin · ip)
+
+/-- The leaf's names satisfy the name constraints of `ca`. -/
+def ncOk (ca leaf : Cert) : Bool :=
+  leaf.dnsNames.all (dnsNameOk ca.ncPermDns ca.ncExclDns) &&
+    leaf.ipAddrs.all (ipNameOk ca.ncPermIp ca.ncExclIp)
 
 /-- RFC 5280 §4.2.1.9: a CA with `pathLenConstraint` `pl` may have at most `pl` intermediate
     certificates below it in the path; `depth` is that number. -/
 def pathLenOk (pathLen : Option Nat) (depth : Nat) : Bool := pathLen.all (depth ≤ ·)
 
-/-- `i` may have issued `c`: names chain, `i` passes `issuerOk`, and `c`'s signature verifies
-    under `i`'s key (checked last, so at most one signature check). -/
-def issues (now : Int) (i c : Cert) : Bool :=
-  i.subject == c.issuer && issuerOk now i && signedBy c i.key
+/-- `i` may have issued `c` in a path for `leaf`: names chain, `i` passes `issuerOk`, the leaf's
+    names satisfy `i`'s name constraints, and `c`'s signature verifies under `i`'s key (checked
+    last, so at most one signature check). -/
+def issues (now : Int) (leaf i c : Cert) : Bool :=
+  i.subject == c.issuer && issuerOk now i && ncOk i leaf && signedBy c i.key
 
 /-- The most certificates after the leaf that are considered; later ones are ignored. -/
 def maxPool : Nat := 8
@@ -440,15 +480,17 @@ def poolOf (chain : List ByteArray) : List Cert :=
 
 /-- Row `c` (for `(leaf :: pool)[c]`), column `j` (for `pool[j]`): `pool[j]` issued it. -/
 def edgeMatrix (now : Int) (leaf : Cert) (pool : List Cert) : List (List Bool) :=
-  (leaf :: pool).map fun c => pool.map fun i => issues now i c
+  (leaf :: pool).map fun c => pool.map fun i => issues now leaf i c
 
-/-- Which trusted roots signed `c` (subject = `c`'s issuer and the signature verifies). -/
-def rootRow (roots : List Cert) (c : Cert) : List Bool :=
-  roots.map fun r => r.subject == c.issuer && signedBy c r.key
+/-- Which trusted roots issued `c` in a path for `leaf`: the same checks as `issues` (a trust
+    anchor that signs a certificate must be a CA, `issuerOk`, and its name constraints apply),
+    except `pathLenConstraint` (RFC 5280 §6.1 does not apply the anchor's). -/
+def rootRow (now : Int) (leaf : Cert) (roots : List Cert) (c : Cert) : List Bool :=
+  roots.map fun r => issues now leaf r c
 
-/-- `c` is a trusted root itself, or is signed by one. -/
-def anchored (roots : List Cert) (c : Cert) : Bool :=
-  roots.any (fun r => r.der == c.der) || (rootRow roots c).any id
+/-- `c` is a trusted root itself, or is issued by one. -/
+def anchored (now : Int) (leaf : Cert) (roots : List Cert) (c : Cert) : Bool :=
+  roots.any (fun r => r.der == c.der) || (rootRow now leaf roots c).any id
 
 /-- Breadth-first search over node indices. `frontier` holds the nodes first reached at
     `depth` (the number of intermediates from the leaf up to and including them), `seen` every
@@ -465,7 +507,8 @@ def search (pathLens : List (Option Nat)) (edges : List (List Bool)) (anchors : 
 
 /-- A path from `leaf` through `pool` to a trust anchor exists. -/
 def chainOk (roots pool : List Cert) (now : Int) (leaf : Cert) : Bool :=
-  search (pool.map (·.pathLen)) (edgeMatrix now leaf pool) ((leaf :: pool).map (anchored roots))
+  search (pool.map (·.pathLen)) (edgeMatrix now leaf pool)
+    ((leaf :: pool).map (anchored now leaf roots))
     (pool.length + 1) [0] [0] 0
 
 /-- The leaf names `host` (RFC 6125 §6.4, RFC 5280 §4.2.1.6): an IP address host (`IP.hostIP`)

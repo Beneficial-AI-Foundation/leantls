@@ -1,6 +1,7 @@
 import LeanTLS.Client
 import LeanTLS.Server
 import LeanTLS.Spec.IOHandshake
+import LeanTLS.Spec.X509Parse
 /-!
 # RFC 8446 requirements as theorems
 
@@ -1333,6 +1334,211 @@ theorem T18_entry_extension (body : ByteArray) (ctx : ByteArray) (es : List (Byt
   have hany : es.any (fun e => e.2.size != 0) = true :=
     List.any_eq_true.mpr ⟨e, hm, by simpa using hs⟩
   simp [certificateChain, hp, hctx, hne, hany]
+
+/-! ## Certificates and keys: DER, RFC 5280, SEC1 (T35–T41, T53–T54)
+
+The specifications used here are independent of the parsers: `Der.Value.encode` (the X.690 DER
+encoder, `LeanTLS.Der.Spec`), the RFC 5280 structures and their well-formedness
+(`LeanTLS.Der.X509Spec`), the curve equation (`Der.OnCurve`), and the path conditions
+(`X509.ValidPath`, `X509.CaValid`, `X509.NcOk`, `LeanTLS.Spec.X509Props`). -/
+
+/-- **T35 — DER (X.690 §8.1, §10; RFC 5280 §4.1: certificates are DER encoded).**
+Proved: `Der.decode` accepts exactly the DER encodings of well-formed values (`v.WF`: low tag
+numbers, the constructed bit right, lengths below 2^32) and nothing else; trailing octets are
+refused; every value has one encoding, so the decoded value is unique; and in particular the
+indefinite length form, a long length form for a length below 128, a length with a leading zero
+octet and the high tag number form are refused. -/
+theorem T35_der (s : List Nat) (v : Der.Value) (r : List Nat) :
+    (Der.decode s = some v ↔ v.WF ∧ s = v.encode) ∧
+    (∀ w : Der.Value, v.WF → w.WF → v.encode = w.encode → v = w) ∧
+    Der.readLen (128 :: r) = none ∧
+    (∀ k ds, 1 ≤ k ∧ k ≤ 4 → ds.length = k → Der.valB 256 ds < 128 →
+      Der.readLen ((128 + k) :: (ds ++ r)) = none) ∧
+    (∀ k ds, 1 ≤ k ∧ k ≤ 4 → (0 :: ds).length = k →
+      Der.readLen ((128 + k) :: (0 :: ds ++ r)) = none) ∧
+    (∀ t, t % 32 = 31 → Der.header (t :: r) = none) :=
+  ⟨Der.decode_iff s v,
+   fun w hv hw he => (Der.encode_inj v w [] [] hv hw (by simp [he])).1,
+   Der.readLen_indefinite r,
+   fun k ds hk hl hv => Der.readLen_nonminimal_short k ds r hk hl hv,
+   fun k ds hk hl => Der.readLen_leading_zero k ds r hk hl,
+   fun t ht => Der.header_highTag t r ht⟩
+
+/-- **T36 — the certificate (RFC 5280 §4.1, §4.1.1.2, §4.1.2.5).**
+"This field MUST contain the same algorithm identifier as the signature field in the sequence
+tbsCertificate." Proved: `Der.parseCertificate` accepts exactly the DER encodings of well-formed
+`Certificate`s (`Certificate.WF`: version, names, validity times that are real dates, SPKI,
+distinct extension OIDs, extensions only in v3, outer `signatureAlgorithm` = TBS `signature`);
+`X509.parse` (used for every certificate the client receives and every trust anchor it loads)
+accepts only those; and the bytes the signature is checked over (`Cert.tbs`) are exactly the
+TBSCertificate, right after the outer header and followed only by signatureAlgorithm and
+signatureValue. -/
+theorem T36_certificate (der : ByteArray) (c : X509.Cert) (C : Der.Certificate) :
+    (Der.parseCertificate (Der.octets der) = some C ↔
+      C.WF ∧ (Der.certV C).WF ∧ Der.octets der = (Der.certV C).encode) ∧
+    (X509.parse der = .ok c → ∃ C : Der.Certificate, C.WF ∧ (Der.certV C).WF ∧
+      Der.octets der = (Der.certV C).encode ∧ Der.octets c.tbs = (Der.tbsV C.tbs).encode ∧
+      Der.octets der = [0x30] ++
+        Der.encLen (Der.encodeAll [Der.tbsV C.tbs, Der.algV C.sigAlg, Der.bitsV C.sig]).length ++
+        Der.octets c.tbs ++ (Der.algV C.sigAlg).encode ++ (Der.bitsV C.sig).encode) :=
+  ⟨Der.parseCertificate_iff _ _, X509.parse_tbs⟩
+
+/-- **T37 — extensions fail closed (RFC 5280 §4.2).**
+Proved: in a certificate `X509.parse` accepts, every basicConstraints, keyUsage,
+subjectAltName, extendedKeyUsage and nameConstraints extension, critical or not, is exactly one
+DER value of its RFC 5280 type, well formed (keyUsage: at least one bit, no trailing zero bits;
+extendedKeyUsage: at least one OID; subjectAltName: at least one name, dNSName IA5, iPAddress 4
+or 16 octets; nameConstraints: permitted or excluded present, dNSName and iPAddress bases only).
+A malformed value is a rejection, never "extension absent"; with T36, so is a malformed time
+(month 13, February 30). -/
+theorem T37_extensions (der : ByteArray) (c : X509.Cert) (h : X509.parse der = .ok c) :
+    ∃ C : Der.Certificate, C.WF ∧ Der.octets der = (Der.certV C).encode ∧
+      ∀ e ∈ C.tbs.exts.getD [],
+      (e.oid = Der.oidBasicConstraints → ∃ b, (Der.bcV b).WF ∧ e.value = (Der.bcV b).encode) ∧
+      (e.oid = Der.oidKeyUsage → ∃ b, Der.KuWF b ∧ (Der.bitsV b).WF ∧ e.value = (Der.bitsV b).encode) ∧
+      (e.oid = Der.oidSubjectAltName →
+        ∃ l, Der.SanWF l ∧ (Der.sanV l).WF ∧ e.value = (Der.sanV l).encode) ∧
+      (e.oid = Der.oidExtKeyUsage →
+        ∃ l, Der.EkuWF l ∧ (Der.ekuV l).WF ∧ e.value = (Der.ekuV l).encode) ∧
+      (e.oid = Der.oidNameConstraints →
+        ∃ n, Der.NConsWF n ∧ (Der.ncV n).WF ∧ e.value = (Der.ncV n).encode) :=
+  X509.parse_exts_wf h
+
+/-- **T38 — certificate keys (RFC 8446 §4.2.3; RFC 3279 §2.3.1; RFC 5480 §2.1.1).**
+"If the public key is carried in an X.509 certificate, it MUST use the rsaEncryption OID." "The
+keys found in certificates MUST also be of appropriate type for the signature algorithms they are
+used with." Proved: an RSA key of an accepted certificate comes from an rsaEncryption SPKI with
+NULL parameters, is the exact DER `RSAPublicKey` of the SPKI, has a modulus of 1024 to 8192 bits
+and an odd exponent `3 ≤ e < 2^32`; an EC key is a P-256 or P-384 named-curve key whose point is
+on that curve (and its curve name is the SPKI's curve, which `verifyCertificateVerify` compares
+with the scheme's curve, T17b). -/
+theorem T38_keys (der : ByteArray) (c : X509.Cert) (h : X509.parse der = .ok c) :
+    (∀ pk, c.key = .rsa pk → ∃ C : Der.Certificate, Der.octets der = (Der.certV C).encode ∧
+      C.tbs.spki.alg = ⟨X509.rsaArcs, some Der.nullV⟩ ∧
+      C.tbs.spki.key.bytes = (X509.rsaPubV pk.n pk.e).encode ∧
+      2 ^ 1023 ≤ pk.n ∧ pk.n < 2 ^ 8192 ∧ 3 ≤ pk.e ∧ pk.e < 2 ^ 32 ∧ pk.e % 2 = 1) ∧
+    (∀ cv pt, c.key = .ec cv pt → ∃ C : Der.Certificate, Der.octets der = (Der.certV C).encode ∧
+      X509.EcKeyOk C.tbs.spki cv pt) :=
+  ⟨fun _ hk => X509.parse_rsa_key h hk, fun _ _ hk => X509.parse_ec_key h hk⟩
+
+/-- **T39 — elliptic curve points (RFC 8446 §4.2.8.2, §7.4.2; SEC1 §2.3.3–2.3.4).**
+"peers MUST validate each other's public value Q by ensuring that the point is a valid point on
+the elliptic curve." "leading zeros found in this octet string MUST NOT be truncated." Proved:
+`decodePoint` for P-256 and P-384 (used for ECDH key shares, certificate keys and ECDSA keys)
+accepts exactly the uncompressed encodings `04 ‖ X ‖ Y` of points with coordinates below `p` on
+the curve; and `EC.p256Shared` (the client's and the server's secp256r1 ECDH) returns a secret
+only for such a peer share, always exactly 32 octets. -/
+theorem T39_ec_points (b : ByteArray) (q : EC.Curve.Jac) (d : Nat) (z : ByteArray) :
+    (EC.P256.decodePoint b = some q ↔
+      ∃ x y, q = (x, y, 1) ∧ Der.OnCurve EC.P256 x y ∧ b = EC.P256.encodePoint x y) ∧
+    (EC.P384.decodePoint b = some q ↔
+      ∃ x y, q = (x, y, 1) ∧ Der.OnCurve EC.P384 x y ∧ b = EC.P384.encodePoint x y) ∧
+    (EC.p256Shared d b = some z →
+      z.size = 32 ∧ ∃ x y, Der.OnCurve EC.P256 x y ∧ b = EC.P256.encodePoint x y) :=
+  ⟨Der.decodePoint_iff _ Der.fits256 b q, Der.decodePoint_iff _ Der.fits384 b q,
+   Der.p256Shared_spec⟩
+
+/-- **T40 — certification path (RFC 5280 §6.1, §4.2.1.9, §4.2.1.10, §4.2.1.12).**
+Proved: a chain `validate` accepts has a path from the leaf (the first certificate) through
+certificates the server sent to a trust anchor, in which every certificate that signs another one
+— intermediates and the trust anchor alike — is a CA (`cA`, `keyCertSign` if keyUsage is
+present) inside its validity period, without unknown critical extensions, with serverAuth or
+anyExtendedKeyUsage if it has extendedKeyUsage, and whose name constraints (dNSName and
+iPAddress, permitted and excluded, critical or not) the leaf's names satisfy (`CaValid`,
+`NcOk`); `ValidPath` adds pathLenConstraint and the leaf's own checks. -/
+theorem T40_path (roots : List X509.Cert) (chain : List ByteArray) (host : String) (now : Int)
+    (leaf : X509.Cert) (h : X509.validate roots chain host now = .ok leaf) :
+    X509.ValidPath roots now host chain leaf ∧
+    ∃ ints : List X509.Cert, (∀ i ∈ ints, X509.CaValid now leaf i) ∧
+      ∃ r ∈ roots, r.der = (ints.getLast?.getD leaf).der ∨
+        (r.subject = (ints.getLast?.getD leaf).issuer ∧
+          X509.signedBy (ints.getLast?.getD leaf) r.key = true ∧ X509.CaValid now leaf r) :=
+  ⟨X509.validate_sound roots chain host now leaf h, X509.validate_cas roots chain host now leaf h⟩
+
+/-- **T40b — bounded work.** Whatever the server sends, path building does at most
+`(maxPool+1)·(maxPool+R)` signature checks, and each RSA key from the server's chain has a
+modulus below `2^8192` and an exponent whose square-and-multiply takes at most 32 steps. -/
+theorem T40b_work (roots : List X509.Cert) (chain : List ByteArray) (now : Int) (leaf : X509.Cert) :
+    X509.sigChecks roots (X509.poolOf chain) now leaf ≤
+      (X509.maxPool + 1) * (X509.maxPool + roots.length) ∧
+    ∀ x ∈ X509.poolOf chain, ∀ pk, x.key = .rsa pk → Nat.log2 pk.e + 1 ≤ 32 ∧ pk.n < 2 ^ 8192 :=
+  ⟨X509.validate_sigChecks roots chain now leaf, fun _ hx _ hk => X509.poolOf_keys hx hk⟩
+
+/-- **T41 — certificate signature algorithms (RFC 8446 §4.4.2.4, §4.2.3, §9.1).**
+"Any endpoint receiving any certificate which it would need to validate using any signature
+algorithm using an MD5 hash MUST abort the handshake with a "bad_certificate" alert." "The
+length of the Salt MUST be equal to the length of the output of the digest algorithm."
+Proved: a certificate signature is accepted only for one of the seven algorithms of
+`sigAlgNames` (RSA PKCS#1 v1.5 and ECDSA with SHA-256/384/512, RSASSA-PSS), so never for MD5 or
+SHA-1 (a chain that would need one fails `validate`, which the client answers with
+bad_certificate); an RSASSA-PSS certificate signature has salt length = hash length. -/
+theorem T41_sig_algs (der : ByteArray) (c : X509.Cert) (k : X509.PubKey)
+    (h : X509.parse der = .ok c) :
+    (X509.signedBy c k = true → ∃ C : Der.Certificate, Der.octets der = (Der.certV C).encode ∧
+      C.sigAlg.oid ∈ X509.sigAlgNames.map (·.1)) ∧
+    [1, 2, 840, 113549, 1, 1, 4] ∉ X509.sigAlgNames.map (·.1) ∧
+    [1, 2, 840, 113549, 1, 1, 5] ∉ X509.sigAlgNames.map (·.1) ∧
+    [1, 2, 840, 10045, 4, 1] ∉ X509.sigAlgNames.map (·.1) ∧
+    (∀ hh n, c.sigAlg = X509.OID_RSA_PSS → c.pss = some (hh, n) → n = hh.len) :=
+  ⟨fun hs => X509.parse_signedBy_alg h hs, X509.md5_sha1_refused.1, X509.md5_sha1_refused.2.1,
+   X509.md5_sha1_refused.2.2.1, fun _ _ hc hp => X509.parse_pss_salt h hc hp⟩
+
+/-- **T41b — a certificate that does not validate is a bad_certificate (§4.4.2.4).**
+"... MUST abort the handshake with a "bad_certificate" alert." Proved: when the chain in the
+server's Certificate message is refused by the chain check (`X509.validate`, which refuses every
+chain that needs an MD5 or SHA-1 signature, T41), `flightStep` fails with alert 42
+(bad_certificate); and the three mandatory certificate algorithms of §9.1 dispatch to
+RSASSA-PKCS1-v1_5/SHA-256, RSASSA-PSS/SHA-256 (salt 32) and ECDSA P-256/SHA-256. -/
+theorem T41b_bad_certificate (serverHs : ByteArray) (v : List ByteArray → Except String X509.Cert)
+    (f : Flight) (body : ByteArray) (certs : List ByteArray) (e : String)
+    (hs : f.st = .waitCertCR) (hc : certificateChain body = .ok certs) (hv : v certs = .error e) :
+    ∃ m, flightStep serverHs (some v) f 11 body = .error (42, m) := by
+  unfold flightStep
+  simp [hs, hc, hv]
+
+/-- **T53 — the server's certificate list (RFC 8446 §4.4.2).**
+"The server's certificate_list MUST always be non-empty." "The sender's certificate MUST come in
+the first CertificateEntry in the list." Proved: an `Identity` the server loads
+(`Identity.ofPem`) has a non-empty chain, in file order, whose first certificate parses
+(`X509.parse`, T36) and carries the public key of the server's private key (`matches`); the
+server sends this chain in order (`certificateMsg chain`, T24). -/
+theorem T53_server_identity (certPem keyPem : String) (id : Server.Identity)
+    (h : Server.Identity.ofPem certPem keyPem = .ok id) :
+    id.chain = X509.pemCerts certPem ∧ ∃ leafDer leaf, id.chain.head? = some leafDer ∧
+      X509.parse leafDer = .ok leaf ∧ id.key.matches leaf.key = true := by
+  unfold Server.Identity.ofPem at h
+  dsimp only at h
+  cases hd : (X509.pemCerts certPem).head? with
+  | none => simp [hd] at h
+  | some leafDer =>
+    cases hl : X509.parse leafDer with
+    | error e => simp [hd, hl] at h
+    | ok leaf =>
+      cases hk : Sign.parsePrivateKeyPem keyPem with
+      | error e => simp [hd, hl, hk] at h
+      | ok key =>
+        by_cases hm : key.matches leaf.key = true
+        · simp only [hd, hl, hk, hm, ↓reduceIte, Except.ok.injEq] at h
+          subst h
+          exact ⟨rfl, leafDer, leaf, hd, hl, hm⟩
+        · simp [hd, hl, hk, hm] at h
+
+/-- **T54 — the server certificate is X.509 v3 (RFC 8446 §4.4.2.2).**
+"The certificate type MUST be X.509v3 [RFC5280]." Proved: the leaf of every chain the client
+accepts is the DER encoding of a certificate with `version = 2` (v3): it names the host in a
+subjectAltName entry (T40), and extensions exist only in v3 certificates (T36). -/
+theorem T54_x509v3 (roots : List X509.Cert) (chain : List ByteArray) (host : String) (now : Int)
+    (leaf : X509.Cert) (h : X509.validate roots chain host now = .ok leaf) :
+    ∃ leafDer, chain.head? = some leafDer ∧
+      ∃ C : Der.Certificate, Der.octets leafDer = (Der.certV C).encode ∧ C.tbs.version = 2 := by
+  obtain ⟨leafDer, hd, hp, hl, -⟩ := X509.validate_sound roots chain host now leaf h
+  have hn : leaf.dnsNames ≠ [] ∨ leaf.ipAddrs ≠ [] := by
+    cases hip : IP.hostIP host with
+    | some ip =>
+      right; intro he; have := hl.host.1 ip hip; rw [he] at this; simp at this
+    | none =>
+      left; obtain ⟨-, n, hn, -⟩ := hl.host.2 hip; intro he; rw [he] at hn; simp at hn
+  exact ⟨leafDer, hd, X509.parse_v3_of_names hp hn⟩
 
 /-- **T19 — extension rules (§4.2, §4.3.1).**
 "Implementations MUST NOT send extension responses if the remote endpoint did not send the

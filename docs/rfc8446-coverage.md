@@ -207,7 +207,11 @@ covers it, and none of the theorems below is restated there.
   connects (unless `insecure`) only to a server whose chain is a `ValidPath`. Still not proved: signature verification
   itself (a black box in `validate_sound`; `Spec/KeysProps.lean` proves that accepted ECDSA,
   PKCS#1 v1.5 and RSA-PSS signatures pass the checks of SEC1 §4.1.4 and RFC 8017, not that the
-  curve and modular arithmetic are the group laws), revocation (not implemented) and name constraints (rejected).
+  curve and modular arithmetic are the group laws) and revocation (not implemented). Since the
+  der stream: name constraints (dNSName, iPAddress; critical or not) are enforced for every CA
+  in the path including the trust anchor, a trust anchor that signs a certificate must itself be
+  a valid CA, an intermediate with extendedKeyUsage must allow serverAuth (`X509.validate_cas`,
+  T40), and RSA keys are bounded (T40b).
 - **Looping CA chain (DoS):** fixed and proved: `X509.validate_sigChecks` bounds path building
   to `9 · (8 + R)` signature checks for `R` roots, whatever the server sends. Tested: eight
   mutually issuing CA certificates are rejected quickly (`Spec/X509.lean`).
@@ -236,7 +240,8 @@ covers it, and none of the theorems below is restated there.
   `EC.Curve.decodePoint`, and `decodePoint_sound` proves it returns only affine points on the
   curve; rows 70 and 266 (key type and signature support): `identity_ofPem_matches`,
   `Sign.certVerify_verifies` and the verification soundness theorems in `Spec/KeysProps.lean`
-  (`verifyPssSalt_sound` for PSS with any salt length, used for certificates);
-  row 155 (leaf first): `validate_sound` takes the first certificate sent as the leaf. None of
-  these proves that the IO calls the function on the right bytes, which is why the rows stay
-  `implemented-not-proved`.
+  (`verifyPssSalt_sound` for PSS with any salt length; certificates now require salt length =
+  hash length, `X509.decPss_salt`);
+  row 155 (leaf first): `validate_sound` takes the first certificate sent as the leaf. (Rows 70,
+  73, 74, 107, 155, 159, 164, 174, 256 and 266 are now `proved` by T35–T41, T53 and T54; see the
+  counts section.)
