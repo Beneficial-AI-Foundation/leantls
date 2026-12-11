@@ -107,8 +107,8 @@ open Eng
 
 /-- How a server handshake ends. -/
 inductive AcceptResult where
-  /-- handshake complete, application keys installed -/
-  | tls (serverName : Option String) (alpn : Bool)
+  /-- handshake complete, application keys installed; `suite`: the negotiated cipher suite -/
+  | tls (serverName : Option String) (alpn : Bool) (suite : Nat)
   /-- the peer did not speak TLS; these are the bytes it sent -/
   | plain (firstBytes : ByteArray)
   | failed (reason : String)
@@ -199,42 +199,45 @@ def finishedLoop (clientHs transcript : ByteArray) (earlyOffered : Bool) (ms : N
 already sent, and the encrypted flight sealed under the server handshake key, in one send; then
 the client Finished; then the application keys. -/
 def serverFinish (ident : Identity) (ms : Nat) (ch : ClientHello) (pre : ByteArray) (ccsSent : Bool)
-    (group : Nat) (pub shared : ByteArray) (alpn : Bool) : Prog AcceptResult := do
+    (group : Nat) (pub shared : ByteArray) (alpn : Bool) (suite : Nat) : Prog AcceptResult := do
   let srvRandom ← draw 32
-  let sh := serverHello srvRandom ch.sessionId group pub
+  let sh := serverHello srvRandom ch.sessionId group pub suite
   let secrets := handshakeSecrets shared (pre ++ sh)
+  let keyLen := suiteKeyLen suite
   let salt ← draw 32
   match serverFlight secrets (pre ++ sh) ident.chain ident.key alpn salt with
   | none => sFail (some 80) "signing failed"
   | some (flight, transcript) =>
-    match Dir.sendStep 22 flight (Dir.ofSecret secrets.serverHs) with
+    match Dir.sendStep 22 flight (Dir.ofSecret secrets.serverHs keyLen) with
     | (some sealed, d') => do
-      modifySt fun s => { s with wr := some d', rd := Dir.ofSecret secrets.clientHs }
+      modifySt fun s => { s with wr := some d', rd := Dir.ofSecret secrets.clientHs keyLen }
       emit (shSend ccsSent sh sealed)
       match ← finishedLoop secrets.clientHs transcript (ch.extTypes.contains 42) ms 256 .empty 0 with
       | some (a, msg) => sFail a msg
       | none => do
-        modifySt fun s => { s with rd := Dir.ofSecret (appSecrets secrets.master transcript).1,
-                                   wr := some (Dir.ofSecret (appSecrets secrets.master transcript).2) }
-        pure (.tls ch.serverName alpn)
+        modifySt fun s => { s with rd := Dir.ofSecret (appSecrets secrets.master transcript).1 keyLen,
+                                   wr := some (Dir.ofSecret (appSecrets secrets.master transcript).2 keyLen) }
+        pure (.tls ch.serverName alpn suite)
     | (none, _) => sFail (some 80) "sealing failed"
 
 /-- The ephemeral key exchange for the negotiated group (32 fresh private random bytes,
 `keyShare`), then `serverFinish`. -/
 def serverKeys (ident : Identity) (ms : Nat) (ch : ClientHello) (pre : ByteArray) (ccsSent : Bool)
-    (group : Nat) (peer : ByteArray) (alpn : Bool) : Prog AcceptResult := do
+    (group : Nat) (peer : ByteArray) (alpn : Bool) (suite : Nat) : Prog AcceptResult := do
   let priv ← draw 32
   match (keyShare group priv).2 peer with
   | none => sFail (some 47) "invalid key share"
-  | some shared => serverFinish ident ms ch pre ccsSent group (keyShare group priv).1 shared alpn
+  | some shared => serverFinish ident ms ch pre ccsSent group (keyShare group priv).1 shared alpn suite
 
 /-- After a HelloRetryRequest for group `g` (`serverDecide` = `retry`): send it with the
 compatibility CCS (`hrrSend`, Appendix D.4), read the second ClientHello, refuse it if it changed
 what the choice of `ident` depended on (`checkSecondHello`, §4.1.2) and decide with
-`serverChoice2`; §4.4.1: ClientHello1 is replaced by its message_hash in the transcript. -/
-def serverRetry (ident : Identity) (ms : Nat) (chBody1 : ByteArray) (ch1 : ClientHello) (g : Nat) :
-    Prog AcceptResult := do
-  emit (hrrSend (helloRetryRequest ch1.sessionId g))
+`serverChoice2`, which must lead to the cipher suite `suite` the HelloRetryRequest named
+(`checkRetrySuite`, §4.1.4); §4.4.1: ClientHello1 is replaced by its message_hash in the
+transcript. -/
+def serverRetry (ident : Identity) (ms : Nat) (chBody1 : ByteArray) (ch1 : ClientHello) (g : Nat)
+    (suite : Nat) : Prog AcceptResult := do
+  emit (hrrSend (helloRetryRequest ch1.sessionId g suite))
   match ← readFirstHello ms true with
   | .error (a, msg) => sFail a msg
   | .ok (chBody2, ch2) =>
@@ -243,7 +246,11 @@ def serverRetry (ident : Identity) (ms : Nat) (chBody1 : ByteArray) (ch1 : Clien
     | none =>
     match serverChoice2 ch2 g ident.key.scheme with
     | .accept group peer _ alpn =>
-      serverKeys ident ms ch2 (messageHash (hsMsg 1 chBody1) ++ helloRetryRequest ch1.sessionId g ++ hsMsg 1 chBody2) true group peer alpn
+      match checkRetrySuite suite ch2 with
+      | some a => sFail (some a) "second ClientHello leads to another cipher suite"
+      | none =>
+        serverKeys ident ms ch2 (messageHash (hsMsg 1 chBody1) ++ helloRetryRequest ch1.sessionId g suite ++
+          hsMsg 1 chBody2) true group peer alpn suite
     | .alert code => sFail (some code) s!"second ClientHello refused (alert {code})"
     | .retry _ => sFail (some 47) "second ClientHello refused"
 
@@ -271,8 +278,14 @@ def serverAccept (pickAll : Option String → List Identity) (ms : Nat) : Prog A
         | (_, .alert code) => sFail (some code) s!"negotiation failed (alert {code})"
         | (none, _) => sFail (some 80) "no identity chosen"
         | (some (ident, _), .accept group peer _ alpn) =>
-          serverKeys ident ms ch1 (hsMsg 1 chBody1) false group peer alpn
-        | (some (ident, _), .retry g) => serverRetry ident ms chBody1 ch1 g
+          -- `negotiate` accepts only when `pickSuite` finds a suite (`negotiate_accept`)
+          match pickSuite ch1 with
+          | none => sFail (some 40) "no common cipher suite"
+          | some suite => serverKeys ident ms ch1 (hsMsg 1 chBody1) false group peer alpn suite
+        | (some (ident, _), .retry g) =>
+          match pickSuite ch1 with
+          | none => sFail (some 40) "no common cipher suite"
+          | some suite => serverRetry ident ms chBody1 ch1 g suite
   | _ => pure (.failed "no data")
 
 /-! ## IO shell -/
@@ -284,6 +297,8 @@ structure Conn where
   /-- SNI host name the client asked for. -/
   serverName : Option String
   alpn : Bool
+  /-- Negotiated cipher suite (`pickSuite`). -/
+  cipherSuite : Nat
 
 inductive Accepted where
   | tls (c : Conn)
@@ -309,7 +324,7 @@ def acceptWith (t : Transport) (pickAll : Option String → List Identity) (ms :
     Async Accepted := do
   let st ← IO.mkRef ({} : St)
   match ← (serverAccept pickAll ms).interp (transportEffects t st) with
-  | .tls serverName alpn => return .tls { t, st, serverName, alpn }
+  | .tls serverName alpn suite => return .tls { t, st, serverName, alpn, cipherSuite := suite }
   | .plain b => return .plain b
   | .failed r => return .failed r
 

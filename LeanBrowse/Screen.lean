@@ -36,9 +36,9 @@ def bannerDoc (v : View) : Doc :=
   let title := if v.page.title.isEmpty then v.url.toString else v.page.title
   let t := v.transport
   let sec := if t.tls && t.verified then
-      seg .green s!"🔒 TLS 1.3 · ChaCha20-Poly1305 · {t.group} · certificate verified ({t.certCount} in chain)"
+      seg .green s!"🔒 TLS 1.3 · {t.cipher} · {t.group} · certificate verified ({t.certCount} in chain)"
     else if t.tls then
-      seg .yellow s!"TLS 1.3 · ChaCha20-Poly1305 · {t.group} · ⚠ certificate NOT verified (--insecure)"
+      seg .yellow s!"TLS 1.3 · {t.cipher} · {t.group} · ⚠ certificate NOT verified (--insecure)"
     else seg .yellow "plain HTTP · not encrypted"
   [seg .bold ("━━ " ++ title), nl, seg .dim s!"{v.url} · {v.status}", nl, sec, nl]
 

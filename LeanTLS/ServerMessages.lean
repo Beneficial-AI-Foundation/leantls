@@ -5,7 +5,8 @@ import LeanTLS.Sign
 /-!
 # TLS 1.3 server side: ClientHello parsing, negotiation, server messages (pure)
 
-The server mirrors the client: one cipher suite (`TLS_CHACHA20_POLY1305_SHA256`), key exchange
+The server mirrors the client: cipher suites TLS_CHACHA20_POLY1305_SHA256 and
+TLS_AES_128_GCM_SHA256 (the first in `supportedSuites` the client offers, `pickSuite`), key exchange
 X25519 or P-256, certificates with ECDSA P-256 or RSA keys (signed with
 `ecdsa_secp256r1_sha256` / `rsa_pss_rsae_sha256`), ALPN `http/1.1`. A HelloRetryRequest is sent
 when the client lists X25519 or P-256 in supported_groups but sent no share for either
@@ -123,6 +124,17 @@ inductive Choice where
 
 def http11 : ByteArray := ofString "http/1.1"
 
+/-- The server's cipher suite: the first of `supportedSuites` (its order of preference) that the
+    client lists; suites it does not implement are ignored (§4.1.2). -/
+def pickSuite (ch : ClientHello) : Option Nat := supportedSuites.find? (ch.suites.contains ·)
+
+/-- After a HelloRetryRequest that named `suite`, the second ClientHello must lead to the same
+    suite (§4.1.4: "Servers MUST ensure that they negotiate the same cipher suite when receiving
+    a conformant updated ClientHello"); otherwise `illegal_parameter`. `Server.accept` calls this
+    on the second ClientHello. -/
+def checkRetrySuite (suite : Nat) (ch : ClientHello) : Option Nat :=
+  if pickSuite ch = some suite then none else some 47
+
 /-- The server's group among those the client lists in supported_groups: X25519, else P-256. -/
 def pickGroup (ch : ClientHello) : Option Nat :=
   if ch.groups.contains GROUP_X25519 then some GROUP_X25519
@@ -143,7 +155,7 @@ def findShare (ch : ClientHello) : Option (Nat × ByteArray) :=
     means a HelloRetryRequest for the server's group. -/
 def negotiate (ch : ClientHello) (scheme : Nat) : Choice :=
   if !ch.versions.contains 0x0304 then .alert 70                  -- protocol_version
-  else if !ch.suites.contains TLS_CHACHA20_POLY1305_SHA256 then .alert 40  -- handshake_failure
+  else if (pickSuite ch).isNone then .alert 40                    -- handshake_failure
   else if !ch.sigAlgs.contains scheme then .alert 40
   else match pickGroup ch with
     | none => .alert 40                                          -- no supported_groups overlap
@@ -221,23 +233,26 @@ def checkSecondHello (ch1 ch2 : ClientHello) : Option Nat :=
 
 def vec24 (b : ByteArray) : ByteArray := be24 b.size ++ b
 
-/-- ServerHello body: TLS 1.3, ChaCha20-Poly1305, the server key share; echoes the session id. -/
-def serverHelloBody (random sid : ByteArray) (group : Nat) (pub : ByteArray) : ByteArray :=
-  be16 0x0303 ++ random ++ vec8 sid ++ be16 TLS_CHACHA20_POLY1305_SHA256 ++ u8 0 ++
+/-- ServerHello body: TLS 1.3, the cipher suite `suite`, the server key share; echoes the session
+    id. -/
+def serverHelloBody (random sid : ByteArray) (group : Nat) (pub : ByteArray) (suite : Nat) :
+    ByteArray :=
+  be16 0x0303 ++ random ++ vec8 sid ++ be16 suite ++ u8 0 ++
     vec16 (ext 43 (be16 0x0304) ++ ext 51 (be16 group ++ vec16 pub))
 
-def serverHello (random sid : ByteArray) (group : Nat) (pub : ByteArray) : ByteArray :=
-  Record.hsMsg 2 (serverHelloBody random sid group pub)
+def serverHello (random sid : ByteArray) (group : Nat) (pub : ByteArray) (suite : Nat) :
+    ByteArray :=
+  Record.hsMsg 2 (serverHelloBody random sid group pub suite)
 
 /-- HelloRetryRequest body (§4.1.4): a ServerHello with `random = hrrRandom`, the echoed session
-    id, our cipher suite, and exactly supported_versions = 0x0304 and key_share = the selected
-    group. -/
-def helloRetryRequestBody (sid : ByteArray) (group : Nat) : ByteArray :=
-  be16 0x0303 ++ hrrRandom ++ vec8 sid ++ be16 TLS_CHACHA20_POLY1305_SHA256 ++ u8 0 ++
+    id, the cipher suite `suite`, and exactly supported_versions = 0x0304 and key_share = the
+    selected group. -/
+def helloRetryRequestBody (sid : ByteArray) (group : Nat) (suite : Nat) : ByteArray :=
+  be16 0x0303 ++ hrrRandom ++ vec8 sid ++ be16 suite ++ u8 0 ++
     vec16 (ext 43 (be16 0x0304) ++ ext 51 (be16 group))
 
-def helloRetryRequest (sid : ByteArray) (group : Nat) : ByteArray :=
-  Record.hsMsg 2 (helloRetryRequestBody sid group)
+def helloRetryRequest (sid : ByteArray) (group : Nat) (suite : Nat) : ByteArray :=
+  Record.hsMsg 2 (helloRetryRequestBody sid group suite)
 
 def encryptedExtensions (alpn : Bool) : ByteArray :=
   Record.hsMsg 8 (vec16 (if alpn then ext 16 (vec16 (vec8 http11)) else ByteArray.empty))
@@ -283,6 +298,36 @@ theorem findShare_some (ch : ClientHello) (g : Nat) (k : ByteArray)
     have hp := List.find?_some h
     simp only [Bool.and_eq_true, beq_iff_eq] at hp
     exact ⟨hm, Or.inr hp⟩
+
+/-- The server's suite is one the client offered: ChaCha20-Poly1305 whenever offered, otherwise
+    AES-128-GCM. -/
+theorem pickSuite_some (ch : ClientHello) (s : Nat) (h : pickSuite ch = some s) :
+    s ∈ ch.suites ∧
+      (s = TLS_CHACHA20_POLY1305_SHA256 ∨
+        (s = TLS_AES_128_GCM_SHA256 ∧ TLS_CHACHA20_POLY1305_SHA256 ∉ ch.suites)) := by
+  unfold pickSuite supportedSuites at h
+  by_cases h1 : TLS_CHACHA20_POLY1305_SHA256 ∈ ch.suites
+  · simp [List.find?, h1] at h
+    subst h
+    exact ⟨h1, Or.inl rfl⟩
+  · by_cases h2 : TLS_AES_128_GCM_SHA256 ∈ ch.suites
+    · simp [List.find?, h1, h2] at h
+      subst h
+      exact ⟨h2, Or.inr ⟨rfl, h1⟩⟩
+    · simp [List.find?, h1, h2] at h
+
+theorem pickSuite_isSome (ch : ClientHello) (h : ¬ (pickSuite ch).isNone = true) :
+    ∃ s, pickSuite ch = some s := by
+  cases hp : pickSuite ch with
+  | none => rw [hp] at h; exact absurd rfl h
+  | some s => exact ⟨s, rfl⟩
+
+/-- `pickSuite` is `none` exactly when the client offers no suite the server implements. -/
+theorem pickSuite_none (ch : ClientHello) :
+    pickSuite ch = none ↔ ∀ s ∈ supportedSuites, s ∉ ch.suites := by
+  unfold pickSuite
+  rw [List.find?_eq_none]
+  simp
 
 theorem pickGroup_some (ch : ClientHello) (g : Nat) (h : pickGroup ch = some g) :
     g ∈ ch.groups ∧ (g = GROUP_X25519 ∨ g = GROUP_SECP256R1) := by

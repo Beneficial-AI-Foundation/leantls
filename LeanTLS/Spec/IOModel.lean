@@ -230,7 +230,8 @@ theorem run_tape_local (p : Prog α) (w : World) (t : Nat → UInt8)
 /-! ## What one side sends under its keys (T31)
 
 The spec is written from RFC 8446 §5.2–§5.3 and §7.2–§7.3, not from `Dir`: under traffic secret
-`sec` the keys are `trafficKeys sec`, the first record has sequence number 0 and each next record
+`sec` with AEAD key length `kl` (16 for TLS_AES_128_GCM_SHA256, 32 for
+TLS_CHACHA20_POLY1305_SHA256, fixed for a connection) the keys are `trafficKeys sec kl`, the first record has sequence number 0 and each next record
 the next number. -/
 
 /-- Concatenation of the sends. -/
@@ -247,34 +248,34 @@ theorem flat_snoc (l : List ByteArray) (b : ByteArray) : flat (l ++ [b]) = flat 
   rw [flat_append]; simp [flat]
 
 /-- Records protecting messages `ms` under traffic secret `sec`, sequence numbers `s, s+1, …`. -/
-def sealedRun (sec : ByteArray) (s : Nat) : List (UInt8 × ByteArray) → ByteArray
+def sealedRun (sec : ByteArray) (kl : Nat) (s : Nat) : List (UInt8 × ByteArray) → ByteArray
   | [] => .empty
-  | (ty, c) :: ms => sealRecord (trafficKeys sec).key (trafficKeys sec).iv s ty c ++ sealedRun sec (s + 1) ms
+  | (ty, c) :: ms => sealRecord (trafficKeys sec kl).key (trafficKeys sec kl).iv s ty c ++ sealedRun sec kl (s + 1) ms
 
-theorem sealedRun_append (sec : ByteArray) : ∀ (s : Nat) (ms1 ms2 : List (UInt8 × ByteArray)),
-    sealedRun sec s (ms1 ++ ms2) = sealedRun sec s ms1 ++ sealedRun sec (s + ms1.length) ms2
+theorem sealedRun_append (sec : ByteArray) (kl : Nat) : ∀ (s : Nat) (ms1 ms2 : List (UInt8 × ByteArray)),
+    sealedRun sec kl s (ms1 ++ ms2) = sealedRun sec kl s ms1 ++ sealedRun sec kl (s + ms1.length) ms2
   | s, [], ms2 => by simp [sealedRun]
   | s, (ty, c) :: ms1, ms2 => by
-    simp only [List.cons_append, sealedRun, sealedRun_append sec (s + 1) ms1 ms2, ByteArray.append_assoc,
+    simp only [List.cons_append, sealedRun, sealedRun_append sec kl (s + 1) ms1 ms2, ByteArray.append_assoc,
       List.length_cons]
     congr 3; omega
 
 /-- Everything sent under a sequence of traffic secrets: each secret's records from sequence
 number 0. -/
-def epochBytes : List (ByteArray × List (UInt8 × ByteArray)) → ByteArray
+def epochBytes (kl : Nat) : List (ByteArray × List (UInt8 × ByteArray)) → ByteArray
   | [] => .empty
-  | (sec, ms) :: es => sealedRun sec 0 ms ++ epochBytes es
+  | (sec, ms) :: es => sealedRun sec kl 0 ms ++ epochBytes kl es
 
-theorem epochBytes_append (es1 es2 : List (ByteArray × List (UInt8 × ByteArray))) :
-    epochBytes (es1 ++ es2) = epochBytes es1 ++ epochBytes es2 := by
+theorem epochBytes_append (kl : Nat) (es1 es2 : List (ByteArray × List (UInt8 × ByteArray))) :
+    epochBytes kl (es1 ++ es2) = epochBytes kl es1 ++ epochBytes kl es2 := by
   induction es1 with
   | nil => simp [epochBytes]
   | cons e es ih => obtain ⟨sec, ms⟩ := e; simp [epochBytes, ih, ByteArray.append_assoc]
 
 /-- The direction for traffic secret `sec` after `n` records. -/
-def dirAt (sec : ByteArray) (n : Nat) : Dir := { keys := trafficKeys sec, secret := sec, seq := n }
+def dirAt (sec : ByteArray) (kl : Nat) (n : Nat) : Dir := { keys := trafficKeys sec kl, secret := sec, seq := n }
 
-theorem dirAt_zero (sec : ByteArray) : dirAt sec 0 = Dir.ofSecret sec := rfl
+theorem dirAt_zero (sec : ByteArray) (kl : Nat) : dirAt sec kl 0 = Dir.ofSecret sec kl := rfl
 
 /-- A message a side may protect: at most 2^14 bytes of content (§5.1) of type alert,
 handshake or application data. -/
@@ -285,13 +286,13 @@ def MsgOK (m : UInt8 × ByteArray) : Prop := m.2.size ≤ maxPlaintextLen ∧ (m
 0, 1, 2, … with no gap and no repeat; the stored sending direction is the last secret's with the
 next unused sequence number; every protected message is `MsgOK`. -/
 def SealInv (pre : ByteArray) (w : World) : Prop :=
-  ∃ (es : List (ByteArray × List (UInt8 × ByteArray))) (sec : ByteArray) (ms : List (UInt8 × ByteArray)),
-    w.st.wr = some (dirAt sec ms.length) ∧ flat w.out = pre ++ epochBytes (es ++ [(sec, ms)]) ∧
+  ∃ (kl : Nat) (es : List (ByteArray × List (UInt8 × ByteArray))) (sec : ByteArray) (ms : List (UInt8 × ByteArray)),
+    w.st.wr = some (dirAt sec kl ms.length) ∧ flat w.out = pre ++ epochBytes kl (es ++ [(sec, ms)]) ∧
     ∀ e ∈ es ++ [(sec, ms)], ∀ m ∈ e.2, MsgOK m
 
-theorem seal_dirAt (sec : ByteArray) (n : Nat) (ty : UInt8) (c : ByteArray) (r : ByteArray) (d' : Dir)
-    (h : (dirAt sec n).seal ty c = some (r, d')) :
-    r = sealedRun sec n [(ty, c)] ∧ d' = dirAt sec (n + 1) := by
+theorem seal_dirAt (sec : ByteArray) (kl : Nat) (n : Nat) (ty : UInt8) (c : ByteArray) (r : ByteArray) (d' : Dir)
+    (h : (dirAt sec kl n).seal ty c = some (r, d')) :
+    r = sealedRun sec kl n [(ty, c)] ∧ d' = dirAt sec kl (n + 1) := by
   unfold Dir.seal at h
   split at h
   · simp only [Option.some.injEq, Prod.mk.injEq] at h
@@ -299,9 +300,9 @@ theorem seal_dirAt (sec : ByteArray) (n : Nat) (ty : UInt8) (c : ByteArray) (r :
     simp [sealedRun, dirAt]
   · cases h
 
-theorem sealAll_go_dirAt (ty : UInt8) (data : ByteArray) (sec : ByteArray) : ∀ (fuel off n : Nat)
-    (acc out : ByteArray) (d' : Dir), Dir.sealAll.go ty data fuel off (dirAt sec n) acc = some (out, d') →
-    ∃ cs : List ByteArray, out = acc ++ sealedRun sec n (cs.map (ty, ·)) ∧ d' = dirAt sec (n + cs.length) ∧
+theorem sealAll_go_dirAt (ty : UInt8) (data : ByteArray) (sec : ByteArray) (kl : Nat) : ∀ (fuel off n : Nat)
+    (acc out : ByteArray) (d' : Dir), Dir.sealAll.go ty data fuel off (dirAt sec kl n) acc = some (out, d') →
+    ∃ cs : List ByteArray, out = acc ++ sealedRun sec kl n (cs.map (ty, ·)) ∧ d' = dirAt sec kl (n + cs.length) ∧
       ∀ c ∈ cs, c.size ≤ maxPlaintextLen
   | 0, off, n, acc, out, d', h => by
     simp only [Dir.sealAll.go, Option.some.injEq, Prod.mk.injEq] at h
@@ -314,14 +315,14 @@ theorem sealAll_go_dirAt (ty : UInt8) (data : ByteArray) (sec : ByteArray) : ∀
     split at h
     · cases h
     · rename_i r d1 hs
-      obtain ⟨hr, hd⟩ := seal_dirAt sec n ty _ r d1 hs
+      obtain ⟨hr, hd⟩ := seal_dirAt sec kl n ty _ r d1 hs
       subst hr hd
       split at h
       · simp only [Option.some.injEq, Prod.mk.injEq] at h
         obtain ⟨rfl, rfl⟩ := h
         exact ⟨[data.extract off (off + min 16384 (data.size - off))], by simp, by simp,
           by simpa using hsz⟩
-      · obtain ⟨cs, h1, h2, h3⟩ := sealAll_go_dirAt ty data sec fuel _ (n + 1) _ out d' h
+      · obtain ⟨cs, h1, h2, h3⟩ := sealAll_go_dirAt ty data sec kl fuel _ (n + 1) _ out d' h
         refine ⟨data.extract off (off + min 16384 (data.size - off)) :: cs, ?_, ?_, ?_⟩
         · rw [h1]; simp only [List.map_cons, sealedRun, ByteArray.append_assoc, ByteArray.empty_append]
         · rw [h2]; simp only [List.length_cons]; congr 1; omega
@@ -331,28 +332,28 @@ theorem sealAll_go_dirAt (ty : UInt8) (data : ByteArray) (sec : ByteArray) : ∀
           · exact hsz
           · exact h3 c hc
 
-/-- `Dir.sendStep` from `dirAt sec n` sends exactly the next records under `sec`. -/
-theorem sendStep_dirAt (ty : UInt8) (data : ByteArray) (sec : ByteArray) (n : Nat) (out : ByteArray)
-    (d' : Dir) (h : Dir.sendStep ty data (dirAt sec n) = (some out, d')) :
-    ∃ cs : List ByteArray, out = sealedRun sec n (cs.map (ty, ·)) ∧ d' = dirAt sec (n + cs.length) ∧
+/-- `Dir.sendStep` from `dirAt sec kl n` sends exactly the next records under `sec`. -/
+theorem sendStep_dirAt (ty : UInt8) (data : ByteArray) (sec : ByteArray) (kl : Nat) (n : Nat) (out : ByteArray)
+    (d' : Dir) (h : Dir.sendStep ty data (dirAt sec kl n) = (some out, d')) :
+    ∃ cs : List ByteArray, out = sealedRun sec kl n (cs.map (ty, ·)) ∧ d' = dirAt sec kl (n + cs.length) ∧
       ∀ c ∈ cs, c.size ≤ maxPlaintextLen := by
   unfold Dir.sendStep at h
   split at h
   · rename_i o d0 hs
     simp only [Prod.mk.injEq, Option.some.injEq] at h
     obtain ⟨rfl, rfl⟩ := h
-    obtain ⟨cs, h1, h2, h3⟩ := sealAll_go_dirAt ty data sec _ _ n _ _ _ hs
+    obtain ⟨cs, h1, h2, h3⟩ := sealAll_go_dirAt ty data sec kl _ _ n _ _ _ hs
     exact ⟨cs, by simpa using h1, h2, h3⟩
   · simp at h
 
 /-- Appending records under the current secret keeps the invariant. -/
 theorem SealInv_extend (pre : ByteArray) (w : World) (es : List (ByteArray × List (UInt8 × ByteArray)))
-    (sec : ByteArray) (ms : List (UInt8 × ByteArray))
-    (hout : flat w.out = pre ++ epochBytes (es ++ [(sec, ms)])) (hok : ∀ e ∈ es ++ [(sec, ms)], ∀ m ∈ e.2, MsgOK m)
+    (sec : ByteArray) (kl : Nat) (ms : List (UInt8 × ByteArray))
+    (hout : flat w.out = pre ++ epochBytes kl (es ++ [(sec, ms)])) (hok : ∀ e ∈ es ++ [(sec, ms)], ∀ m ∈ e.2, MsgOK m)
     (more : List (UInt8 × ByteArray)) (hm : ∀ m ∈ more, MsgOK m) (st' : St)
-    (hst : st'.wr = some (dirAt sec (ms.length + more.length))) :
-    SealInv pre { w with st := st', out := w.out ++ [sealedRun sec ms.length more] } := by
-  refine ⟨es, sec, ms ++ more, by simpa using hst, ?_, ?_⟩
+    (hst : st'.wr = some (dirAt sec kl (ms.length + more.length))) :
+    SealInv pre { w with st := st', out := w.out ++ [sealedRun sec kl ms.length more] } := by
+  refine ⟨kl, es, sec, ms ++ more, by simpa using hst, ?_, ?_⟩
   · simp only [flat_snoc, hout, epochBytes_append, epochBytes, sealedRun_append, Nat.zero_add,
       ByteArray.append_assoc]
     simp
@@ -370,26 +371,26 @@ theorem alertBody_size (a : Nat) : (alertBody a).size = 2 := by simp [alertBody,
 theorem markFailed_inv (pre : ByteArray) (alert : Option Nat) (w : World) (h : SealInv pre w) :
     (run (markFailed alert) w).1 = .ok () ∧ SealInv pre (run (markFailed alert) w).2 ∧
     (run (markFailed alert) w).2.st.failed = true := by
-  obtain ⟨es, sec, ms, hwr, hout, hok⟩ := h
+  obtain ⟨kl, es, sec, ms, hwr, hout, hok⟩ := h
   simp only [markFailed, run_getSt_bind]
   split
   · rename_i a _
     simp only [hwr, alertRecord, Option.map]
-    cases hs : (dirAt sec ms.length).seal 21 (alertBody a) with
+    cases hs : (dirAt sec kl ms.length).seal 21 (alertBody a) with
     | some p =>
       obtain ⟨r, d'⟩ := p
-      obtain ⟨rfl, rfl⟩ := seal_dirAt sec _ _ _ r d' hs
+      obtain ⟨rfl, rfl⟩ := seal_dirAt sec kl _ _ _ r d' hs
       simp only [run_setSt_bind, run_emitTry]
       refine ⟨by simp, ?_, by simp⟩
-      have := SealInv_extend pre w es sec ms hout hok [(21, alertBody a)]
+      have := SealInv_extend pre w es sec kl ms hout hok [(21, alertBody a)]
         (by intro m hm; simp at hm; subst hm; exact ⟨by simp [alertBody_size, maxPlaintextLen], by simp⟩)
-        { w.st with failed := true, wr := some (dirAt sec (ms.length + 1)) } (by simp)
+        { w.st with failed := true, wr := some (dirAt sec kl (ms.length + 1)) } (by simp)
       simpa using this
     | none =>
       simp only [run_setSt]
-      exact ⟨by simp, ⟨es, sec, ms, by simp [hwr], hout, hok⟩, by simp⟩
+      exact ⟨by simp, ⟨kl, es, sec, ms, by simp [hwr], hout, hok⟩, by simp⟩
   · simp only [run_setSt]
-    exact ⟨by simp, ⟨es, sec, ms, by simp [hwr], hout, hok⟩, by simp⟩
+    exact ⟨by simp, ⟨kl, es, sec, ms, by simp [hwr], hout, hok⟩, by simp⟩
 
 /-! ## Invariants preserved by programs -/
 
@@ -423,8 +424,8 @@ def SendOnly (I : World → Prop) : Prop :=
   ∀ w w', w'.out = w.out → w'.st.wr = w.st.wr → I w → I w'
 
 theorem SealInv_sendOnly (pre : ByteArray) : SendOnly (SealInv pre) := by
-  intro w w' ho hw ⟨es, sec, ms, h1, h2, h3⟩
-  exact ⟨es, sec, ms, hw ▸ h1, ho ▸ h2, h3⟩
+  intro w w' ho hw ⟨kl, es, sec, ms, h1, h2, h3⟩
+  exact ⟨kl, es, sec, ms, hw ▸ h1, ho ▸ h2, h3⟩
 
 theorem markFailed_ok (a : Option Nat) (w : World) : (run (markFailed a) w).1 = .ok () := by
   simp only [markFailed, run_getSt_bind]
@@ -454,30 +455,30 @@ data records). -/
 theorem sendSealed_pres (pre : ByteArray) (ty : UInt8) (data : ByteArray) (hty : ty = 21 ∨ ty = 22 ∨ ty = 23) :
     Pres (SealInv pre) (sendSealed ty data) := by
   intro w h
-  obtain ⟨es, sec, ms, hwr, hout, hok⟩ := h
+  obtain ⟨kl, es, sec, ms, hwr, hout, hok⟩ := h
   simp only [sendSealed, run_getSt_bind]
   split
-  · exact ⟨es, sec, ms, hwr, hout, hok⟩
+  · exact ⟨kl, es, sec, ms, hwr, hout, hok⟩
   · simp only [hwr]
-    cases hs : Dir.sendStep ty data (dirAt sec ms.length) with
+    cases hs : Dir.sendStep ty data (dirAt sec kl ms.length) with
     | mk o d' =>
       cases o with
-      | none => exact failConn_pres pre none _ w ⟨es, sec, ms, hwr, hout, hok⟩
+      | none => exact failConn_pres pre none _ w ⟨kl, es, sec, ms, hwr, hout, hok⟩
       | some out =>
-        obtain ⟨cs, h1, h2, h3⟩ := sendStep_dirAt ty data sec ms.length out d' hs
+        obtain ⟨cs, h1, h2, h3⟩ := sendStep_dirAt ty data sec kl ms.length out d' hs
         subst h1 h2
         simp only [run_setSt_bind, run_emit]
-        have := SealInv_extend pre w es sec ms hout hok (cs.map (ty, ·))
+        have := SealInv_extend pre w es sec kl ms hout hok (cs.map (ty, ·))
           (by intro m hm; simp only [List.mem_map] at hm; obtain ⟨c, hc, rfl⟩ := hm; exact ⟨h3 c hc, hty⟩)
-          { w.st with wr := some (dirAt sec (ms.length + cs.length)) } (by simp)
+          { w.st with wr := some (dirAt sec kl (ms.length + cs.length)) } (by simp)
         simpa using this
 
 /-- After a KeyUpdate the sending direction is the next generation's, from sequence number 0. -/
 theorem SealInv_next (pre : ByteArray) (w : World) (h : SealInv pre w) :
     SealInv pre { w with st := { w.st with wr := w.st.wr.map Dir.next } } := by
-  obtain ⟨es, sec, ms, hwr, hout, hok⟩ := h
-  refine ⟨es ++ [(sec, ms)], nextTrafficSecret sec, [], ?_, ?_, ?_⟩
-  · simp [hwr, Dir.next, dirAt, Dir.ofSecret]
+  obtain ⟨kl, es, sec, ms, hwr, hout, hok⟩ := h
+  refine ⟨kl, es ++ [(sec, ms)], nextTrafficSecret sec, [], ?_, ?_, ?_⟩
+  · simp [hwr, Dir.next, dirAt, Dir.ofSecret, trafficKeys_sizes]
   · simp [hout, epochBytes_append, epochBytes, sealedRun]
   · intro e he m hm
     simp only [List.mem_append, List.mem_singleton] at he
@@ -497,22 +498,22 @@ theorem keyUpdateOp_pres (pre : ByteArray) (req : Bool) : Pres (SealInv pre) (ke
 
 theorem closeOp_pres (pre : ByteArray) : Pres (SealInv pre) closeOp := by
   intro w h
-  obtain ⟨es, sec, ms, hwr, hout, hok⟩ := h
+  obtain ⟨kl, es, sec, ms, hwr, hout, hok⟩ := h
   simp only [closeOp, run_getSt_bind]
   split
-  · exact ⟨es, sec, ms, hwr, hout, hok⟩
+  · exact ⟨kl, es, sec, ms, hwr, hout, hok⟩
   · simp only [hwr]
-    cases hs : Dir.sendStep 21 (alertBody 0) (dirAt sec ms.length) with
+    cases hs : Dir.sendStep 21 (alertBody 0) (dirAt sec kl ms.length) with
     | mk o d' =>
       cases o with
-      | none => exact ⟨es, sec, ms, by simp [hwr], hout, hok⟩
+      | none => exact ⟨kl, es, sec, ms, by simp [hwr], hout, hok⟩
       | some out =>
-        obtain ⟨cs, h1, h2, h3⟩ := sendStep_dirAt 21 _ sec ms.length out d' hs
+        obtain ⟨cs, h1, h2, h3⟩ := sendStep_dirAt 21 _ sec kl ms.length out d' hs
         subst h1 h2
         simp only [run_setSt_bind, run_emitTry]
-        have := SealInv_extend pre w es sec ms hout hok (cs.map (21, ·))
+        have := SealInv_extend pre w es sec kl ms hout hok (cs.map (21, ·))
           (by intro m hm; simp only [List.mem_map] at hm; obtain ⟨c, hc, rfl⟩ := hm; exact ⟨h3 c hc, by simp⟩)
-          { w.st with wr := some (dirAt sec (ms.length + cs.length)) } (by simp)
+          { w.st with wr := some (dirAt sec kl (ms.length + cs.length)) } (by simp)
         simpa using this
 
 /-! ### Reading records changes only the receive buffer -/
@@ -618,26 +619,26 @@ theorem readOp_pres (pre : ByteArray) (t : Bool) (ms : Nat) (total : Option Nat)
 
 /-! ## Exact sends: one record for an alert, close_notify, a KeyUpdate (T31–T33) -/
 
-theorem sendStep_small (ty : UInt8) (data sec : ByteArray) (n : Nat) (h1 : data.size ≤ maxPlaintextLen)
+theorem sendStep_small (ty : UInt8) (data sec : ByteArray) (kl : Nat) (n : Nat) (h1 : data.size ≤ maxPlaintextLen)
     (hn : n < 2 ^ 64) :
-    Dir.sendStep ty data (dirAt sec n) = (some (sealedRun sec n [(ty, data)]), dirAt sec (n + 1)) := by
+    Dir.sendStep ty data (dirAt sec kl n) = (some (sealedRun sec kl n [(ty, data)]), dirAt sec kl (n + 1)) := by
   have hm : min 16384 (data.size - 0) = data.size := by
     rw [show maxPlaintextLen = 16384 from rfl] at h1; omega
   simp only [Dir.sendStep, Dir.sealAll, Dir.sealAll.go, hm, Nat.zero_add, ByteArray.extract_zero_size,
-    Dir.seal, seqLimit, show (dirAt sec n).seq = n from rfl, hn, ite_true, ge_iff_le, Nat.le_refl,
+    Dir.seal, seqLimit, show (dirAt sec kl n).seq = n from rfl, hn, ite_true, ge_iff_le, Nat.le_refl,
     ByteArray.empty_append]
   simp [sealedRun, dirAt]
 
 /-- **An alert is exactly one record, sealed** (§6, §5.1): when a side that has not failed
 detects an error, `markFailed (some a)` sends one record, alert `a` (2 bytes, `alertBody`) under
 the current sending key and sequence number, and marks the connection failed. -/
-theorem markFailed_alert (a : Nat) (sec : ByteArray) (n : Nat) (w : World) (hf : w.st.failed = false)
-    (hwr : w.st.wr = some (dirAt sec n)) (hn : n < 2 ^ 64) :
+theorem markFailed_alert (a : Nat) (sec : ByteArray) (kl : Nat) (n : Nat) (w : World) (hf : w.st.failed = false)
+    (hwr : w.st.wr = some (dirAt sec kl n)) (hn : n < 2 ^ 64) :
     run (markFailed (some a)) w = (.ok (), { w with
-      out := w.out ++ [sealedRun sec n [(21, alertBody a)]]
-      st := { w.st with failed := true, wr := some (dirAt sec (n + 1)) } }) := by
+      out := w.out ++ [sealedRun sec kl n [(21, alertBody a)]]
+      st := { w.st with failed := true, wr := some (dirAt sec kl (n + 1)) } }) := by
   simp only [markFailed, run_getSt_bind, hf, hwr, alertRecord, Dir.seal, seqLimit,
-    show (dirAt sec n).seq = n from rfl, hn, ite_true, Option.map_some, run_setSt_bind, run_emitTry]
+    show (dirAt sec kl n).seq = n from rfl, hn, ite_true, Option.map_some, run_setSt_bind, run_emitTry]
   simp [sealedRun, dirAt, ByteArray.append_empty]
 
 /-- After a failure, or without an alert, `markFailed` sends nothing. -/
@@ -660,13 +661,13 @@ theorem markFailed_fields (a : Option Nat) (w : World) :
 
 /-- **close_notify** (§6.1): `closeOp` on a connection that has not failed sends exactly one record,
 the alert close_notify (`alertBody 0`), under the current sending key and sequence number. -/
-theorem closeOp_sends (sec : ByteArray) (n : Nat) (w : World) (hf : w.st.failed = false)
-    (hwr : w.st.wr = some (dirAt sec n)) (hn : n < 2 ^ 64) :
+theorem closeOp_sends (sec : ByteArray) (kl : Nat) (n : Nat) (w : World) (hf : w.st.failed = false)
+    (hwr : w.st.wr = some (dirAt sec kl n)) (hn : n < 2 ^ 64) :
     run closeOp w = (.ok (), { w with
-      out := w.out ++ [sealedRun sec n [(21, alertBody 0)]]
-      st := { w.st with wr := some (dirAt sec (n + 1)) } }) := by
+      out := w.out ++ [sealedRun sec kl n [(21, alertBody 0)]]
+      st := { w.st with wr := some (dirAt sec kl (n + 1)) } }) := by
   simp only [closeOp, run_getSt_bind, hf, hwr, Bool.false_eq_true, ite_false,
-    sendStep_small 21 (alertBody 0) sec n (by simp [alertBody_size, maxPlaintextLen]) hn,
+    sendStep_small 21 (alertBody 0) sec kl n (by simp [alertBody_size, maxPlaintextLen]) hn,
     run_setSt_bind, run_emitTry]
 
 /-- **After a failure nothing more is sent** (§6, §6.2): on a failed connection `writeOp`,
@@ -703,14 +704,14 @@ theorem failed_silent (w : World) (hf : w.st.failed = true) (data : ByteArray) (
 
 /-- `sendSealed` of at most 2^14 bytes on a connection that has not failed: one record under the
 current key and sequence number. -/
-theorem sendSealed_small (ty : UInt8) (data sec : ByteArray) (n : Nat) (w : World)
-    (hf : w.st.failed = false) (hwr : w.st.wr = some (dirAt sec n)) (hn : n < 2 ^ 64)
+theorem sendSealed_small (ty : UInt8) (data sec : ByteArray) (kl : Nat) (n : Nat) (w : World)
+    (hf : w.st.failed = false) (hwr : w.st.wr = some (dirAt sec kl n)) (hn : n < 2 ^ 64)
     (hs : data.size ≤ maxPlaintextLen) :
     run (sendSealed ty data) w = (.ok (), { w with
-      out := w.out ++ [sealedRun sec n [(ty, data)]]
-      st := { w.st with wr := some (dirAt sec (n + 1)) } }) := by
+      out := w.out ++ [sealedRun sec kl n [(ty, data)]]
+      st := { w.st with wr := some (dirAt sec kl (n + 1)) } }) := by
   simp only [sendSealed, run_getSt_bind, hf, hwr, Bool.false_eq_true, ite_false,
-    sendStep_small ty data sec n hs hn, run_setSt_bind, run_emit]
+    sendStep_small ty data sec kl n hs hn, run_setSt_bind, run_emit]
 
 /-- `sendSealed` on a connection that has not failed: what `Dir.sendStep` gives is sent and the
 advanced direction stored; if it refuses (sequence numbers exhausted) the connection fails. -/
@@ -730,15 +731,15 @@ theorem sendSealed_run (ty : UInt8) (data : ByteArray) (d : Dir) (w : World)
 /-- **Sending a KeyUpdate** (§4.6.3, §7.2): `keyUpdateOp` sends one record, the KeyUpdate message,
 under the current (old) sending key, and then sends with the next generation's keys
 (`nextTrafficSecret`) from sequence number 0. -/
-theorem keyUpdateOp_sends (req : Bool) (sec : ByteArray) (n : Nat) (w : World) (hf : w.st.failed = false)
-    (hwr : w.st.wr = some (dirAt sec n)) (hn : n < 2 ^ 64) :
+theorem keyUpdateOp_sends (req : Bool) (sec : ByteArray) (kl : Nat) (n : Nat) (w : World) (hf : w.st.failed = false)
+    (hwr : w.st.wr = some (dirAt sec kl n)) (hn : n < 2 ^ 64) :
     run (keyUpdateOp req) w = (.ok (), { w with
-      out := w.out ++ [sealedRun sec n [(22, hsMsg 24 (u8 (if req then 1 else 0)))]]
-      st := { w.st with wr := some (dirAt (nextTrafficSecret sec) 0) } }) := by
+      out := w.out ++ [sealedRun sec kl n [(22, hsMsg 24 (u8 (if req then 1 else 0)))]]
+      st := { w.st with wr := some (dirAt (nextTrafficSecret sec) kl 0) } }) := by
   have hs : (hsMsg 24 (u8 (if req then 1 else 0))).size ≤ maxPlaintextLen := by
     simp [hsMsg, ByteArray.size_append, maxPlaintextLen]
-  rw [keyUpdateOp, run_bind_ok (sendSealed_small 22 _ sec n w hf hwr hn hs)]
-  simp [Dir.next, dirAt, Dir.ofSecret]
+  rw [keyUpdateOp, run_bind_ok (sendSealed_small 22 _ sec kl n w hf hwr hn hs)]
+  simp [Dir.next, dirAt, Dir.ofSecret, trafficKeys_sizes]
 
 theorem parseKeyUpdate_u8 (b : Nat) (hb : b = 0 ∨ b = 1) : parseKeyUpdate (u8 b) = .ok (b = 1) := by
   rcases hb with rfl | rfl <;> rfl
@@ -748,18 +749,18 @@ theorem parseKeyUpdate_u8 (b : Nat) (hb : b = 0 ∨ b = 1) : parseKeyUpdate (u8 
 `handlePost_keyUpdate`) switches the receiving direction to the next generation; if the peer
 asked, it sends exactly one KeyUpdate (`update_not_requested`) under the old sending key and then
 sends under the next generation from sequence number 0; otherwise it sends nothing. -/
-theorem onKeyUpdate_spec (req : Bool) (sec : ByteArray) (n : Nat) (w : World) (hf : w.st.failed = false)
-    (hwr : w.st.wr = some (dirAt sec n)) (hn : n < 2 ^ 64) :
+theorem onKeyUpdate_spec (req : Bool) (sec : ByteArray) (kl : Nat) (n : Nat) (w : World) (hf : w.st.failed = false)
+    (hwr : w.st.wr = some (dirAt sec kl n)) (hn : n < 2 ^ 64) :
     run (onKeyUpdate req) w = (.ok (), { w with
-      out := w.out ++ (if req then [sealedRun sec n [(22, hsMsg 24 (u8 0))]] else [])
+      out := w.out ++ (if req then [sealedRun sec kl n [(22, hsMsg 24 (u8 0))]] else [])
       st := { w.st with
         rd := w.st.rd.next
-        wr := some (if req then dirAt (nextTrafficSecret sec) 0 else dirAt sec n) } }) := by
+        wr := some (if req then dirAt (nextTrafficSecret sec) kl 0 else dirAt sec kl n) } }) := by
   simp only [onKeyUpdate, run_modifySt_bind]
   cases req
   · simp [hwr]
   · simp only [ite_true]
-    rw [keyUpdateOp_sends false sec n { w with st := { w.st with rd := w.st.rd.next } } hf hwr hn]
+    rw [keyUpdateOp_sends false sec kl n { w with st := { w.st with rd := w.st.rd.next } } hf hwr hn]
     simp
 
 /-- `handlePost` hands every KeyUpdate to `onKeyUpdate`, after taking it out of the buffer

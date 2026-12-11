@@ -2,6 +2,7 @@ import LeanTLS.Client
 import LeanTLS.Server
 import LeanTLS.Spec.IOHandshake
 import LeanTLS.Spec.X509Parse
+import LeanTLS.Spec.AESGCM
 /-!
 # RFC 8446 requirements as theorems
 
@@ -50,10 +51,11 @@ theorem T1_nonce (iv : ByteArray) (s t : Nat) (hs : s < 2 ^ 64) (ht : t < 2 ^ 64
 changed; the first record transmitted under a particular traffic key MUST use sequence number 0."
 
 Proved: a direction made from a traffic secret (`Dir.ofSecret`, used for the handshake keys, the
-application keys and after every KeyUpdate, in `connect`, `Server.accept` and both
-`handlePost`) has sequence number 0 and a 12-byte IV. -/
-theorem T2_ofSecret (sec : ByteArray) :
-    (Dir.ofSecret sec).seq = 0 ∧ (Dir.ofSecret sec).keys.iv.size = 12 := by
+application keys and, through `Dir.next`, after every KeyUpdate, in `clientKeys`, `serverFinish`
+and `onKeyUpdate`) has sequence number 0 and a 12-byte IV, whatever the key length (16 for
+TLS_AES_128_GCM_SHA256, 32 for TLS_CHACHA20_POLY1305_SHA256). -/
+theorem T2_ofSecret (sec : ByteArray) (keyLen : Nat) :
+    (Dir.ofSecret sec keyLen).seq = 0 ∧ (Dir.ofSecret sec keyLen).keys.iv.size = 12 := by
   refine ⟨rfl, ?_⟩
   simp [Dir.ofSecret, trafficKeys]
 
@@ -287,15 +289,16 @@ theorem T2_writes (d : Dir) (ws : List (UInt8 × ByteArray)) (outs : List ByteAr
 Proved: when a direction made by `Dir.ofSecret` protects a sequence of records with `Dir.seal`,
 record `i` uses sequence number `i` (all below 2^64), and any two different records of the
 sequence use different nonces under the same key. -/
-theorem T2_no_nonce_reuse (sec : ByteArray) (ms : List (UInt8 × ByteArray)) (rs : List ByteArray)
-    (d' : Dir) (h : sealRun (Dir.ofSecret sec) ms = some (rs, d')) (i j : Nat)
-    (hi : i < ms.length) (hj : j < ms.length) (hij : i ≠ j) :
-    rs[i]? = some (sealRecord (Dir.ofSecret sec).keys.key (Dir.ofSecret sec).keys.iv i ms[i].1 ms[i].2) ∧
-    nonce (Dir.ofSecret sec).keys.iv i ≠ nonce (Dir.ofSecret sec).keys.iv j := by
+theorem T2_no_nonce_reuse (sec : ByteArray) (keyLen : Nat) (ms : List (UInt8 × ByteArray))
+    (rs : List ByteArray) (d' : Dir) (h : sealRun (Dir.ofSecret sec keyLen) ms = some (rs, d'))
+    (i j : Nat) (hi : i < ms.length) (hj : j < ms.length) (hij : i ≠ j) :
+    rs[i]? = some (sealRecord (Dir.ofSecret sec keyLen).keys.key (Dir.ofSecret sec keyLen).keys.iv
+      i ms[i].1 ms[i].2) ∧
+    nonce (Dir.ofSecret sec keyLen).keys.iv i ≠ nonce (Dir.ofSecret sec keyLen).keys.iv j := by
   obtain ⟨_, _, _, hall⟩ := sealRun_spec ms _ rs d' h
   obtain ⟨hi1, hi2⟩ := hall i hi
   obtain ⟨hj1, _⟩ := hall j hj
-  have h0 := (T2_ofSecret sec)
+  have h0 := (T2_ofSecret sec keyLen)
   rw [h0.1, Nat.zero_add] at hi1 hi2 hj1
   exact ⟨hi2, fun e => hij (nonce_injective _ h0.2 i j hi1 hj1 e)⟩
 
@@ -322,8 +325,9 @@ alert."
 
 Proved: if the AEAD rejects a record, `openChecked` (hence `Dir.open`, used for every protected
 record) answers `bad_record_mac` (20) and releases nothing; and whatever it does release passed the
-Poly1305 tag check as real byte equality (the full 16-byte tag over the received header as
-additional data and the ciphertext), and is the ChaCha20 decryption of that ciphertext. -/
+tag check as real byte equality (the full 16-byte tag over the received header as additional
+data and the ciphertext: GHASH-based for AES-128-GCM, Poly1305 for ChaCha20-Poly1305), and is the
+decryption (`AEAD.crypt`) of that ciphertext. -/
 theorem T4_bad_record_mac (key iv : ByteArray) (seq : Nat) (hdr body : ByteArray)
     (h : AEAD.openMsg key (nonce iv seq) hdr body = none) :
     openChecked key iv seq hdr body = .error 20 :=
@@ -334,7 +338,7 @@ theorem T4_released_only_if_authentic (key iv : ByteArray) (seq : Nat) (hdr body
     16 ≤ body.size ∧
     body.extract (body.size - 16) body.size =
       AEAD.tag key (nonce iv seq) hdr (body.extract 0 (body.size - 16)) ∧
-    parseInner (ChaCha20.encrypt key 1 (nonce iv seq) (body.extract 0 (body.size - 16))) =
+    parseInner (AEAD.crypt key (nonce iv seq) (body.extract 0 (body.size - 16))) =
       some (c, ty) := by
   obtain ⟨pt, hpt, _, hp, _⟩ := openChecked_ok key iv seq hdr body c ty h
   obtain ⟨h1, h2, h3⟩ := AEAD.openMsg_some _ _ _ _ _ hpt
@@ -762,9 +766,9 @@ theorem extCheck_unsupported (o a t : List Nat) (hn : t.Nodup) (hex : ∃ e ∈ 
     simp [hno e hm this]
 
 theorem checkHelloCommon_none (sid : ByteArray) (allowed : List Nat) (sh : ServerHello)
-    (h : checkHelloCommon sid allowed sh = none) :
+    (suites : List Nat) (h : checkHelloCommon sid allowed sh suites = none) :
     0x0300 < sh.legacyVersion ∧ 43 ∈ sh.extTypes ∧ sh.version = 0x0304 ∧ sh.sessionIdEcho = sid ∧
-    sh.cipherSuite = TLS_CHACHA20_POLY1305_SHA256 ∧ sh.compression = 0 ∧
+    sh.cipherSuite ∈ suites ∧ sh.compression = 0 ∧
     extCheck offeredExts allowed sh.extTypes = none := by
   unfold checkHelloCommon at h
   split at h
@@ -808,14 +812,15 @@ abort the handshake with a "protocol_version" alert."
 Proved: `helloStep` (called by `connect` on the ServerHello, and on the ServerHello after a
 HelloRetryRequest; anything but `proceed` aborts) answers `proceed` only for a ServerHello that is
 not a HelloRetryRequest, with legacy_version above 0x0300, a supported_versions extension
-selecting 0x0304, our session id echoed, our only cipher suite, compression 0, no duplicate
+selecting 0x0304, our session id echoed, a cipher suite we offered (`suites`; `connect` passes
+the list it sent in the ClientHello), compression 0, no duplicate
 extension and no extension other than supported_versions and key_share, a key share for the group
 of the share we sent (after a HelloRetryRequest: the group it asked for), and — after a
 HelloRetryRequest — the same cipher suite as the HelloRetryRequest. -/
 theorem T12_serverHello_accepted (sid : ByteArray) (g : Nat) (hrr : Option ServerHello)
-    (sh : ServerHello) (h : helloStep sid g hrr sh = .proceed) :
+    (sh : ServerHello) (suites : List Nat) (h : helloStep sid g hrr sh suites = .proceed) :
     sh.isHRR = false ∧ 0x0300 < sh.legacyVersion ∧ 43 ∈ sh.extTypes ∧ sh.version = 0x0304 ∧
-    sh.sessionIdEcho = sid ∧ sh.cipherSuite = TLS_CHACHA20_POLY1305_SHA256 ∧ sh.compression = 0 ∧
+    sh.sessionIdEcho = sid ∧ sh.cipherSuite ∈ suites ∧ sh.compression = 0 ∧
     sh.extTypes.Nodup ∧ (∀ e ∈ sh.extTypes, e = 43 ∨ e = 51) ∧ 51 ∈ sh.extTypes ∧
     sh.keyShareGroup = g ∧ (∀ h0, hrr = some h0 → sh.cipherSuite = h0.cipherSuite) := by
   unfold helloStep at h
@@ -827,7 +832,7 @@ theorem T12_serverHello_accepted (sid : ByteArray) (g : Nat) (hrr : Option Serve
     split at h
     · cases h
     · rename_i hc
-      obtain ⟨hlv, h43, hv, hsid, hcs, hcomp, hext⟩ := checkHelloCommon_none _ _ _ hc
+      obtain ⟨hlv, h43, hv, hsid, hcs, hcomp, hext⟩ := checkHelloCommon_none _ _ _ _ hc
       obtain ⟨hnd, hall⟩ := extCheck_none _ _ _ hext
       split at h
       · cases h
@@ -855,27 +860,29 @@ random ends in `DOWNGRD\x01` or `DOWNGRD\x00` makes `helloStep` abort with `ille
 (47); without the sentinel it aborts with `protocol_version` (70) (Appendix D.1: the client only
 offers TLS 1.3). By T12 no such ServerHello is ever accepted. -/
 theorem T13_downgrade (sid : ByteArray) (g : Nat) (hrr : Option ServerHello) (sh : ServerHello)
+    (suites : List Nat)
     (hH : sh.isHRR = false) (hlv : 0x0300 < sh.legacyVersion) (h43 : 43 ∉ sh.extTypes)
     (hs : sh.random.extract 24 32 = downgradeTLS12 ∨ sh.random.extract 24 32 = downgradeTLS11) :
-    helloStep sid g hrr sh = .abort 47 := by
-  have hc : checkHelloCommon sid [43, 51] sh = some 47 := by
+    helloStep sid g hrr sh suites = .abort 47 := by
+  have hc : checkHelloCommon sid [43, 51] sh suites = some 47 := by
     have : ¬ sh.legacyVersion ≤ 0x0300 := by omega
     simp [checkHelloCommon, this, h43, hs]
   simp [helloStep, hH, hc]
 
 theorem T13_tls12 (sid : ByteArray) (g : Nat) (hrr : Option ServerHello) (sh : ServerHello)
+    (suites : List Nat)
     (hH : sh.isHRR = false) (hlv : 0x0300 < sh.legacyVersion) (h43 : 43 ∉ sh.extTypes)
     (hs : ¬ (sh.random.extract 24 32 = downgradeTLS12 ∨ sh.random.extract 24 32 = downgradeTLS11)) :
-    helloStep sid g hrr sh = .abort 70 := by
-  have hc : checkHelloCommon sid [43, 51] sh = some 70 := by
+    helloStep sid g hrr sh suites = .abort 70 := by
+  have hc : checkHelloCommon sid [43, 51] sh suites = some 70 := by
     have : ¬ sh.legacyVersion ≤ 0x0300 := by omega
     simp only [checkHelloCommon, this, ↓reduceIte]
     simp only [List.contains_eq_mem, h43, decide_false, Bool.not_false, ↓reduceIte, hs]
   simp [helloStep, hH, hc]
 
 theorem T13_ssl3 (sid : ByteArray) (g : Nat) (hrr : Option ServerHello) (sh : ServerHello)
-    (hH : sh.isHRR = false) (hlv : sh.legacyVersion ≤ 0x0300) :
-    helloStep sid g hrr sh = .abort 70 := by
+    (suites : List Nat) (hH : sh.isHRR = false) (hlv : sh.legacyVersion ≤ 0x0300) :
+    helloStep sid g hrr sh suites = .abort 70 := by
   simp [helloStep, checkHelloCommon, hH, hlv]
 
 /-- **T14 — HelloRetryRequest (§4.1.4, §4.2.8, §4.2.2).**
@@ -901,14 +908,15 @@ changed — and the cookie extension copied unchanged (`clientHello ... cookie`)
   key_share for X25519 or P-256 (our supported_groups) that is not the group we already sent, or
   without key_share but with a cookie (the ClientHello then changes by the cookie);
 * a HelloRetryRequest that would not change the ClientHello is `illegal_parameter` (47). -/
-theorem T14_second_hrr (sid : ByteArray) (g : Nat) (h0 sh : ServerHello) (hH : sh.isHRR = true) :
-    helloStep sid g (some h0) sh = .abort 10 := by
+theorem T14_second_hrr (sid : ByteArray) (g : Nat) (h0 sh : ServerHello) (suites : List Nat)
+    (hH : sh.isHRR = true) :
+    helloStep sid g (some h0) sh suites = .abort 10 := by
   simp [helloStep, hH]
 
 theorem T14_retry (sid : ByteArray) (g g' : Nat) (sh : ServerHello) (cookie : Option ByteArray)
-    (h : helloStep sid g none sh = .retry g' cookie) :
+    (suites : List Nat) (h : helloStep sid g none sh suites = .retry g' cookie) :
     sh.isHRR = true ∧ 0x0300 < sh.legacyVersion ∧ sh.version = 0x0304 ∧ sh.sessionIdEcho = sid ∧
-    sh.cipherSuite = TLS_CHACHA20_POLY1305_SHA256 ∧ sh.compression = 0 ∧ sh.extTypes.Nodup ∧
+    sh.cipherSuite ∈ suites ∧ sh.compression = 0 ∧ sh.extTypes.Nodup ∧
     (∀ e ∈ sh.extTypes, e = 43 ∨ e = 51 ∨ e = 44) ∧ cookie = sh.cookie ∧
     ((51 ∈ sh.extTypes ∧ g' = sh.keyShareGroup ∧ (g' = GROUP_X25519 ∨ g' = GROUP_SECP256R1) ∧
         g' ≠ g) ∨
@@ -920,7 +928,7 @@ theorem T14_retry (sid : ByteArray) (g g' : Nat) (sh : ServerHello) (cookie : Op
     split at h
     · cases h
     · rename_i hc
-      obtain ⟨hlv, _, hv, hsid, hcs, hcomp, hext⟩ := checkHelloCommon_none _ _ _ hc
+      obtain ⟨hlv, _, hv, hsid, hcs, hcomp, hext⟩ := checkHelloCommon_none _ _ _ _ hc
       obtain ⟨hnd, hall⟩ := extCheck_none _ _ _ hext
       have hall' : ∀ e ∈ sh.extTypes, e = 43 ∨ e = 51 ∨ e = 44 := by
         intro e he; have := hall e he; simpa using this
@@ -948,10 +956,10 @@ theorem T14_retry (sid : ByteArray) (g g' : Nat) (sh : ServerHello) (cookie : Op
     repeat' split
     all_goals simp
 
-theorem T14_no_change (sid : ByteArray) (g : Nat) (sh : ServerHello) (hH : sh.isHRR = true)
-    (hc : checkHelloCommon sid [43, 51, 44] sh = none)
+theorem T14_no_change (sid : ByteArray) (g : Nat) (sh : ServerHello) (suites : List Nat)
+    (hH : sh.isHRR = true) (hc : checkHelloCommon sid [43, 51, 44] sh suites = none)
     (hsame : (51 ∈ sh.extTypes ∧ sh.keyShareGroup = g) ∨ (51 ∉ sh.extTypes ∧ sh.cookie = none)) :
-    helloStep sid g none sh = .abort 47 := by
+    helloStep sid g none sh suites = .abort 47 := by
   simp only [helloStep, hH, ↓reduceIte, Option.isSome_none, Bool.false_eq_true, hc]
   rcases hsame with ⟨h51, hg⟩ | ⟨h51, hck⟩
   · subst hg
@@ -1660,7 +1668,9 @@ KeyShareEntry values for the same group"; "In particular, MD5 [SLOTH], SHA-224, 
 be used"; "Implementations MUST NOT send a ClientHello.legacy_version ... set to 0x0300 or less".
 
 Proved: `clientHelloBody` (the only ClientHello `connect` sends) is legacy_version 0x0303, the
-random, the session id, the single suite TLS_CHACHA20_POLY1305_SHA256, compression methods
+random, the session id, the cipher suites `suites` (`connect` passes `offeredSuites cfg`, which
+only ever contains TLS_CHACHA20_POLY1305_SHA256 and TLS_AES_128_GCM_SHA256, by default in that
+order), compression methods
 `[0]`, and extensions server_name (only for a DNS name, `serverNameExt`, T22b),
 supported_groups = [X25519, P-256], signature_algorithms, signature_algorithms_cert (T44),
 ALPN, supported_versions = [0x0304], psk_key_exchange_modes, one key_share entry, and the cookie
@@ -1670,9 +1680,9 @@ schemes (0x0401, 0x0501, 0x0601, for certificate signatures only) come last ("Cl
 these values MUST list them as the lowest priority", §4.2.3). (By definition; T14 shows the
 key share group of a second ClientHello is X25519 or P-256.) -/
 theorem T22_client_hello (r sid : ByteArray) (g : Nat) (pub : ByteArray) (host : String)
-    (cookie : Option ByteArray) :
-    clientHelloBody r sid (g, pub) host cookie =
-      be16 0x0303 ++ r ++ vec8 sid ++ vec16 (be16 TLS_CHACHA20_POLY1305_SHA256) ++ vec8 (u8 0) ++
+    (cookie : Option ByteArray) (suites : List Nat) :
+    clientHelloBody r sid (g, pub) host cookie suites =
+      be16 0x0303 ++ r ++ vec8 sid ++ vec16 (concatAll (suites.map be16)) ++ vec8 (u8 0) ++
       vec16 (concatAll [
         serverNameExt host,
         ext 10 (vec16 (be16 GROUP_X25519 ++ be16 GROUP_SECP256R1)),
@@ -1684,8 +1694,10 @@ theorem T22_client_hello (r sid : ByteArray) (g : Nat) (pub : ByteArray) (host :
         ext 51 (vec16 (be16 g ++ vec16 pub))] ++
         (match cookie with | some c => ext 44 c | none => ByteArray.empty)) ∧
     (∀ s ∈ sigAlgs, 4 ≤ s / 256 ∧ s % 256 ≠ 2) ∧
-    sigAlgs = [0x0403, 0x0503, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601] :=
-  ⟨rfl, by decide, rfl⟩
+    sigAlgs = [0x0403, 0x0503, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601] ∧
+    (∀ cfg, ∀ s ∈ offeredSuites cfg, s = 0x1303 ∨ s = 0x1301) ∧
+    offeredSuites [] = [0x1303, 0x1301] :=
+  ⟨rfl, by decide, rfl, fun cfg s hs => offeredSuites_supported cfg s hs, rfl⟩
 
 /-- **T22b — no SNI for IP address literals (RFC 6066 §3, required by §9.2).** "Literal IPv4 and
 IPv6 addresses are not permitted in "HostName"."
@@ -1703,7 +1715,7 @@ theorem T22_no_sni_for_ip (host : String) :
 
 theorem negotiate_accept' (ch : ClientHello) (scheme g : Nat) (k : ByteArray) (sc : Nat)
     (alpn : Bool) (h : negotiate ch scheme = .accept g k sc alpn) :
-    0x0304 ∈ ch.versions ∧ TLS_CHACHA20_POLY1305_SHA256 ∈ ch.suites ∧ scheme ∈ ch.sigAlgs ∧
+    0x0304 ∈ ch.versions ∧ (∃ s, pickSuite ch = some s) ∧ scheme ∈ ch.sigAlgs ∧
     sc = scheme ∧ (g, k) ∈ ch.shares ∧
     ((g = GROUP_X25519 ∧ k.size = 32) ∨ (g = GROUP_SECP256R1 ∧ k.size = 65)) ∧
     alpn = ch.alpn.contains http11 ∧ (ch.alpn = [] ∨ http11 ∈ ch.alpn) := by
@@ -1718,7 +1730,7 @@ theorem negotiate_accept' (ch : ClientHello) (scheme g : Nat) (k : ByteArray) (s
   split at h; · cases h
   rename_i h4
   have h1 : 0x0304 ∈ ch.versions := by simpa using h1
-  have h2 : TLS_CHACHA20_POLY1305_SHA256 ∈ ch.suites := by simpa using h2
+  have h2 := pickSuite_isSome ch h2
   have h3 : scheme ∈ ch.sigAlgs := by simpa using h3
   split at h
   · rename_i g' k' hf
@@ -1789,8 +1801,10 @@ MUST NOT send extension responses if the remote endpoint did not send the corres
 requests."
 
 Proved: when `serverChoice` (called by `Server.accept` on the parsed ClientHello; every `alert`
-is sent and the handshake fails) accepts, the client offered TLS 1.3 in supported_versions, our
-cipher suite and the certificate's signature scheme (which the server then signs with, T24), the
+is sent and the handshake fails) accepts, the client offered TLS 1.3 in supported_versions, a
+cipher suite we implement (`pickSuite` finds one; `pickSuite_some`: the server's choice is one the
+client offered, ChaCha20-Poly1305 whenever offered, else AES-128-GCM) and the certificate's
+signature scheme (which the server then signs with, T24), the
 chosen key share is one the client sent, of the right size, for X25519 or P-256 and for a group in
 its supported_groups; legacy_version was above 0x0300; compression was exactly `[0]`; no
 extension type was repeated; signature_algorithms was present; supported_groups and key_share
@@ -1801,7 +1815,7 @@ exactly when the client offered http/1.1, and refuses a client whose ALPN list l
 repeated" is about the whole block.) -/
 theorem T23_server_accepts (ch : ClientHello) (scheme g : Nat) (k : ByteArray) (sc : Nat)
     (alpn : Bool) (h : serverChoice ch scheme = .accept g k sc alpn) :
-    0x0304 ∈ ch.versions ∧ TLS_CHACHA20_POLY1305_SHA256 ∈ ch.suites ∧ scheme ∈ ch.sigAlgs ∧
+    0x0304 ∈ ch.versions ∧ (∃ s, pickSuite ch = some s) ∧ scheme ∈ ch.sigAlgs ∧
     sc = scheme ∧ (g, k) ∈ ch.shares ∧ g ∈ ch.groups ∧
     ((g = GROUP_X25519 ∧ k.size = 32) ∨ (g = GROUP_SECP256R1 ∧ k.size = 65)) ∧
     0x0300 < ch.legacyVersion ∧ ch.compression.toList = [0] ∧ ch.extTypes.Nodup ∧
@@ -1876,12 +1890,14 @@ MUST respond by sending a "supported_versions" extension containing the selected
 
 Proved (by definition): `serverHello` (sent by `Server.accept` with the client's session id,
 `ch.sessionId`, as the echo) is legacy_version 0x0303 ‖ random ‖ the echoed session id ‖
-TLS_CHACHA20_POLY1305_SHA256 ‖ compression 0 ‖ exactly two extensions, supported_versions =
+the cipher suite `suite` (`Server.accept` passes `pickSuite` of the ClientHello it accepted) ‖
+compression 0 ‖ exactly two extensions, supported_versions =
 0x0304 and key_share; EncryptedExtensions carries only ALPN = http/1.1 and only when `alpn`
 (which by T23 means the client offered http/1.1), otherwise nothing. -/
-theorem T25_server_hello (r sid : ByteArray) (g : Nat) (pub : ByteArray) (alpn : Bool) :
-    serverHello r sid g pub =
-      Record.hsMsg 2 (be16 0x0303 ++ r ++ vec8 sid ++ be16 TLS_CHACHA20_POLY1305_SHA256 ++ u8 0 ++
+theorem T25_server_hello (r sid : ByteArray) (g : Nat) (pub : ByteArray) (suite : Nat)
+    (alpn : Bool) :
+    serverHello r sid g pub suite =
+      Record.hsMsg 2 (be16 0x0303 ++ r ++ vec8 sid ++ be16 suite ++ u8 0 ++
         vec16 (ext 43 (be16 0x0304) ++ ext 51 (be16 g ++ vec16 pub))) ∧
     encryptedExtensions alpn =
       Record.hsMsg 8 (vec16 (if alpn then ext 16 (vec16 (vec8 http11)) else ByteArray.empty)) :=
@@ -2009,10 +2025,11 @@ theorem T23c_server_alerts (ch : ClientHello) (scheme a : Nat)
     simp at this ⊢; omega
 
 theorem T23c_no_group (ch : ClientHello) (scheme : Nat) (hc : checkClientHello ch = none)
-    (hv : 0x0304 ∈ ch.versions) (hs : TLS_CHACHA20_POLY1305_SHA256 ∈ ch.suites)
+    (hv : 0x0304 ∈ ch.versions) (hs' : ∃ s, pickSuite ch = some s)
     (hsig : scheme ∈ ch.sigAlgs)
     (hno : GROUP_X25519 ∉ ch.groups ∧ GROUP_SECP256R1 ∉ ch.groups) :
     serverChoice ch scheme = .alert 40 := by
+  obtain ⟨s0, hs⟩ := hs'
   have hp : pickGroup ch = none := (pickGroup_none ch).2 hno
   unfold serverChoice
   rw [hc]
@@ -2026,16 +2043,17 @@ ClientHello, the server MUST respond with a HelloRetryRequest (Section 4.1.4) me
 Proved for `serverChoice` (called by `Server.accept`; on `retry g` it sends
 `helloRetryRequest ch.sessionId g` (T25b) and the compatibility CCS, then reads a second
 ClientHello and decides with `serverChoice2`, T23e): a ClientHello that passes the checks, offers
-TLS 1.3, our suite and the certificate's scheme, has an acceptable ALPN list, lists X25519 or
+TLS 1.3, a suite we implement and the certificate's scheme, has an acceptable ALPN list, lists X25519 or
 P-256 in supported_groups (`pickGroup`) but sent no key share for either gets a
 HelloRetryRequest for that group; and `retry g` is answered only in that situation, with `g` a
 group the client listed and that we support. -/
 theorem T23d_hrr (ch : ClientHello) (scheme g : Nat) (hc : checkClientHello ch = none)
-    (hv : 0x0304 ∈ ch.versions) (hs : TLS_CHACHA20_POLY1305_SHA256 ∈ ch.suites)
+    (hv : 0x0304 ∈ ch.versions) (hs' : ∃ s, pickSuite ch = some s)
     (hsig : scheme ∈ ch.sigAlgs) (halpn : ch.alpn = [] ∨ http11 ∈ ch.alpn)
     (hg : pickGroup ch = some g)
     (hno : ∀ s ∈ ch.shares, s.1 ≠ GROUP_X25519 ∧ s.1 ≠ GROUP_SECP256R1) :
     serverChoice ch scheme = .retry g := by
+  obtain ⟨s0, hs⟩ := hs'
   have h1 : ch.shares.find? (fun (g, k) => g == GROUP_X25519 && k.size == 32) = none := by
     rw [List.find?_eq_none]
     intro ⟨g', k⟩ hm
@@ -2062,7 +2080,7 @@ theorem T23d_hrr (ch : ClientHello) (scheme g : Nat) (hc : checkClientHello ch =
   simp [hv, hs, hsig, hg, hf, hany] <;> exact ha
 
 theorem T23d_retry_only (ch : ClientHello) (scheme g : Nat) (h : serverChoice ch scheme = .retry g) :
-    checkClientHello ch = none ∧ 0x0304 ∈ ch.versions ∧ TLS_CHACHA20_POLY1305_SHA256 ∈ ch.suites ∧
+    checkClientHello ch = none ∧ 0x0304 ∈ ch.versions ∧ (∃ s, pickSuite ch = some s) ∧
     scheme ∈ ch.sigAlgs ∧ (ch.alpn = [] ∨ http11 ∈ ch.alpn) ∧ pickGroup ch = some g ∧
     g ∈ ch.groups ∧ (g = GROUP_X25519 ∨ g = GROUP_SECP256R1) ∧
     ∀ s ∈ ch.shares, s.1 ≠ GROUP_X25519 ∧ s.1 ≠ GROUP_SECP256R1 := by
@@ -2086,7 +2104,7 @@ theorem T23d_retry_only (ch : ClientHello) (scheme g : Nat) (h : serverChoice ch
   simp only [Choice.retry.injEq] at h
   subst h
   obtain ⟨hm, hgs⟩ := pickGroup_some ch _ hg0
-  refine ⟨hc, by simpa using h1, by simpa using h2, by simpa using h3, alpn_ok_of ch h4, hg0, hm,
+  refine ⟨hc, by simpa using h1, pickSuite_isSome ch h2, by simpa using h3, alpn_ok_of ch h4, hg0, hm,
     hgs, ?_⟩
   intro ⟨g1, k1⟩ hs
   constructor <;> intro he <;> apply hany <;> exact List.any_eq_true.mpr ⟨_, hs, by simp_all⟩
@@ -2150,10 +2168,12 @@ theorem T23f_no_skip (skipped len err : Nat) : Server.skipEarly false skipped le
 same format as a ServerHello message, ... the special value [random] ... SHA-256 of
 "HelloRetryRequest""; it carries supported_versions and key_share (the selected group only).
 Proved (by definition): `helloRetryRequest` is legacy_version 0x0303 ‖ `hrrRandom` ‖ the echoed
-session id ‖ our suite ‖ compression 0 ‖ supported_versions = 0x0304, key_share = `group`. -/
-theorem T25b_hello_retry (sid : ByteArray) (g : Nat) :
-    helloRetryRequest sid g =
-      Record.hsMsg 2 (be16 0x0303 ++ hrrRandom ++ vec8 sid ++ be16 TLS_CHACHA20_POLY1305_SHA256 ++
+session id ‖ the cipher suite `suite` (`Server.accept` passes `pickSuite` of the first
+ClientHello, and requires the second ClientHello to lead to the same one, `checkRetrySuite`,
+T51) ‖ compression 0 ‖ supported_versions = 0x0304, key_share = `group`. -/
+theorem T25b_hello_retry (sid : ByteArray) (g suite : Nat) :
+    helloRetryRequest sid g suite =
+      Record.hsMsg 2 (be16 0x0303 ++ hrrRandom ++ vec8 sid ++ be16 suite ++
         u8 0 ++ vec16 (ext 43 (be16 0x0304) ++ ext 51 (be16 g))) := rfl
 
 theorem alertBody_fields (a : Nat) (ha : a < 256) :
@@ -2201,13 +2221,13 @@ The client and server IO operations are the engine programs interpreted with soc
 (`setSt {}`), so whatever state a world holds before, the run is the same (§4: a connection's
 keys and state are its own). -/
 theorem T28_engine (c : Conn) (sc : Server.Conn) (data : ByteArray) (req : Bool) (p : Prog α) (w : World)
-    (host : String) (roots : List X509.Cert) (ins : Bool) (ms total : Nat) (s : St)
+    (host : String) (roots : List X509.Cert) (ins : Bool) (ms total : Nat) (su : List Nat) (s : St)
     (pick : Option String → List Server.Identity) :
     c.write data = (writeOp data).interp c.effects ∧ c.keyUpdate req = (keyUpdateOp req).interp c.effects ∧
     sc.write data = (writeOp data).interp sc.effects ∧ sc.keyUpdate req = (keyUpdateOp req).interp sc.effects ∧
     sc.close = closeOp.interp sc.effects ∧
     run p w = ((p.interp modelEffects).run w).run ∧
-    run (clientConnect host roots ins ms total) { w with st := s } = run (clientConnect host roots ins ms total) w ∧
+    run (clientConnect host roots ins ms total su) { w with st := s } = run (clientConnect host roots ins ms total su) w ∧
     run (Server.serverAccept pick ms) { w with st := s } = run (Server.serverAccept pick ms) w :=
   ⟨rfl, rfl, rfl, rfl, rfl, run_eq_interp p w,
    by rw [clientConnect_eq, run_setSt_bind, run_setSt_bind],
@@ -2223,19 +2243,20 @@ Proved for every input stream and tape: the first output is the ClientHello (ran
 key from the tape); `clientHello1` passes the same random and session id on after an HRR; the
 second ClientHello is preceded by the compatibility CCS and carries the same random and session id,
 the cookie and one share for the HRR group. -/
-theorem T29_flights (host : String) (roots : List X509.Cert) (ins : Bool) (ms total : Nat) (w : World)
+theorem T29_flights (host : String) (roots : List X509.Cert) (ins : Bool) (ms total : Nat) (su : List Nat) (w : World)
     (dl : Int) (random sid ch : ByteArray) (share : ByteArray × (ByteArray → Option ByteArray))
     (sh1 : ServerHello) (body1 : ByteArray) (g : Nat) (cookie : Option ByteArray) :
-    (∃ rest ds, (run (clientConnect host roots ins ms total) w).2.out =
+    (∃ rest ds, (run (clientConnect host roots ins ms total su) w).2.out =
       w.out ++ chRecord true (clientHello (seg w.tape w.pos 32) (seg w.tape (w.pos + 32) 32)
-        (GROUP_X25519, (keyShare GROUP_X25519 (seg w.tape (w.pos + 32 + 32) 32)).1) host) :: rest ∧
-      (run (clientConnect host roots ins ms total) w).2.draws =
+        (GROUP_X25519, (keyShare GROUP_X25519 (seg w.tape (w.pos + 32 + 32) 32)).1) host none su) :: rest ∧
+      (run (clientConnect host roots ins ms total su) w).2.draws =
         w.draws ++ [(w.pos, 32), (w.pos + 32, 32), (w.pos + 32 + 32, 32)] ++ ds) ∧
-    (∃ rest, (run (clientRetry host roots ins ms dl random sid ch share sh1 body1 g cookie) w).2.out =
+    (∃ rest, (run (clientRetry host roots ins ms dl random sid ch share sh1 body1 g cookie su) w).2.out =
       w.out ++ ccsRecord :: chRecord false (clientHello random sid
         (if g = GROUP_X25519 then (GROUP_X25519, share.1) else (g, (keyShare g (seg w.tape w.pos 32)).1))
-        host cookie) :: rest) :=
-  ⟨clientConnect_first host roots ins ms total w, clientRetry_sends host roots ins ms dl random sid ch share sh1 body1 g cookie w⟩
+        host cookie su) :: rest) :=
+  ⟨clientConnect_first host roots ins ms total su w,
+   clientRetry_sends host roots ins ms dl random sid ch share sh1 body1 g cookie su w⟩
 
 open Model in
 /-- **T30 — fresh randomness** (§4.1.2 "32 bytes generated by a secure random number generator",
@@ -2269,13 +2290,13 @@ theorem T31_seal_inv (pre data : ByteArray) (req t : Bool) (ms : Nat) (total : O
       Pres (SealInv pre) closeOp ∧ Pres (SealInv pre) (readOp t ms total)) ∧
     ∃ (shared : ByteArray) (a : AuthFlight), so sh.keyShare = some shared ∧
       (∃ out d', Dir.sendStep 22 (clientFinalFlight (handshakeSecrets shared (tr ++ hsMsg 2 shb)).clientHs a)
-          (Dir.ofSecret (handshakeSecrets shared (tr ++ hsMsg 2 shb)).clientHs) = (some out, d') ∧
+          (Dir.ofSecret (handshakeSecrets shared (tr ++ hsMsg 2 shb)).clientHs (suiteKeyLen sh.cipherSuite)) = (some out, d') ∧
         w'.out = w.out ++ (if sc then [] else [ccsRecord]) ++ [out]) ∧
       (a.certReq = none → w'.out = w.out ++ (if sc then [] else [ccsRecord]) ++
-        [sealedRun (handshakeSecrets shared (tr ++ hsMsg 2 shb)).clientHs 0
+        [sealedRun (handshakeSecrets shared (tr ++ hsMsg 2 shb)).clientHs (suiteKeyLen sh.cipherSuite) 0
           [(22, hsMsg 20 (finishedVerify (handshakeSecrets shared (tr ++ hsMsg 2 shb)).clientHs a.f.transcript))]]) ∧
-      w'.st.wr = some (Dir.ofSecret (appSecrets (handshakeSecrets shared (tr ++ hsMsg 2 shb)).master a.f.transcript).1) ∧
-      w'.st.rd = Dir.ofSecret (appSecrets (handshakeSecrets shared (tr ++ hsMsg 2 shb)).master a.f.transcript).2 :=
+      w'.st.wr = some (Dir.ofSecret (appSecrets (handshakeSecrets shared (tr ++ hsMsg 2 shb)).master a.f.transcript).1 (suiteKeyLen sh.cipherSuite)) ∧
+      w'.st.rd = Dir.ofSecret (appSecrets (handshakeSecrets shared (tr ++ hsMsg 2 shb)).master a.f.transcript).2 (suiteKeyLen sh.cipherSuite) :=
   ⟨⟨writeOp_pres pre data, keyUpdateOp_pres pre req, closeOp_pres pre, readOp_pres pre t ms total⟩,
    clientKeys_ok host roots ins ms dl g so tr sc sh shb w w' info hf h⟩
 
@@ -2286,20 +2307,20 @@ prior to sending its next Application Data record"; §7.2). Sending: one KeyUpda
 old key, then the next generation from sequence number 0. Receiving: the receive direction moves
 to the next generation; if asked, one KeyUpdate (not requested) under the old sending key, then the
 sending direction moves; otherwise nothing is sent. `handlePost` runs exactly this for a KeyUpdate. -/
-theorem T32_key_update (req : Bool) (sec : ByteArray) (n : Nat) (w : World) (hf : w.st.failed = false)
-    (hwr : w.st.wr = some (dirAt sec n)) (hn : n < 2 ^ 64) (t : Bool) (k : Nat) (body rest : ByteArray)
+theorem T32_key_update (req : Bool) (sec : ByteArray) (kl : Nat) (n : Nat) (w : World) (hf : w.st.failed = false)
+    (hwr : w.st.wr = some (dirAt sec kl n)) (hn : n < 2 ^ 64) (t : Bool) (k : Nat) (body rest : ByteArray)
     (hp : parseHs w.st.hsbuf = some (24, body, rest)) (hk : postHandshake t 24 body rest = .keyUpdate req) :
     run (keyUpdateOp req) w = (.ok (), { w with
-      out := w.out ++ [sealedRun sec n [(22, hsMsg 24 (u8 (if req then 1 else 0)))]]
-      st := { w.st with wr := some (dirAt (nextTrafficSecret sec) 0) } }) ∧
+      out := w.out ++ [sealedRun sec kl n [(22, hsMsg 24 (u8 (if req then 1 else 0)))]]
+      st := { w.st with wr := some (dirAt (nextTrafficSecret sec) kl 0) } }) ∧
     run (onKeyUpdate req) w = (.ok (), { w with
-      out := w.out ++ (if req then [sealedRun sec n [(22, hsMsg 24 (u8 0))]] else [])
+      out := w.out ++ (if req then [sealedRun sec kl n [(22, hsMsg 24 (u8 0))]] else [])
       st := { w.st with
         rd := w.st.rd.next
-        wr := some (if req then dirAt (nextTrafficSecret sec) 0 else dirAt sec n) } }) ∧
+        wr := some (if req then dirAt (nextTrafficSecret sec) kl 0 else dirAt sec kl n) } }) ∧
     run (handlePost t (k + 1)) w =
       run (onKeyUpdate req >>= fun _ => handlePost t k) { w with st := { w.st with hsbuf := rest } } :=
-  ⟨keyUpdateOp_sends req sec n w hf hwr hn, onKeyUpdate_spec req sec n w hf hwr hn,
+  ⟨keyUpdateOp_sends req sec kl n w hf hwr hn, onKeyUpdate_spec req sec kl n w hf hwr hn,
    handlePost_keyUpdate t k w body rest req hp hk⟩
 
 open Model in
@@ -2313,16 +2334,16 @@ close_notify unless the connection failed; after a failure nothing is sent; `rea
 end-of-data only after close_notify (then returns it at once without receiving). The client's
 handshake and reads have deadlines: every receive is right after a clock reading before the
 deadline and waits at most until it; past the deadline nothing is received and the handshake fails. -/
-theorem T33_deadline (a : Nat) (sec : ByteArray) (n : Nat) (w : World) (hf : w.st.failed = false)
-    (hwr : w.st.wr = some (dirAt sec n)) (hn : n < 2 ^ 64) (data : ByteArray) (req t : Bool) (ms : Nat)
-    (total : Option Nat) (dl : Option Int) (host : String) (roots : List X509.Cert) (ins : Bool) (d : Int)
+theorem T33_deadline (a : Nat) (sec : ByteArray) (kl : Nat) (n : Nat) (w : World) (hf : w.st.failed = false)
+    (hwr : w.st.wr = some (dirAt sec kl n)) (hn : n < 2 ^ 64) (data : ByteArray) (req t : Bool) (ms : Nat)
+    (total : Option Nat) (dl : Option Int) (host : String) (roots : List X509.Cert) (ins : Bool) (su : List Nat) (d : Int)
     (p : Prog α) (hg : Good (some d) none p) (hc : ∀ i, w.ticks ≤ i → d ≤ w.clock i) :
     run (markFailed (some a)) w = (.ok (), { w with
-      out := w.out ++ [sealedRun sec n [(21, alertBody a)]]
-      st := { w.st with failed := true, wr := some (dirAt sec (n + 1)) } }) ∧
+      out := w.out ++ [sealedRun sec kl n [(21, alertBody a)]]
+      st := { w.st with failed := true, wr := some (dirAt sec kl (n + 1)) } }) ∧
     run closeOp w = (.ok (), { w with
-      out := w.out ++ [sealedRun sec n [(21, alertBody 0)]]
-      st := { w.st with wr := some (dirAt sec (n + 1)) } }) ∧
+      out := w.out ++ [sealedRun sec kl n [(21, alertBody 0)]]
+      st := { w.st with wr := some (dirAt sec kl (n + 1)) } }) ∧
     (∀ w : World, w.st.failed = true →
       (run (writeOp data) w).2.out = w.out ∧ (run (keyUpdateOp req) w).2.out = w.out ∧
       (run closeOp w).2.out = w.out ∧ (run (readOp t ms total) w).2.out = w.out) ∧
@@ -2330,11 +2351,11 @@ theorem T33_deadline (a : Nat) (sec : ByteArray) (n : Nat) (w : World) (hf : w.s
       w'.st.closed = true ∧ (w.st.closed = true ∨
         ∃ d p ty hdr body, readStep d p (some (ty, hdr, body)) = .closeNotify)) ∧
     (∀ k (w : World), w.st.failed = false → w.st.closed = true → run (readLoop t ms dl (k + 1)) w = (.ok .eod, w)) ∧
-    Good (some d) none (clientStart host roots ins ms d) ∧
+    Good (some d) none (clientStart host roots ins ms d su) ∧
     (run p w).2.recvs = w.recvs := by
-  refine ⟨markFailed_alert a sec n w hf hwr hn, closeOp_sends sec n w hf hwr hn, fun w hw => ?_,
+  refine ⟨markFailed_alert a sec kl n w hf hwr hn, closeOp_sends sec kl n w hf hwr hn, fun w hw => ?_,
     readLoop_eod t ms dl, fun k w h1 h2 => readLoop_after_close t ms dl k w h1 h2,
-    clientStart_good host roots ins ms none, hg.run_no_recv w hc (by simp)⟩
+    clientStart_good host roots ins ms su none, hg.run_no_recv w hc (by simp)⟩
   have := failed_silent w hw data req t ms total
   exact ⟨this.1, this.2.1, this.2.2.1, this.2.2.2.1⟩
 
@@ -2346,12 +2367,12 @@ TLSCiphertext length at most 2^14 + 256; "Handshake messages MUST NOT ... zero-l
 handshake and every connection operation sends, on every path, is a sequence of such records
 (including the second ClientHello with any cookie: `plainRecords` fragments it). The record reader
 gives the same result whatever the version bytes are. -/
-theorem T34_records (host : String) (roots : List X509.Cert) (ins : Bool) (ms total : Nat)
+theorem T34_records (host : String) (roots : List X509.Cert) (ins : Bool) (ms total : Nat) (su : List Nat)
     (pick : Option String → List Server.Identity) (data : ByteArray) (req t : Bool) (tot : Option Nat)
     (p : Prog α) (dl : Option Int) (l : Option Int) (hp : Good dl l p) (w : World)
     (ty n : Nat) (v v' frag rest : ByteArray) (hty : ty < 256) (hv : v.size = 2)
     (hv' : v'.size = 2) (hf : frag.size = n) (hn : n < 65536) :
-    Good none none (clientConnect host roots ins ms total) ∧ Good none none (Server.serverAccept pick ms) ∧
+    Good none none (clientConnect host roots ins ms total su) ∧ Good none none (Server.serverAccept pick ms) ∧
     Good none none (writeOp data) ∧ Good none none (readOp t ms tot) ∧
     Good none none (keyUpdateOp req) ∧ Good none none closeOp ∧
     (∃ new, (run p w).2.out = w.out ++ new ∧ ∀ b ∈ new, Wire b) ∧
@@ -2359,7 +2380,241 @@ theorem T34_records (host : String) (roots : List X509.Cert) (ins : Bool) (ms to
         (fun p => (p.1.map fun r => (r.1, r.2.2), p.1.toBool, if p.1.toBool then p.2 else .empty)) =
       (takeRecord (u8 ty ++ v' ++ be16 n ++ frag ++ rest)).map
         (fun p => (p.1.map fun r => (r.1, r.2.2), p.1.toBool, if p.1.toBool then p.2 else .empty)) :=
-  ⟨clientConnect_good _ _ _ _ _ _, serverAccept_good _ _ _, writeOp_good _ _, readOp_good _ _ _ _,
+  ⟨clientConnect_good _ _ _ _ _ _ _, serverAccept_good _ _ _, writeOp_good _ _, readOp_good _ _ _ _,
    keyUpdateOp_good _ _, closeOp_good _, hp.run_out w, takeRecord_version ty n v v' frag rest hty hv hv' hf hn⟩
+
+/-! ## TLS_AES_128_GCM_SHA256 (RFC 8446 §9.1, §5.2, §5.3, Appendix B.4; FIPS 197; SP 800-38D) -/
+
+/-- **T49 — AES-128 (FIPS 197), the block cipher of TLS_AES_128_GCM_SHA256 (§9.1, Appendix B.4).**
+"A TLS-compliant application MUST implement the TLS_AES_128_GCM_SHA256 [GCM] cipher suite".
+
+Proved: the S-box is the affine map of FIPS 197 §5.1.1 applied to the multiplicative inverse in
+GF(2^8) (`ginv`, which is the inverse: `a • ginv a = 1` for every non-zero byte, `ginv 0 = 0`);
+the Boolean circuit the compiled code evaluates instead (`@[csimp] sbox_eq_sboxCT`; no table,
+no branch) is that S-box at every byte, and so is the branch-free `xtimeCT` for `xtime`; the MixColumns constants `xtime`, `xtime ⊕ id` are multiplication by `{02}`, `{03}`; the
+cipher maps every input to one 16-byte block; and the FIPS 197 Appendix A.1, B and C.1 vectors
+hold (evaluated by the kernel on the specification functions). -/
+theorem T49_aes (b : UInt8) :
+    AES.sbox b = AES.affine (AES.ginv b) ∧ AES.sboxCT b = AES.sbox b ∧
+    AES.xtimeCT b = AES.xtime b ∧
+    (b ≠ 0 → AES.gmul b (AES.ginv b) = 1) ∧ AES.ginv 0 = 0 ∧
+    AES.xtime b = AES.gmul b 2 ∧ (AES.xtime b ^^^ b) = AES.gmul b 3 ∧
+    (∀ k x, (AES.encrypt k x).size = 16) ∧
+    AES.encrypt (ofHex "2b7e151628aed2a6abf7158809cf4f3c") (ofHex "3243f6a8885a308d313198a2e0370734") =
+      ofHex "3925841d02dc09fbdc118597196a0b32" ∧
+    AES.encrypt (ofHex "000102030405060708090a0b0c0d0e0f") (ofHex "00112233445566778899aabbccddeeff") =
+      ofHex "69c4e0d86a7b0430d8cdb78070b4c55a" :=
+  ⟨rfl, (AES.sbox_eq_sboxCT_at b).symm, (AES.xtime_eq_xtimeCT_at b).symm, AES.ginv_mul b, AES.ginv_zero, (AES.xtime_eq_gmul b).1,
+    (AES.xtime_eq_gmul b).2, AES.encrypt_size, Spec.AESGCM.aes128_appB, Spec.AESGCM.aes128_appC1⟩
+
+/-- **T50 — AES-128-GCM as the record layer's AEAD (§5.2, Appendix B.4; SP 800-38D).**
+"AEAD algorithms take as input a single key, a nonce, a plaintext, and "additional data" to be
+included in the authentication check" ... "If the decryption fails, the receiver MUST terminate
+the connection with a "bad_record_mac" alert."
+
+Proved, for every 16-byte key (the key length the key schedule derives for
+TLS_AES_128_GCM_SHA256, T52), nonce, additional data and message:
+* the compiled GF(2^128) multiplication (`@[csimp] gfmul_eq_gfmulFast`) is Algorithm 1;
+* `AEAD.sealMsg` is GCM-AE's `C ‖ T` (Algorithm 4, 128-bit tag) and `AEAD.openMsg` is GCM-AD
+  (Algorithm 5) on `C ‖ T`: the plaintext exactly when `T` equals the tag recomputed from `C` and
+  the additional data (compared with `ctEq`, which scans every byte), `none` otherwise;
+* opening what was sealed returns it; GCM-AD inverts GCM-AE;
+* for a given ciphertext and additional data exactly one 16-byte tag is accepted, the recomputed
+  one: a changed tag, or a ciphertext or header whose recomputed tag differs, is refused (and
+  `openChecked` then answers `bad_record_mac`, T4);
+* with a 96-bit nonce (every record nonce: 12-byte IV, T1/T2a) the pre-counter block is
+  `nonce ‖ 0^31 ‖ 1`;
+* McGrew–Viega test case 4 (partial block, 20 bytes of additional data) holds, evaluated by the
+  kernel on the specification. -/
+theorem T50_gcm (k n a m c : ByteArray) (hk : k.size = 16) :
+    (∀ x y, GCM.gfmulFast x y = GCM.gfmul x y) ∧
+    AEAD.sealMsg k n a m = (GCM.encrypt k n a m).1 ++ (GCM.encrypt k n a m).2 ∧
+    AEAD.openMsg k n a c = (if c.size < 16 then none else
+      GCM.decrypt k n a (c.extract 0 (c.size - 16)) (c.extract (c.size - 16) c.size)) ∧
+    AEAD.openMsg k n a (AEAD.sealMsg k n a m) = some m ∧
+    GCM.decrypt k n a (GCM.encrypt k n a m).1 (GCM.encrypt k n a m).2 = some m ∧
+    (∀ t, t.size = 16 → ((AEAD.openMsg k n a (c ++ t)).isSome ↔ t = GCM.tag k n a c)) ∧
+    (n.size = 12 → GCM.j0 (GCM.hashKey k) n = n ++ beN 4 1) ∧
+    GCM.encrypt Spec.AESGCM.k3 (ofHex "cafebabefacedbaddecaf888") Spec.AESGCM.a4 Spec.AESGCM.p4 =
+      (ofHex ("42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e" ++
+              "21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091"),
+       ofHex "5bc94fbc3221a5db94fae95ae7121a47") := by
+  refine ⟨GCM.gfmulFast_eq, AEAD.sealMsg_gcm k n a m hk, AEAD.openMsg_gcm k n a c hk,
+    AEAD.openMsg_sealMsg k n a m, GCM.decrypt_encrypt k n a m, fun t ht => ?_,
+    fun hn => by simp [GCM.j0, hn], Spec.AESGCM.gcm_tc4⟩
+  have hs : (c ++ t).size = c.size + 16 := by simp [ByteArray.size_append, ht]
+  have hc : (c ++ t).extract 0 c.size = c := ByteArray.extract_append_eq_left rfl
+  have hct : (c ++ t).extract c.size (c.size + 16) = t :=
+    ByteArray.extract_append_eq_right rfl (by omega)
+  rw [AEAD.openMsg_gcm k n a _ hk, hs, if_neg (by omega), Nat.add_sub_cancel, hc, hct]
+  unfold GCM.decrypt
+  split <;> simp_all
+
+/-- **T51 — cipher suite negotiation with both suites (§4.1.1, §4.1.2, §4.1.3, §4.1.4, §9.1).**
+"A client which receives a cipher suite that was not offered MUST abort the handshake with an
+"illegal_parameter" alert." "If the list contains cipher suites that the server does not
+recognize, support, or wish to use, the server MUST ignore those cipher suites and process the
+remaining ones as usual." "Servers MUST ensure that they negotiate the same cipher suite when
+receiving a conformant updated ClientHello".
+
+Proved:
+* client: what `connect` offers (`offeredSuites cfg`, sent in `clientHelloBody`, T22) contains only
+  TLS_CHACHA20_POLY1305_SHA256 and TLS_AES_128_GCM_SHA256; by default both, ChaCha20-Poly1305
+  first; configured with only AES-128-GCM it offers only that; `helloStep` proceeds only with a
+  suite from the list it is given (`connect` gives it the offered list), and the key length used
+  from then on is `suiteKeyLen` of that suite: 16 bytes for AES-128-GCM, 32 for ChaCha20-Poly1305;
+* server: `pickSuite` (the suite `Server.accept` puts in its ServerHello and HelloRetryRequest)
+  is one the client offered — ChaCha20-Poly1305 whenever offered, otherwise AES-128-GCM; it
+  depends only on the client's suite list, and only on the supported suites in it (others are
+  ignored); with no supported suite, a ClientHello that passes `checkClientHello` and offers TLS
+  1.3 gets `handshake_failure` (40); after a HelloRetryRequest for `suite`, `checkRetrySuite`
+  accepts the second ClientHello only if it leads to the same suite. -/
+theorem T51_suites (cfg suites : List Nat) (sid : ByteArray) (g : Nat) (hrr : Option ServerHello)
+    (sh : ServerHello) (ch ch' : ClientHello) (scheme suite : Nat) :
+    (∀ s ∈ offeredSuites cfg, s = TLS_CHACHA20_POLY1305_SHA256 ∨ s = TLS_AES_128_GCM_SHA256) ∧
+    offeredSuites [] = [TLS_CHACHA20_POLY1305_SHA256, TLS_AES_128_GCM_SHA256] ∧
+    offeredSuites [TLS_AES_128_GCM_SHA256] = [TLS_AES_128_GCM_SHA256] ∧
+    (helloStep sid g hrr sh suites = .proceed → sh.cipherSuite ∈ suites) ∧
+    suiteKeyLen TLS_AES_128_GCM_SHA256 = 16 ∧ suiteKeyLen TLS_CHACHA20_POLY1305_SHA256 = 32 ∧
+    (∀ s, pickSuite ch = some s → s ∈ ch.suites ∧
+      (s = TLS_CHACHA20_POLY1305_SHA256 ∨
+        (s = TLS_AES_128_GCM_SHA256 ∧ TLS_CHACHA20_POLY1305_SHA256 ∉ ch.suites))) ∧
+    (ch.suites.filter (· ∈ supportedSuites) = ch'.suites.filter (· ∈ supportedSuites) →
+      pickSuite ch = pickSuite ch') ∧
+    (checkClientHello ch = none → 0x0304 ∈ ch.versions →
+      (∀ s ∈ supportedSuites, s ∉ ch.suites) → serverChoice ch scheme = .alert 40) ∧
+    (checkRetrySuite suite ch = none ↔ pickSuite ch = some suite) := by
+  refine ⟨fun s hs => offeredSuites_supported cfg s hs, rfl, rfl,
+    fun h => (T12_serverHello_accepted sid g hrr sh suites h).2.2.2.2.2.1, rfl, rfl,
+    pickSuite_some ch, fun hf => ?_, fun hc hv hno => ?_, ?_⟩
+  · have congr : ∀ (l : List Nat) (p q : Nat → Bool), (∀ s ∈ l, p s = q s) → l.find? p = l.find? q := by
+      intro l p q h
+      induction l with
+      | nil => rfl
+      | cons a t ih =>
+        simp only [List.find?_cons]
+        rw [h a (by simp), ih (fun s hs => h s (by simp [hs]))]
+    have key : ∀ c : ClientHello, pickSuite c =
+        supportedSuites.find? (fun s => (c.suites.filter (· ∈ supportedSuites)).contains s) :=
+      fun c => congr _ _ _ (fun s hs => by simp [List.mem_filter, hs])
+    rw [key ch, key ch', hf]
+  · have hp : pickSuite ch = none := (pickSuite_none ch).2 hno
+    unfold serverChoice
+    rw [hc]
+    unfold negotiate
+    simp [hv, hp]
+  · unfold checkRetrySuite
+    split <;> simp_all
+
+/-- **T52 — the record layer with either suite (§5.2, §5.3, §5.5, §7.3, Appendix B.4).**
+"[sender_write_key = HKDF-Expand-Label(Secret, "key", "", key_length)]"; "An AEAD algorithm used
+in TLS 1.3 MUST NOT produce an expansion greater than 255 octets"; "the first record transmitted
+under a particular traffic key MUST use sequence number 0".
+
+Proved: a direction made for suite `suite` (`Dir.ofSecret sec (suiteKeyLen suite)`, what
+`connect` and `Server.accept` build for the handshake and application keys) has a key of
+`suiteKeyLen suite` bytes (16 for AES-128-GCM, 32 for ChaCha20-Poly1305), a 12-byte IV and
+sequence number 0, and `Dir.next` (every KeyUpdate) keeps the key length, so the suite. Every
+record `Dir.seal` produces under a 16-byte key is the header followed by GCM-AE's `C ‖ T` of
+`content ‖ type` with the record nonce as IV and the header as additional data; under a 32-byte
+key it is ChaCha20 and the Poly1305 tag. For both, the AEAD adds exactly 16 bytes and a sealed
+record opens through `openChecked` (what `Dir.open` runs) to exactly the content and type. All of
+T1–T9 are stated for every key, hence hold for both suites. -/
+theorem T52_record (sec : ByteArray) (suite : Nat) (d d' : Dir) (ty : UInt8) (c r : ByteArray)
+    (h : d.seal ty c = some (r, d')) :
+    (Dir.ofSecret sec (suiteKeyLen suite)).keys.key.size = suiteKeyLen suite ∧
+    (Dir.ofSecret sec (suiteKeyLen suite)).keys.iv.size = 12 ∧
+    (Dir.ofSecret sec (suiteKeyLen suite)).seq = 0 ∧
+    d.next.keys.key.size = d.keys.key.size ∧ d.next.seq = 0 ∧ d.next.keys.iv.size = 12 ∧
+    (d.keys.key.size = 16 →
+      r = header (c.size + 17) ++
+        ((GCM.encrypt d.keys.key (nonce d.keys.iv d.seq) (header (c.size + 17)) (inner c ty 0)).1 ++
+         (GCM.encrypt d.keys.key (nonce d.keys.iv d.seq) (header (c.size + 17)) (inner c ty 0)).2)) ∧
+    (d.keys.key.size = 32 →
+      r = header (c.size + 17) ++
+        (ChaCha20.encrypt d.keys.key 1 (nonce d.keys.iv d.seq) (inner c ty 0) ++
+          AEAD.chachaTag d.keys.key (nonce d.keys.iv d.seq) (header (c.size + 17))
+            (ChaCha20.encrypt d.keys.key 1 (nonce d.keys.iv d.seq) (inner c ty 0)))) ∧
+    (∀ k n a m, (AEAD.sealMsg k n a m).size = m.size + 16) ∧
+    (ty ≠ 0 → c.size ≤ maxPlaintextLen → ((ty = 21 ∨ ty = 22) → c.size ≠ 0) →
+      openChecked d.keys.key d.keys.iv d.seq (r.extract 0 5) (r.extract 5 r.size) = .ok (c, ty)) := by
+  obtain ⟨_, hr, _, _, _⟩ := T2_seal d ty c r d' h
+  refine ⟨by simp [Dir.ofSecret, trafficKeys], by simp [Dir.ofSecret, trafficKeys], rfl,
+    by simp [Dir.next, Dir.ofSecret, trafficKeys], rfl,
+    by simp [Dir.next, Dir.ofSecret, trafficKeys], fun hk => ?_, fun hk => ?_,
+    AEAD.sealMsg_size, fun hty hc hne => ?_⟩
+  · rw [hr, sealRecord_eq, AEAD.sealMsg_gcm _ _ _ _ hk]
+  · rw [hr, sealRecord_eq, AEAD.sealMsg_chacha _ _ _ _ (by omega)]
+  · subst hr
+    exact openChecked_sealRecord _ _ _ ty hty c hc hne
+
+/-! ## Operation traces of the secret-handling code (side channels; review finding G6)
+
+Not RFC 8446 sentences. Model: `LeanTLS.Leak`. Each function below is written once over a monad
+with a `tick` operation; the binaries run it in `Id` (no events; `X.f = Id.run (X.fM ...)` is
+the definition, restated as `rfl`), the theorems run it in `Leak.Rec`, which records every
+event. **Constant trace** = the recorded sequence of operations and memory indices is the same
+for every value of the secret inputs. The model does not see the cost of an operation itself
+(GMP `Nat` arithmetic depends on operand sizes; branches inside an operation counted as one
+event, such as the exceptional cases of `EC.Curve.add`); it is not a statement about time. -/
+
+/-- **T59 — the AEADs and the tag comparison.** The record tag comparison (`ctEq`), Poly1305,
+the AES-128 cipher and key schedule (the S-box is the circuit `sboxCT`: no table read at a
+secret index, T49), GCM's keystream and GHASH (masked selections, no branch on `H` or the data)
+have traces that depend on lengths only. -/
+theorem T59_aead_trace (a b a' b' key key' msg msg' w w' x x' icb icb' : ByteArray) (h h' n : Nat) :
+    ctEq a b = Id.run (ctEqM a b) ∧ Poly1305.macFast key msg = Id.run (Poly1305.macFastM key msg) ∧
+    AES.cipherW w x = Id.run (AES.cipherM w x) ∧ GCM.ghash h x = Id.run (GCM.ghashM h x) ∧
+    GCM.keystream key icb n = Id.run (GCM.keystreamM key icb n) ∧
+    (a.size = a'.size → b.size = b'.size →
+      Leak.trace (ctEqM (m := Leak.Rec) a b) = Leak.trace (ctEqM (m := Leak.Rec) a' b')) ∧
+    (msg.size = msg'.size → Leak.trace (Poly1305.macFastM (m := Leak.Rec) key msg) =
+      Leak.trace (Poly1305.macFastM (m := Leak.Rec) key' msg')) ∧
+    Leak.trace (AES.cipherM (m := Leak.Rec) w x) = Leak.trace (AES.cipherM (m := Leak.Rec) w' x') ∧
+    Leak.trace (AES.keyExpansionM (m := Leak.Rec) key) =
+      Leak.trace (AES.keyExpansionM (m := Leak.Rec) key') ∧
+    Leak.trace (GCM.keystreamM (m := Leak.Rec) key icb n) =
+      Leak.trace (GCM.keystreamM (m := Leak.Rec) key' icb' n) ∧
+    (x.size = x'.size →
+      Leak.trace (GCM.ghashM (m := Leak.Rec) h x) = Leak.trace (GCM.ghashM (m := Leak.Rec) h' x')) := by
+  refine ⟨rfl, rfl, rfl, rfl, rfl, fun ha hb => ?_, fun hm => ?_, ?_, AES.keyExpansion_trace key key',
+    ?_, fun hx => ?_⟩
+  · rw [ctEq_trace, ctEq_trace, ha, hb]
+  · rw [Poly1305.macFast_trace, Poly1305.macFast_trace, hm]
+  · rw [AES.cipher_trace, AES.cipher_trace]
+  · rw [GCM.keystream_trace, GCM.keystream_trace]
+  · rw [GCM.ghash_trace, GCM.ghash_trace, hx]
+
+/-- **T60 — elliptic-curve secrets.** The X25519 ladder (key shares and shared secrets) and
+`smulFixed` (P-256 key generation, ECDH and the ECDSA nonce multiplication, `Sign.ecdsaSign_def`)
+have the same trace for every scalar and point. The variable-time `smul` (used only on public
+scalars, in signature verification) does not: `2` and `3`, of the same bit length, differ. -/
+theorem T60_ecc_trace (c : EC.Curve) (k u k' u' : Nat) (pt pt' : EC.Curve.Jac) :
+    X25519.ladderXZ k u = Id.run (X25519.ladderXZM k u) ∧
+    c.smulFixed k pt = Id.run (c.smulFixedM k pt) ∧ c.smul k pt = Id.run (c.smulM k pt) ∧
+    Leak.trace (X25519.ladderXZM (m := Leak.Rec) k u) =
+      Leak.trace (X25519.ladderXZM (m := Leak.Rec) k' u') ∧
+    Leak.trace (c.smulFixedM (m := Leak.Rec) k pt) = Leak.trace (c.smulFixedM (m := Leak.Rec) k' pt') ∧
+    Leak.trace (c.smulM (m := Leak.Rec) 2 pt) ≠ Leak.trace (c.smulM (m := Leak.Rec) 3 pt) :=
+  ⟨rfl, rfl, rfl, X25519.ladderXZ_trace_eq k u k' u', c.smulFixed_trace_eq k k' pt pt',
+    c.smul_not_constant_trace pt⟩
+
+/-- **T61 — RSA private exponentiation.** Both private exponentiations of RSA-PSS signing
+(`Sign.blindedPow`) use `RSA.powModCT` — square, multiply and arithmetic select for every bit of
+`d` — whose trace is the same for every base, modulus and exponent of the same bit length; it is
+modular exponentiation, and blinded signing still returns `m ^ d mod n`. -/
+theorem T61_rsa_trace (b e m b' e' m' n d x u : Nat) :
+    RSA.powModCT b e m = Id.run (RSA.powModCTM b e m) ∧ RSA.powModCT b e m = b ^ e % m ∧
+    (Nat.log2 e = Nat.log2 e' →
+      Leak.trace (RSA.powModCTM (μ := Leak.Rec) b e m) =
+        Leak.trace (RSA.powModCTM (μ := Leak.Rec) b' e' m')) ∧
+    Sign.blindedPow n d x u = (let t := RSA.powModCT u d n
+      match Sign.modInv t n with
+      | some ti => if t * ti % n == 1 then RSA.powModCT (u * x % n) d n * ti % n
+          else RSA.powModCT x d n
+      | none => RSA.powModCT x d n) ∧
+    Sign.blindedPow n d x u = x ^ d % n :=
+  ⟨rfl, RSA.powModCT_eq_pow b e m, RSA.powModCT_trace_eq b e m b' e' m', rfl,
+    (Sign.blindedPow_eq n d x u).trans (RSA.powMod_eq x d n)⟩
 
 end LeanTLS.Requirements

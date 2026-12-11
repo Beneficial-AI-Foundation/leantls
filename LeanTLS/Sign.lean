@@ -26,11 +26,20 @@ Lean cannot state or prove timing, so this is what the code does, not a guarante
   exponentiated.
 * Both are proved to return exactly what the unblinded code returned (`ecdsaSign_eq_ref`,
   `pssSign_eq_ref`).
-* What remains: `Nat` arithmetic is GMP-backed and variable-time in operand size; `RSA.powMod`
-  branches on each bit of the (fixed) private exponent, so its operation count depends on the
-  exponent's Hamming weight (the same for every signature); `EC.Curve.double`/`add` keep their
-  branches for exceptional points. This removes the largest leaks (nonce bit length, unblinded
-  exponentiation of attacker-known values), not all of them.
+* RSA private exponentiations use `RSA.powModCT` (square, multiply, arithmetic select for every
+  bit of `d`; `RSA.powModCT_eq_pow`), not the square-and-multiply `RSA.powMod` that branches on
+  each exponent bit.
+* In the operation-trace model of `LeanTLS.Leak`, proved: `EC.Curve.smulFixed_trace` (the trace
+  of `k·G` is the same for every `k`), `RSA.powModCT_trace_eq` (the same for every exponent of
+  the same bit length), `X25519.ladderXZ_trace`; `EC.Curve.smul_not_constant_trace` shows the
+  variable-time `smul` fails the model.
+* What remains outside the model: `Nat` arithmetic is GMP-backed and variable-time in operand
+  size; `EC.Curve.double`/`add` keep their branches for exceptional points (counted as one
+  operation each). Measured by an independent review: `smulFixed`'s time still falls by about
+  0.7 µs per leading zero bit of the nonce. The nonce is not blinded with a multiple of `n`
+  (keeping `ecdsaSign_eq_ref` would need the group law, not proved here). These remove the
+  largest leaks (nonce bit length in the iteration count, skipped additions, exponent-bit
+  branches, unblinded exponentiation of attacker-known values), not all of them.
 -/
 namespace LeanTLS.Sign
 open LeanTLS ASN1
@@ -144,10 +153,12 @@ def ecdsaSign (c : EC.Curve) (d : Nat) (digest : ByteArray) : Option (Nat × Nat
   let s := invBlinded c.n k (nonceBlind c d k digest) * ((e + r * d) % c.n) % c.n
   if r == 0 || s == 0 then none else some (r, s)
 
-/-- **The signer multiplies the nonce with `smulFixed`** (by definition). Lean's type system
-cannot forbid calling the variable-time `EC.Curve.smul` on a secret, so this theorem pins the
-code: any change of `ecdsaSign` to another multiplication (e.g. `smul`) breaks it. (`ecPub`,
-`EC.p256Keygen` and `EC.p256Shared` also use `smulFixed`; that is checked by reading.) -/
+/-- **The signer multiplies the nonce with `smulFixed`** (by definition, `rfl`), so
+`EC.Curve.smulFixed_trace` is about the multiplication the signer performs. Lean's type system
+cannot forbid calling the variable-time `EC.Curve.smul` on a secret; this statement names the
+code, so a signer changed to another multiplication needs this statement changed too (a
+functional theorem such as `ecdsaSign_eq_ref` would not notice). (`ecPub`, `EC.p256Keygen` and
+`EC.p256Shared` also use `smulFixed`; that is checked by reading.) -/
 theorem ecdsaSign_def (c : EC.Curve) (d : Nat) (digest : ByteArray) :
     ecdsaSign c d digest = (do
       let k ← rfc6979 c d digest
@@ -232,14 +243,14 @@ blinding, the unblinding factor is computed, not derived from `e·d ≡ 1`, so e
 unblinded result (`blindedPow_eq`) needs no number theory. Costs a second private
 exponentiation. If `t` has no inverse (`gcd(u, n) ≠ 1`, negligible) the unblinded value is used. -/
 def blindedPow (n d m u : Nat) : Nat :=
-  let t := RSA.powMod u d n
+  let t := RSA.powModCT u d n
   match modInv t n with
-  | some ti => if t * ti % n == 1 then RSA.powMod (u * m % n) d n * ti % n else RSA.powMod m d n
-  | none => RSA.powMod m d n
+  | some ti => if t * ti % n == 1 then RSA.powModCT (u * m % n) d n * ti % n else RSA.powModCT m d n
+  | none => RSA.powModCT m d n
 
 theorem blindedPow_eq (n d m u : Nat) : blindedPow n d m u = RSA.powMod m d n := by
   unfold blindedPow
-  simp only [RSA.powMod_eq]
+  simp only [RSA.powModCT_eq_pow, RSA.powMod_eq]
   split
   · split
     · rename_i h

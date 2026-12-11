@@ -43,7 +43,7 @@ def main (args : List String) : IO UInt32 := do
       let auth := if c.verified then
           s!"certificate verified ({c.peerCerts.length} in chain)"
         else "certificate NOT verified (--insecure)"
-      err s!"[leantls] TLS 1.3 with {host}: ChaCha20-Poly1305, {c.group}; {auth}"
+      err s!"[leantls] TLS 1.3 with {host}: {TLS13.suiteName c.cipherSuite}, {c.group}; {auth}"
       c.writeString s!"GET {target} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: leantls/0.2\r\nConnection: close\r\n\r\n"
       let (body, broken) ← readToEnd c
       c.close

@@ -147,31 +147,31 @@ theorem alertRecord_wire (wr : Option Dir) (a : Nat) (r : ByteArray) (wr' : Opti
       exact h.1 ▸ seal_wire d 21 _ p.1 p.2 (by simp [alertBody_pos]) hs
 
 theorem plainRecords_ch (v : Nat) (hv : v = 0x0303 ∨ v = 0x0301) (r sid : ByteArray) (sh : Nat × ByteArray)
-    (host : String) (c : Option ByteArray) : Wire (plainRecords 22 v (clientHello r sid sh host c)) :=
+    (host : String) (c : Option ByteArray) (su : List Nat) : Wire (plainRecords 22 v (clientHello r sid sh host c su)) :=
   plainRecords_hs v 1 _ hv
 
-theorem plainRecords_sh (r sid : ByteArray) (g : Nat) (pub : ByteArray) :
-    Wire (plainRecords 22 0x0303 (serverHello r sid g pub)) := plainRecords_hs _ 2 _ (by decide)
+theorem plainRecords_sh (r sid : ByteArray) (g : Nat) (pub : ByteArray) (su : Nat) :
+    Wire (plainRecords 22 0x0303 (serverHello r sid g pub su)) := plainRecords_hs _ 2 _ (by decide)
 
-theorem plainRecords_hrr (sid : ByteArray) (g : Nat) :
-    Wire (plainRecords 22 0x0303 (helloRetryRequest sid g)) := plainRecords_hs _ 2 _ (by decide)
+theorem plainRecords_hrr (sid : ByteArray) (g su : Nat) :
+    Wire (plainRecords 22 0x0303 (helloRetryRequest sid g su)) := plainRecords_hs _ 2 _ (by decide)
 
 /-- The ClientHello records (`chRecord`, both versions) are well-formed. -/
 theorem chRecord_ch (i : Bool) (r sid : ByteArray) (sh : Nat × ByteArray) (host : String)
-    (c : Option ByteArray) : Wire (chRecord i (clientHello r sid sh host c)) := by
+    (c : Option ByteArray) (su : List Nat) : Wire (chRecord i (clientHello r sid sh host c su)) := by
   cases i
   · exact plainRecords_hs 0x0303 1 _ (by decide)
   · exact plainRecords_hs 0x0301 1 _ (by decide)
 
 /-- What the server sends with a HelloRetryRequest (`hrrSend`) is well-formed. -/
-theorem hrrSend_wire (sid : ByteArray) (g : Nat) : Wire (Server.hrrSend (helloRetryRequest sid g)) :=
-  (plainRecords_hrr sid g).append ccsRecord_wire
+theorem hrrSend_wire (sid : ByteArray) (g su : Nat) : Wire (Server.hrrSend (helloRetryRequest sid g su)) :=
+  (plainRecords_hrr sid g su).append ccsRecord_wire
 
 /-- What the server sends with its ServerHello (`shSend`) is well-formed when the sealed flight is. -/
-theorem shSend_wire (c : Bool) (r sid : ByteArray) (g : Nat) (pub sealed : ByteArray) (h : Wire sealed) :
-    Wire (Server.shSend c (serverHello r sid g pub) sealed) := by
+theorem shSend_wire (c : Bool) (r sid : ByteArray) (g : Nat) (pub sealed : ByteArray) (su : Nat) (h : Wire sealed) :
+    Wire (Server.shSend c (serverHello r sid g pub su) sealed) := by
   unfold Server.shSend
-  refine ((plainRecords_sh r sid g pub).append ?_).append h
+  refine ((plainRecords_sh r sid g pub su).append ?_).append h
   cases c
   · exact ccsRecord_wire
   · exact Wire.nil
@@ -286,11 +286,11 @@ macro_rules | `(tactic| wire_step) => `(tactic| first
   | with_reducible exact ccsRecord_wire
   | with_reducible exact Wire.nil
   | with_reducible exact plainRecords_hs _ _ _ (by decide)
-  | with_reducible exact plainRecords_ch _ (by decide) _ _ _ _ _
-  | with_reducible exact plainRecords_sh _ _ _ _
-  | with_reducible exact plainRecords_hrr _ _
-  | with_reducible exact chRecord_ch _ _ _ _ _ _
-  | with_reducible exact hrrSend_wire _ _
+  | with_reducible exact plainRecords_ch _ (by decide) _ _ _ _ _ _
+  | with_reducible exact plainRecords_sh _ _ _ _ _
+  | with_reducible exact plainRecords_hrr _ _ _
+  | with_reducible exact chRecord_ch _ _ _ _ _ _ _
+  | with_reducible exact hrrSend_wire _ _ _
   | with_reducible apply shSend_wire
   | (with_reducible apply sendStep_wire; assumption)
   | (with_reducible apply alertRecord_wire; assumption)
@@ -404,31 +404,31 @@ theorem clientKeys_good (host roots ins ms g so tr sc sh shb) (l) :
   unfold clientKeys; good_tac
 macro_rules | `(tactic| good_lemma) => `(tactic| apply clientKeys_good)
 
-theorem clientRetry_good (host roots ins ms random sid ch share sh1 body1 g cookie) (l) :
-    Good (some dl) l (clientRetry host roots ins ms dl random sid ch share sh1 body1 g cookie) := by
+theorem clientRetry_good (host roots ins ms random sid ch share sh1 body1 g cookie su) (l) :
+    Good (some dl) l (clientRetry host roots ins ms dl random sid ch share sh1 body1 g cookie su) := by
   unfold clientRetry; good_tac
 macro_rules | `(tactic| good_lemma) => `(tactic| apply clientRetry_good)
 
-theorem clientHello1_good (host roots ins ms random sid share) (l) :
-    Good (some dl) l (clientHello1 host roots ins ms dl random sid share) := by
+theorem clientHello1_good (host roots ins ms random sid share su) (l) :
+    Good (some dl) l (clientHello1 host roots ins ms dl random sid share su) := by
   unfold clientHello1; good_tac
 
 /-- **The whole client handshake** (`clientConnect` = fresh state, clock reading `t0`, then
 `clientStart … (t0 + total)`): every byte string it sends is well-formed records (§5.1), and
 every receive happens right after a clock reading `t` before the deadline and waits at most until
 the deadline. -/
-theorem clientStart_good (host roots ins ms) (l) : Good (some dl) l (clientStart host roots ins ms dl) := by
+theorem clientStart_good (host roots ins ms su) (l) : Good (some dl) l (clientStart host roots ins ms dl su) := by
   unfold clientStart; good_tac
-  all_goals exact clientHello1_good _ _ _ _ _ _ _ _
+  all_goals exact clientHello1_good _ _ _ _ _ _ _ _ _
 
 end client
 
-theorem clientConnect_eq (host : String) (roots : List X509.Cert) (ins : Bool) (ms total : Nat) :
-    clientConnect host roots ins ms total =
-      (do setSt {}; let t0 ← clock; clientStart host roots ins ms (t0 + total)) := rfl
+theorem clientConnect_eq (host : String) (roots : List X509.Cert) (ins : Bool) (ms total : Nat) (su : List Nat) :
+    clientConnect host roots ins ms total su =
+      (do setSt {}; let t0 ← clock; clientStart host roots ins ms (t0 + total) su) := rfl
 
-theorem clientConnect_good (host roots ins ms total) (l) : Good none l (clientConnect host roots ins ms total) :=
-  good_setSt_bind (good_clock_bind fun _ => (clientStart_good _ _ _ _ _).forget)
+theorem clientConnect_good (host roots ins ms total su) (l) : Good none l (clientConnect host roots ins ms total su) :=
+  good_setSt_bind (good_clock_bind fun _ => (clientStart_good _ _ _ _ _ _).forget)
 
 /-! ## The server handshake (no deadline: `Server.accept` gets a per-receive timeout) -/
 
@@ -456,17 +456,17 @@ theorem finishedLoop_good (chs tr : ByteArray) (e : Bool) (ms : Nat) :
     all_goals exact ih _ _ _
 macro_rules | `(tactic| good_lemma) => `(tactic| apply finishedLoop_good)
 
-theorem serverFinish_good (ident ms ch pre c g pub sh alpn) (l) :
-    Good none l (serverFinish ident ms ch pre c g pub sh alpn) := by
+theorem serverFinish_good (ident ms ch pre c g pub sh alpn su) (l) :
+    Good none l (serverFinish ident ms ch pre c g pub sh alpn su) := by
   unfold serverFinish; good_tac
 macro_rules | `(tactic| good_lemma) => `(tactic| apply serverFinish_good)
 
-theorem serverKeys_good (ident ms ch pre c g peer alpn) (l) :
-    Good none l (serverKeys ident ms ch pre c g peer alpn) := by
+theorem serverKeys_good (ident ms ch pre c g peer alpn su) (l) :
+    Good none l (serverKeys ident ms ch pre c g peer alpn su) := by
   unfold serverKeys; good_tac
 macro_rules | `(tactic| good_lemma) => `(tactic| apply serverKeys_good)
 
-theorem serverRetry_good (ident ms b ch g) (l) : Good none l (serverRetry ident ms b ch g) := by
+theorem serverRetry_good (ident ms b ch g su) (l) : Good none l (serverRetry ident ms b ch g su) := by
   unfold serverRetry; good_tac
 macro_rules | `(tactic| good_lemma) => `(tactic| apply serverRetry_good)
 

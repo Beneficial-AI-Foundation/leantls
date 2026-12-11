@@ -439,37 +439,50 @@ theorem T44_client_verifies (pk : RSA.PublicKey) (pt m sg : ByteArray) (h : RSA.
 theorem checkClientHello_suites (ch : ClientHello) (s : List Nat) :
     checkClientHello { ch with suites := s } = checkClientHello ch := rfl
 
+/-- The server's suite choice reads the client's list only through the suites it implements. -/
+theorem pickSuite_suites (ch : ClientHello) (s : List Nat)
+    (h : ∀ x ∈ supportedSuites, x ∈ s ↔ x ∈ ch.suites) :
+    pickSuite { ch with suites := s } = pickSuite ch := by
+  have hb : ∀ x ∈ supportedSuites, s.contains x = ch.suites.contains x := fun x hx => by
+    rw [Bool.eq_iff_iff, List.contains_iff_mem, List.contains_iff_mem]; exact h x hx
+  have h1 := hb TLS_CHACHA20_POLY1305_SHA256 (by simp [supportedSuites])
+  have h2 := hb TLS_AES_128_GCM_SHA256 (by simp [supportedSuites])
+  unfold pickSuite supportedSuites
+  simp only [List.find?, h1, h2]
+
 theorem negotiate_suites (ch : ClientHello) (s : List Nat) (sc : Nat)
-    (h : TLS_CHACHA20_POLY1305_SHA256 ∈ s ↔ TLS_CHACHA20_POLY1305_SHA256 ∈ ch.suites) :
+    (h : ∀ x ∈ supportedSuites, x ∈ s ↔ x ∈ ch.suites) :
     negotiate { ch with suites := s } sc = negotiate ch sc := by
-  have hb : s.contains TLS_CHACHA20_POLY1305_SHA256 =
-      ch.suites.contains TLS_CHACHA20_POLY1305_SHA256 := by
-    rw [Bool.eq_iff_iff, List.contains_iff_mem, List.contains_iff_mem]; exact h
   unfold negotiate pickGroup findShare
-  dsimp only
-  rw [hb]
+  simp only [pickSuite_suites ch s h]
 
 /-- **T45a — unrecognized cipher suites are ignored (§4.1.2).** "If the list contains cipher
 suites that the server does not recognize, support, or wish to use, the server MUST ignore those
 cipher suites and process the remaining ones as usual."
-Proved: the server's decisions (`serverChoice`, `serverChoice2`, `serverDecide`, what
-`Server.acceptWith` acts on) depend on the client's cipher suite list only through whether it
-contains TLS_CHACHA20_POLY1305_SHA256 (the suite LeanTLS implements): replacing the list by any
-other with the same answer changes nothing. (The parser reads any list of 16-bit values.) -/
-theorem T45_suites (ch : ClientHello) (s : List Nat) (sc g : Nat) (cands : List (α × IdInfo))
-    (h : TLS_CHACHA20_POLY1305_SHA256 ∈ s ↔ TLS_CHACHA20_POLY1305_SHA256 ∈ ch.suites) :
+Proved: the server's decisions (`serverChoice`, `serverChoice2`, `serverDecide`, the suite choice
+`pickSuite` and the HelloRetryRequest suite check `checkRetrySuite`: what `serverAccept` acts on)
+depend on the client's cipher suite list only through which of the suites LeanTLS implements
+(`supportedSuites`: TLS_CHACHA20_POLY1305_SHA256, TLS_AES_128_GCM_SHA256) it contains: replacing
+the list by any other with the same answer for those two changes nothing. (The parser reads any
+list of 16-bit values.) -/
+theorem T45_suites (ch : ClientHello) (s : List Nat) (sc g su : Nat) (cands : List (α × IdInfo))
+    (h : ∀ x ∈ supportedSuites, x ∈ s ↔ x ∈ ch.suites) :
     serverChoice { ch with suites := s } sc = serverChoice ch sc ∧
     serverChoice2 { ch with suites := s } g sc = serverChoice2 ch g sc ∧
-    serverDecide { ch with suites := s } cands = serverDecide ch cands := by
+    serverDecide { ch with suites := s } cands = serverDecide ch cands ∧
+    pickSuite { ch with suites := s } = pickSuite ch ∧
+    checkRetrySuite su { ch with suites := s } = checkRetrySuite su ch := by
   have hn := fun sc => negotiate_suites ch s sc h
   have hc : ∀ sc, serverChoice { ch with suites := s } sc = serverChoice ch sc := by
     intro sc; simp only [serverChoice, checkClientHello_suites, hn]
-  refine ⟨hc sc, ?_, ?_⟩
+  refine ⟨hc sc, ?_, ?_, pickSuite_suites ch s h, ?_⟩
   · unfold serverChoice2
     rw [checkClientHello_suites, hn]
   · unfold serverDecide
     dsimp only
     simp only [hc, checkClientHello_suites]
+  · unfold checkRetrySuite
+    rw [pickSuite_suites ch s h]
 
 theorem checkClientHello_legacy (ch : ClientHello) (v : Nat)
     (h : v ≤ 0x0300 ↔ ch.legacyVersion ≤ 0x0300) :
