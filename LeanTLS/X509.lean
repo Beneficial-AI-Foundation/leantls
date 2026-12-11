@@ -1,4 +1,5 @@
 import LeanTLS.EC
+import LeanTLS.ECP521
 import LeanTLS.IP
 import LeanTLS.Der.X509Decode
 /-!
@@ -14,10 +15,10 @@ signature parameters and the extensions, failing closed (`LeanTLS.Spec.X509Parse
 
 Policy (deliberately conservative):
 * keys: RSA (rsaEncryption, NULL parameters, modulus 1024–8192 bits, odd exponent `3 ≤ e < 2^32`),
-  EC P-256/P-384 named curves with a valid uncompressed point (SEC1 §2.3.4);
+  EC P-256/P-384/P-521 named curves with a valid uncompressed point (SEC1 §2.3.4);
 * signatures: RSA PKCS#1 v1.5 with SHA-256/384/512, RSASSA-PSS (RFC 4055 parameters: SHA-256/
   384/512, MGF1 with the same hash, salt length = hash length, trailer 1; keys with the
-  rsaEncryption OID), ECDSA P-256/P-384 with SHA-256/384/512; nothing with MD5 or SHA-1;
+  rsaEncryption OID), ECDSA P-256/P-384/P-521 with SHA-256/384/512; nothing with MD5 or SHA-1;
 * every certificate in the path must be inside its validity period, including a trust anchor
   that signs the next certificate;
 * every certificate that signs another one (intermediates and trust anchors alike) must assert
@@ -86,6 +87,7 @@ def OID_RSA := "1.2.840.113549.1.1.1"
 def OID_EC := "1.2.840.10045.2.1"
 def OID_P256 := "1.2.840.10045.3.1.7"
 def OID_P384 := "1.3.132.0.34"
+def OID_P521 := "1.3.132.0.35"
 def OID_RSA_PSS := "1.2.840.113549.1.1.10"
 def OID_MGF1 := "1.2.840.113549.1.1.8"
 
@@ -160,6 +162,7 @@ def rsaArcs : List Nat := [1, 2, 840, 113549, 1, 1, 1]
 def ecArcs : List Nat := [1, 2, 840, 10045, 2, 1]
 def p256Arcs : List Nat := [1, 2, 840, 10045, 3, 1, 7]
 def p384Arcs : List Nat := [1, 3, 132, 0, 34]
+def p521Arcs : List Nat := [1, 3, 132, 0, 35]
 
 /-- `RSAPublicKey ::= SEQUENCE { modulus INTEGER, publicExponent INTEGER }` (RFC 8017 A.1.1). -/
 def rsaPubV (n e : Nat) : Value := seqV [intV n, intV e]
@@ -182,7 +185,7 @@ def isNullParams : Option Value → Bool
 
 /-- The key of a SubjectPublicKeyInfo: rsaEncryption with NULL parameters (RFC 3279 §2.3.1) and
     an `RSAPublicKey` inside policy, or id-ecPublicKey with a named curve (RFC 5480 §2.1.1:
-    no implicit or specified curves) P-256 or P-384 and a valid uncompressed point (SEC1 §2.3.4,
+    no implicit or specified curves) P-256, P-384 or P-521 and a valid uncompressed point (SEC1 §2.3.4,
     `Der.decodePoint_iff`). The BIT STRING has no unused bits. -/
 def spkiKey (s : Spki) : Except String PubKey :=
   if s.key.unused ≠ 0 then .error "public key BIT STRING with unused bits"
@@ -201,6 +204,9 @@ def spkiKey (s : Spki) : Except String PubKey :=
       else if c = p384Arcs then
         if (EC.P384.decodePoint (toBytes s.key.bytes)).isSome then .ok (.ec OID_P384 (toBytes s.key.bytes))
         else .error "EC public key is not a P-384 point"
+      else if c = p521Arcs then
+        if (EC.P521.decodePoint (toBytes s.key.bytes)).isSome then .ok (.ec OID_P521 (toBytes s.key.bytes))
+        else .error "EC public key is not a P-521 point"
       else .error s!"unsupported curve {oidStr c}"
     | none => .error "EC public key without a named curve"
   else .error s!"unsupported public key algorithm {oidStr s.alg.oid}"
@@ -299,6 +305,7 @@ def parse (der : ByteArray) : Except String Cert :=
 def curveOf : String → Option EC.Curve
   | "1.2.840.10045.3.1.7" => some EC.P256
   | "1.3.132.0.34" => some EC.P384
+  | "1.3.132.0.35" => some EC.P521
   | _ => none
 
 /-- Verify `sig` over `msg` with `key` for an X.509 signature algorithm OID; `pss` are the
