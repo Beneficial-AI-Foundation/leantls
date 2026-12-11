@@ -1,7 +1,8 @@
 # RFC 8446 coverage of LeanTLS
 
-This is our reading of RFC 8446 against the code on branch `spec/rfc8446`. It is not an
-independent formalisation of TLS 1.3. The per-sentence table is
+This is our reading of RFC 8446 against the code. It was made on branch `spec/rfc8446` and
+carried into `integrate/hardening`, which merges it with fix/x509, fix/keys and fix/browse (see the
+last section). It is not an independent formalisation of TLS 1.3. The per-sentence table is
 [`rfc8446-musts.csv`](rfc8446-musts.csv) and the theorems are in
 [`LeanTLS/Requirements.lean`](../LeanTLS/Requirements.lean) (T1–T26).
 
@@ -39,8 +40,8 @@ independent formalisation of TLS 1.3. The per-sentence table is
 | distinct code defects fixed | 24 |
 | normative definitions (D1–D5), all proved | 5 |
 
-Every proof is kernel-checked. There is no `sorry`, no `native_decide` and no new axiom
-(`#print axioms` on every T-theorem lists only `propext`, `Quot.sound` and `Classical.choice`).
+Every proof in `Requirements.lean` is kernel-checked. There is no `sorry`, no `native_decide` and
+no new axiom (`#print axioms` on every T-theorem lists only `propext`, `Quot.sound` and `Classical.choice`).
 
 ## Code defects found and fixed (RFC section)
 
@@ -113,18 +114,53 @@ Implemented but not proved:
   this file treat them as given functions.
 - **KeyUpdate** has not been tested against a live peer.
 
-## Known gaps outside this branch's files
+## Gaps owned by the other branches, after the merge
 
-These belong to other branches or files and are listed here so they are not lost:
-- **X.509 `pathLenConstraint` off by one:** owned by fix/x509.
-- **Wildcard host matching:** only the label count is proved, not the full matcher
-  (fix/x509).
-- **Certificate chain validation is not proved.** T15 proves the client only connects if
-  `X509.validate` accepted the chain and the CertificateVerify verified under the resulting leaf
-  key. What `validate` checks is not specified here.
-- **LeanBrowse:**
-  - truncated bodies (fix/browse now relies on the read contract above);
-  - terminal escape codes from page content;
-  - a looping CA chain (DoS).
-- **Behaviour change:** servers that close TCP without close_notify (www.google.com does) now
-  give a truncation error in tlsget instead of a silently accepted body.
+The branch listed these gaps in files it did not own. `integrate/hardening` merges fix/x509,
+fix/keys and fix/browse; this is what is now proved and what is still only tested. The counts and
+statuses above are unchanged: a row is `proved` only when a theorem in `Requirements.lean`
+covers it, and none of the theorems below is restated there.
+
+- **X.509 `pathLenConstraint` off by one:** fixed. Proved for all inputs:
+  `X509.validate_pathLen`, `pathLen_at`, `pathLenOk_iff` (the CA with `k` intermediates below it
+  has `pathLen ≥ k`, RFC 5280 §4.2.1.9). Tested: OpenSSL-made chains Root → A(pathLen 0) → B(CA) →
+  leaf rejected, Root → A(pathLen 0) → leaf accepted (`Spec/X509.lean`, `native_decide`).
+- **Wildcard host matching:** proved for all inputs: `X509.hostMatches_iff` states the whole
+  matcher (one non-empty leftmost label for `*`, at least two labels after it, ASCII lowercasing,
+  one trailing dot dropped; IP hosts are compared like DNS names). Names with an empty label after
+  `*` are now rejected.
+- **Certificate chain validation:** proved for all inputs: `X509.validate_sound` (an accepted
+  chain is a `ValidPath`: leaf first, validity, no unknown critical extension, serverAuth, host
+  name, each certificate signed by the next one's key, issuers are CAs with keyCertSign and enough
+  pathLen, top certificate is or is signed by a trusted root). With T15 this means the client
+  connects (unless `insecure`) only to a server whose chain is a `ValidPath`. Still not proved: signature verification
+  itself (a black box in `validate_sound`; `Spec/KeysProps.lean` proves that accepted ECDSA,
+  PKCS#1 v1.5 and RSA-PSS signatures pass the checks of SEC1 §4.1.4 and RFC 8017, not that the
+  curve and modular arithmetic are the group laws), revocation (not implemented) and name constraints (rejected).
+- **Looping CA chain (DoS):** fixed and proved: `X509.validate_sigChecks` bounds path building
+  to `9 · (8 + R)` signature checks for `R` roots, whatever the server sends. Tested: eight
+  mutually issuing CA certificates are rejected quickly (`Spec/X509.lean`).
+- **LeanBrowse truncated bodies:** fixed and proved on the browser side, relying on the read
+  contract above (T9): `parseResponse_content_length`, `parseResponse_chunked`,
+  `Chunked.decodeRest_truncated` (a short or unterminated body is an "incomplete page"),
+  `finishRead_broken` (a broken read is never a page), and the close_notify rule of the read loop:
+  `framing_complete_shown`, `readLoopStep_broken_incomplete`, `closeDelimited_not_complete`.
+  Not proved: that `tlsReadResponse`/`recvAll` (IO) run `readLoopStep` as written.
+- **Terminal escape codes from page content:** fixed and proved: `Html.render_no_control`,
+  `Term.Doc.plain_ok`, `Term.Doc.ansi_ok`, `Term.seg_no_newline`, `screen_safe`, `dump_safe`. Not
+  proved: that the IO prints only through `Term.emit`/`Term.emitErr` (checked by reading
+  `LBrowse.lean`).
+- **Behaviour for servers that close TCP without close_notify** (www.google.com does): `lbrowse`
+  shows the page when its HTTP framing (Content-Length, or the chunked last chunk and trailer
+  section) says it is complete, because it stops reading at that point; an EOF before that point,
+  or for a close-delimited body, is a truncation ("incomplete page"). This is the application's
+  decision that RFC 8446 §6.1 and RFC 9112 §9.8 leave open. `tlsget`, which does not parse HTTP,
+  prints what arrived and exits with code 3 ("may be complete or truncated").
+- **Rows with new supporting theorems outside `Requirements.lean`** (status not changed):
+  row 107 (§4.2.8.2, P-256 public values on the curve): ECDH decodes the peer's share with
+  `EC.Curve.decodePoint`, and `decodePoint_sound` proves it returns only affine points on the
+  curve; rows 70 and 266 (key type and signature support): `identity_ofPem_matches`,
+  `Sign.certVerify_verifies` and the verification soundness theorems in `Spec/KeysProps.lean`;
+  row 155 (leaf first): `validate_sound` takes the first certificate sent as the leaf. None of
+  these proves that the IO calls the function on the right bytes, which is why the rows stay
+  `implemented-not-proved`.
