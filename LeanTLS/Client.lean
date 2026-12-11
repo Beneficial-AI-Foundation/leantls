@@ -9,27 +9,31 @@ import Std.Time
 
 The file has two halves.
 
-**Pure core** (first half): every protocol decision the connection makes is a pure function here,
+**Pure core** (first part): every protocol decision the connection makes is a pure function here,
 and `LeanTLS/Requirements.lean` states RFC 8446 requirements as theorems about them:
 * `Dir.seal` / `Dir.open` — record protection with per-direction 64-bit sequence numbers (§5);
 * `helloStep` — what to do with a ServerHello or HelloRetryRequest (§4.1.3, §4.1.4, §4.2);
 * `flightStep` — the state machine for the server's encrypted flight, including the
   EncryptedExtensions, Certificate, CertificateVerify and Finished checks (§4.3, §4.4, App. A);
 * `readStep`, `postHandshake` — records and messages after the handshake (§4.6, §5, §6);
-* `readOutcome` — what `Conn.read` does with each record: return data, return end-of-data (only
+* `readOutcome` — what a read does with each record: return data, return end-of-data (only
   for close_notify), or fail, sending which alert (§6, §6.1);
-* `Dir.sendStep` — what every write stores and sends (`IO.Ref.modifyGet`, so the advanced
-  direction is the one kept);
-* `alertRecord` — the alert record the client sends: fatal level, plaintext only before it has
+* `Dir.sendStep` — what every write stores and sends;
+* `alertRecord` — the alert record a side sends: fatal level, plaintext only before it has
   handshake keys, sealed afterwards (§6, §6.2);
 * `checkHsCCS` — the change_cipher_spec rule during the handshake (§5, §5.1).
 
-**IO shell** (second half): sockets, buffers, refs and loops. It calls the functions above and acts
-on their verdicts; the IO code itself is not verified, so each theorem's docstring says where it is
-called. Some checks are still written inline in the IO (the message type of the first handshake
-message, that the ServerHello and the server Finished end their records, the inner content type
-during the handshake); each sends the alert it names. Every byte that is framed, encrypted,
-decrypted, parsed or derived goes through `Record`, `AEAD`, `KeySchedule` and `Messages`.
+**Engine** (second part): the connection itself — the client handshake `clientConnect`, and
+`readOp`, `writeOp`, `closeOp`, `keyUpdateOp` (shared with the server) — written once as programs
+`Prog α` over an explicit effect interface (send, receive, draw random bytes, clock, connection
+state `St`, fail). `LeanTLS/Spec/IOModel.lean` runs these same programs over a pure world (input
+stream, output log, random tape) and proves properties of whole connections for every input
+stream and random tape (T28–T34).
+
+**IO shell** (last part): `Prog.interp` with socket effects (`socketEffects`); `connect` and
+`Conn.*` only build the effects and run the engine. What is trusted there: the socket delivers and
+accepts bytes in order, `IO.Ref` holds the state (a `Conn` is used by one task at a time), and
+`IO.getRandomBytes` returns uniformly random bytes.
 
 **Authentication:** the server's chain is validated against the system roots by `X509.validate`:
 the leaf is the first certificate sent, is inside its validity period, has no unknown critical
@@ -96,9 +100,9 @@ where
         if off + n ≥ data.size then some (acc ++ r, d') else go fuel (off + n) d' (acc ++ r)
 
 /-- One write on a connection: seal `data` as records of type `ty` (`Dir.sealAll`) and return
-    the bytes to send together with the direction to store. Both `Conn`s store exactly the second
-    component (`IO.Ref.modifyGet`), so the next write continues from the advanced sequence number
-    (`Requirements.T2_writes`). `none` (direction unchanged) when the 64-bit sequence space would
+    the bytes to send together with the direction to store. The engine (`sendSealed`, `closeOp`)
+    stores exactly the second component before sending, so the next write continues from the
+    advanced sequence number (`Requirements.T2_writes`, `T31_seal_inv`). `none` (direction unchanged) when the 64-bit sequence space would
     be exceeded; the caller then fails the connection. -/
 def Dir.sendStep (ty : UInt8) (data : ByteArray) (d : Dir) : Option ByteArray × Dir :=
   match d.sealAll ty data with
@@ -430,19 +434,448 @@ def postHandshake (acceptTickets : Bool) (ty : Nat) (body rest : ByteArray) : Po
       | .error a => .fatal a
   else .fatal 10
 
-/-! ## IO shell -/
+/-! ## The connection engine, written once over an explicit effect interface
+
+A connection program `Prog α` is a tree of effects: send bytes, receive bytes, draw random bytes,
+read the clock, read or replace the connection state `St`, fail. The client handshake
+(`clientConnect`), the server handshake (`Server.serverAccept`) and the operations on an open
+connection (`readOp`, `writeOp`, `closeOp`, `keyUpdateOp`) are written once, as `Prog` values.
+`Prog.interp` runs a program over any `Effects m`: the binaries use the socket effects of the IO
+shell below (`IO` for the client, `Async` for the server), and `LeanTLS/Spec/IOModel.lean` runs
+the same programs over a pure world (input stream, output log, random tape) and proves
+properties of whole connections (`Requirements` T28–T34). -/
+
+/-- A placeholder direction for a state that has no receiving keys yet (never used to open a
+record: the handshake installs real keys before the first protected record is read). -/
+def Dir.none : Dir := { keys := { key := .empty, iv := .empty }, secret := .empty, seq := 0 }
+
+/-- The next generation of a direction after a KeyUpdate (§4.6.3, §7.2): keys from
+`nextTrafficSecret`, sequence number 0. -/
+def Dir.next (d : Dir) : Dir := Dir.ofSecret (nextTrafficSecret d.secret)
+
+/-- Everything a connection remembers between operations: the only mutable state. -/
+structure St where
+  /-- received bytes not yet consumed as records -/
+  rbuf : ByteArray := .empty
+  /-- post-handshake handshake bytes not yet consumed as messages -/
+  hsbuf : ByteArray := .empty
+  /-- receiving direction -/
+  rd : Dir := Dir.none
+  /-- sending direction; `none` until this side has handshake keys (its alerts are then
+  plaintext, `alertRecord`) -/
+  wr : Option Dir := none
+  /-- close_notify received: reads report end-of-data -/
+  closed : Bool := false
+  /-- a fatal error happened: nothing more is sent (§6) -/
+  failed : Bool := false
+
+/-- A connection program (see the section header). `recv ms` gives `none` when `ms` milliseconds
+pass without data, `some none` at the end of the stream, `some (some bytes)` otherwise. -/
+inductive Prog (α : Type) where
+  | pure (a : α)
+  | send (b : ByteArray) (k : Prog α)
+  /-- best effort: a transport error is ignored (alerts) -/
+  | trySend (b : ByteArray) (k : Prog α)
+  | recv (ms : Nat) (k : Option (Option ByteArray) → Prog α)
+  | random (n : Nat) (k : ByteArray → Prog α)
+  | now (k : Int → Prog α)
+  | get (k : St → Prog α)
+  | set (s : St) (k : Prog α)
+  | fail (msg : String)
+
+def Prog.bind : Prog α → (α → Prog β) → Prog β
+  | .pure a, f => f a
+  | .send b k, f => .send b (k.bind f)
+  | .trySend b k, f => .trySend b (k.bind f)
+  | .recv ms k, f => .recv ms (fun r => (k r).bind f)
+  | .random n k, f => .random n (fun r => (k r).bind f)
+  | .now k, f => .now (fun t => (k t).bind f)
+  | .get k, f => .get (fun s => (k s).bind f)
+  | .set s k, f => .set s (k.bind f)
+  | .fail m, _ => .fail m
+
+instance : Monad Prog where
+  pure := .pure
+  bind := Prog.bind
+
+/-- An implementation of the effects in a monad `m`. -/
+structure Effects (m : Type → Type) where
+  send : ByteArray → m Unit
+  trySend : ByteArray → m Unit
+  recv : Nat → m (Option (Option ByteArray))
+  random : Nat → m ByteArray
+  now : m Int
+  get : m St
+  set : St → m Unit
+  fail : String → m Empty
+
+/-- Run a connection program with the effects `e`. The only interpreter: the socket shells and the
+pure model of `Spec/IOModel.lean` (`Prog.run_eq_interp`) are instances of it. -/
+def Prog.interp [Monad m] (e : Effects m) : Prog α → m α
+  | .pure a => Pure.pure a
+  | .send b k => do e.send b; k.interp e
+  | .trySend b k => do e.trySend b; k.interp e
+  | .recv ms k => do let r ← e.recv ms; (k r).interp e
+  | .random n k => do let r ← e.random n; (k r).interp e
+  | .now k => do let t ← e.now; (k t).interp e
+  | .get k => do let s ← e.get; (k s).interp e
+  | .set s k => do e.set s; k.interp e
+  | .fail msg => do let x ← e.fail msg; nomatch x
+
+namespace Eng
+
+def emit (b : ByteArray) : Prog Unit := .send b (.pure ())
+def emitTry (b : ByteArray) : Prog Unit := .trySend b (.pure ())
+def recvBytes (ms : Nat) : Prog (Option (Option ByteArray)) := .recv ms .pure
+/-- Draw `n` random bytes. -/
+def draw (n : Nat) : Prog ByteArray := .random n .pure
+def clock : Prog Int := .now .pure
+def getSt : Prog St := .get .pure
+def setSt (s : St) : Prog Unit := .set s (.pure ())
+def modifySt (f : St → St) : Prog Unit := .get fun s => .set (f s) (.pure ())
+def abort (msg : String) : Prog α := .fail msg
+
+end Eng
+open Eng
+
+/-! ### Records -/
+
+/-- What reading one record gives. -/
+inductive RecvRec where
+  | record (ty : Nat) (hdr body : ByteArray)
+  | eof
+  | timeout
+  /-- a header `checkRecordLen` refuses: terminate with this alert -/
+  | tooLong (alert : Nat)
+
+/-- Split one record off the front of the receive buffer: `none` when more bytes are needed;
+`.error a` as soon as a header that `checkRecordLen` refuses is in (§5.1, §5.2). -/
+def takeRecord (buf : ByteArray) : Option (Except Nat (Nat × ByteArray × ByteArray) × ByteArray) :=
+  if buf.size < 5 then none else
+  match checkRecordLen (rd8 buf 0) (rd16 buf 3) with
+  | some a => some (.error a, buf)
+  | none =>
+    if buf.size < 5 + rd16 buf 3 then none
+    else some (.ok (rd8 buf 0, buf.extract 0 5, buf.extract 5 (5 + rd16 buf 3)),
+      buf.extract (5 + rd16 buf 3) buf.size)
+
+/-- Receives per record: each non-empty receive adds a byte, and a record is at most
+5 + 2^14 + 256 bytes, so `readRecord` never runs out of this. -/
+def recvFuel : Nat := maxCiphertextLen + 6
+
+/-- Read one raw record `(type, header, body)`, receiving more bytes as needed (`ms` is the wait
+for each receive). Both sides read every record through this. -/
+def readRecord (ms : Nat) : Nat → Prog RecvRec
+  | 0 => pure (.tooLong 80)
+  | fuel + 1 => do
+    let s ← getSt
+    match takeRecord s.rbuf with
+    | some (.error a, _) => pure (.tooLong a)
+    | some (.ok (ty, hdr, body), rest) => do setSt { s with rbuf := rest }; pure (.record ty hdr body)
+    | none => do
+      match ← recvBytes ms with
+      | none => pure .timeout
+      | some none => pure .eof
+      | some (some d) =>
+        if d.size = 0 then pure .eof
+        else do
+          modifySt fun s => { s with rbuf := s.rbuf ++ d }
+          readRecord ms fuel
+
+/-- The middlebox-compatibility change_cipher_spec record (Appendix D.4). -/
+def ccsRecord : ByteArray := u8 20 ++ be16 0x0303 ++ be16 1 ++ u8 1
+
+/-- A plaintext record of type `ty` (only sent before this side has keys); `none` when `body` is
+longer than 2^14 bytes (§5.1), so nothing too long is ever framed. -/
+def plainRecord (ty ver : Nat) (body : ByteArray) : Option ByteArray :=
+  if body.size ≤ maxPlaintextLen then some (u8 ty ++ be16 ver ++ be16 body.size ++ body) else none
+
+/-! ### Failing, sending, reading, closing -/
+
+/-- Mark the connection failed; if this side detected the error (`alert = some a`) and had not
+failed before, send alert `a` once, best effort, as `alertRecord` builds it (plaintext before this
+side has keys, sealed under the current sending direction afterwards, which advances). -/
+def markFailed (alert : Option Nat) : Prog Unit := do
+  let s ← getSt
+  match alert, s.failed with
+  | some a, false =>
+    match alertRecord s.wr a with
+    | some (r, wr') => do setSt { s with failed := true, wr := wr' }; emitTry r
+    | none => setSt { s with failed := true }
+  | _, _ => setSt { s with failed := true }
+
+/-- Fail the connection (`markFailed`) and stop with `msg`. -/
+def failConn (alert : Option Nat) (msg : String) : Prog α := do
+  markFailed alert
+  abort msg
+
+/-- Protect `data` as records of type `ty` of at most 2^14 bytes under the sending direction and
+send them; the advanced direction is stored before the bytes are sent (`Dir.sendStep`).
+Refused after a failure (§6) and before this side has keys. -/
+def sendSealed (ty : UInt8) (data : ByteArray) : Prog Unit := do
+  let s ← getSt
+  if s.failed then abort "TLS: connection failed; nothing more may be sent" else
+  match s.wr with
+  | none => failConn none "TLS: no sending keys"
+  | some d =>
+    match Dir.sendStep ty data d with
+    | (some out, d') => do setSt { s with wr := some d' }; emit out
+    | (none, _) => failConn none "TLS: sequence numbers exhausted"
+
+/-- `Conn.write` on both sides: application data, in records of at most 2^14 bytes. -/
+def writeOp (data : ByteArray) : Prog Unit :=
+  if data.size = 0 then pure () else sendSealed 23 data
+
+/-- `Conn.keyUpdate` on both sides (§4.6.3): send a KeyUpdate under the current key, then switch
+the sending direction to the next generation. -/
+def keyUpdateOp (requestPeer : Bool) : Prog Unit := do
+  sendSealed 22 (hsMsg 24 (u8 (if requestPeer then 1 else 0)))
+  modifySt fun s => { s with wr := s.wr.map Dir.next }
+
+/-- Handle the complete post-handshake messages buffered in `hsbuf` (`postHandshake`): a
+NewSessionTicket is ignored (client); a KeyUpdate switches the receiving direction and, if
+the peer asked, sends a KeyUpdate under the old sending key and then switches it (§4.6.3). -/
+def handlePost (tickets : Bool) : Nat → Prog Unit
+  | 0 => pure ()
+  | fuel + 1 => do
+    let s ← getSt
+    match parseHs s.hsbuf with
+    | none => pure ()
+    | some (ty, body, rest) => do
+      setSt { s with hsbuf := rest }
+      match postHandshake tickets ty body rest with
+      | .ignore => handlePost tickets fuel
+      | .keyUpdate req => do
+        modifySt fun s => { s with rd := s.rd.next }
+        if req then do
+          sendSealed 22 (hsMsg 24 (u8 0))
+          modifySt fun s => { s with wr := s.wr.map Dir.next }
+        handlePost tickets fuel
+      | .fatal a => failConn (some a) s!"TLS: {alertName a}: post-handshake message {ty}"
+
+/-- What one read gives. -/
+inductive ReadRes where
+  | data (d : ByteArray)
+  /-- the peer sent close_notify -/
+  | eod
+  /-- no data within the wait (server reads only) -/
+  | timeout
+
+/-- Records without application data one read accepts before it fails. -/
+def readFuel : Nat := 2 ^ 20
+
+/-- `Conn.read` on both sides. Each record is classified by `readStep` and the action is
+`readOutcome`'s: data is returned, post-handshake messages are handled, close_notify gives
+end-of-data, everything else fails the connection (sending the alert this side decided). -/
+def readLoop (tickets : Bool) (ms : Nat) : Nat → Prog ReadRes
+  | 0 => failConn (some 10) "TLS: too many records without application data"
+  | fuel + 1 => do
+    let s ← getSt
+    if s.failed then abort "TLS: connection failed" else
+    if s.closed then pure .eod else do
+    let rr ← readRecord ms recvFuel
+    let s ← getSt
+    let ev := match rr with
+      | .tooLong a => ReadEvent.fatal a
+      | .record ty hdr body => readStep s.rd (s.hsbuf.size != 0) (some (ty, hdr, body))
+      | _ => readStep s.rd (s.hsbuf.size != 0) none
+    match rr with
+    | .timeout => pure .timeout
+    | _ =>
+      match readOutcome ev with
+      | .deliver c d' => do
+        setSt { s with rd := d' }
+        if c.size = 0 then readLoop tickets ms fuel else pure (.data c)
+      | .handshake c d' => do
+        setSt { s with rd := d', hsbuf := s.hsbuf ++ c }
+        handlePost tickets (s.hsbuf.size + c.size + 1)
+        readLoop tickets ms fuel
+      | .endOfData => do setSt { s with closed := true }; pure .eod
+      | .fail msg alert => failConn alert msg
+
+def readOp (tickets : Bool) (ms : Nat) : Prog ReadRes := readLoop tickets ms readFuel
+
+/-- `Conn.close` on both sides: send close_notify (§6.1) unless the connection failed (best
+effort). -/
+def closeOp : Prog Unit := do
+  let s ← getSt
+  if s.failed then pure () else
+  match s.wr with
+  | none => pure ()
+  | some d =>
+    match Dir.sendStep 21 (alertBody 0) d with
+    | (some out, d') => do setSt { s with wr := some d' }; emitTry out
+    | (none, _) => setSt { s with failed := true }
+
+/-! ### Client handshake -/
+
+/-- Abort with alert `a` (`failConn`), message `"TLS: <alert name>: msg"`. -/
+def clientAbort (a : Nat) (msg : String) : Prog α := failConn (some a) s!"TLS: {alertName a}: {msg}"
+
+/-- Records a handshake loop reads at most (fragmented messages, CCS). -/
+def hsFuel : Nat := 2 ^ 22
+
+/-- Read plaintext handshake records until one complete message is buffered (before the
+ServerHello is processed: the client has no keys, its alerts are plaintext). -/
+def readPlainHs : Nat → ByteArray → Prog (Nat × ByteArray × ByteArray)
+  | 0, _ => clientAbort 10 "too many records before the ServerHello"
+  | fuel + 1, hs =>
+    match parseHs hs with
+    | some m => pure m
+    | none => do
+      match ← readRecord 0 recvFuel with
+      | .tooLong a => clientAbort a "record too long"
+      | .record 22 _ b =>
+        match checkPlainFragment 22 b with
+        | some a => clientAbort a "empty handshake record"
+        | none => readPlainHs fuel (hs ++ b)
+      | .record 21 _ b => failConn none s!"TLS: server alert: {alertName (rd8 b 1)}"
+      | .record 20 _ b =>
+        match checkHsCCS (hs.size != 0) b with
+        | some a => clientAbort a "bad or misplaced change_cipher_spec"
+        | none => readPlainHs fuel hs
+      | .record t _ _ => clientAbort 10 s!"record type {t} before ServerHello"
+      | _ => failConn none "TLS: connection closed during handshake"
+
+/-- Read a ServerHello-type message; it must end its record (§5.1: it precedes a key change). -/
+def readServerHello : Prog (ServerHello × ByteArray) := do
+  let (ty, body, rest) ← readPlainHs hsFuel .empty
+  if ty ≠ 2 then clientAbort 10 s!"expected ServerHello, got handshake type {ty}" else
+  if rest.size ≠ 0 then clientAbort 10 "ServerHello does not end its record (RFC 8446 §5.1)" else
+  match Parser.run parseServerHello body with
+  | .ok sh => pure (sh, body)
+  | .error e => clientAbort 50 s!"bad ServerHello: {e}"
+
+/-- The ephemeral key share for `group` made from 32 private random bytes: the public value sent
+in key_share, and the function computing the shared secret from the peer's share. (Called only
+with X25519 or P-256: `helloStep` retries only with those.) -/
+def keyShare (group : Nat) (priv : ByteArray) : ByteArray × (ByteArray → Option ByteArray) :=
+  if group = GROUP_X25519 then (X25519.publicKey priv, x25519Shared priv)
+  else ((EC.p256Keygen priv).2, EC.p256Shared (EC.p256Keygen priv).1)
+
+/-- Read the server's encrypted flight (`flightStep` on every message, every record opened with
+the stored receiving direction) until its Finished, which must end its record (§5.1). -/
+def flightLoop (serverHs : ByteArray) (validate : Option (List ByteArray → Except String X509.Cert)) :
+    Nat → ByteArray → Flight → Prog Flight
+  | 0, _, _ => clientAbort 10 "server flight too long"
+  | fuel + 1, buf, f =>
+    if f.st = .connected then
+      if buf.size ≠ 0 then
+        clientAbort 10 "data after the server Finished in the same record (RFC 8446 §5.1)"
+      else pure f
+    else match parseHs buf with
+    | some (ty, body, rest) =>
+      match flightStep serverHs validate f ty body with
+      | .ok f' => flightLoop serverHs validate fuel rest f'
+      | .error (a, msg) =>
+        clientAbort a s!"{msg}{if ty = 13 then " (CertificateRequest: client certificates are not supported)" else ""}"
+    | none => do
+      match ← readRecord 0 recvFuel with
+      | .tooLong a => clientAbort a "record too long"
+      | .record 20 _ b =>
+        match checkHsCCS (buf.size != 0) b with
+        | some a => clientAbort a "bad or misplaced change_cipher_spec"
+        | none => flightLoop serverHs validate fuel buf f
+      | .record 21 _ b => failConn none s!"TLS: server alert: {alertName (rd8 b 1)}"
+      | .record 23 hdr body => do
+        let s ← getSt
+        match s.rd.open hdr body with
+        | .error a => clientAbort a "in handshake record"
+        | .ok ((content, ity), rd') => do
+          setSt { s with rd := rd' }
+          if ity = 22 then flightLoop serverHs validate fuel (buf ++ content) f
+          else if ity = 21 then failConn none s!"TLS: server alert: {alertName (rd8 content 1)}"
+          else clientAbort 10 s!"inner type {ity} during handshake"
+      | .record t _ _ => clientAbort 10 s!"record type {t}"
+      | _ => failConn none "TLS: connection closed during handshake"
+
+/-- What `connect` learns. -/
+structure ClientInfo where
+  certs : List ByteArray
+  leaf : Option X509.Cert
+  group : Nat
+
+/-- After the (last) ServerHello: derive the handshake keys, send the compatibility CCS unless
+already sent (Appendix D.4), install the handshake keys, read and check the server's flight, send
+the client Finished under the client handshake key, then install the application keys. -/
+def clientKeys (host : String) (roots : List X509.Cert) (insecure : Bool) (group : Nat)
+    (sharedOf : ByteArray → Option ByteArray) (transcript : ByteArray) (sentCCS : Bool)
+    (sh : ServerHello) (shBody : ByteArray) : Prog ClientInfo :=
+  match sharedOf sh.keyShare with
+  | none => clientAbort 47 "invalid server key share"
+  | some shared => do
+    let transcript := transcript ++ hsMsg 2 shBody
+    let secrets := handshakeSecrets shared transcript
+    if !sentCCS then emit ccsRecord
+    modifySt fun s => { s with rd := Dir.ofSecret secrets.serverHs,
+                               wr := some (Dir.ofSecret secrets.clientHs) }
+    let now ← clock
+    let validate : Option (List ByteArray → Except String X509.Cert) :=
+      if insecure then none else some (fun certs => X509.validate roots certs host now)
+    let f ← flightLoop secrets.serverHs validate hsFuel .empty { transcript }
+    sendSealed 22 (hsMsg 20 (finishedVerify secrets.clientHs f.transcript))
+    modifySt fun s => { s with rd := Dir.ofSecret (appSecrets secrets.master f.transcript).2,
+                               wr := some (Dir.ofSecret (appSecrets secrets.master f.transcript).1) }
+    pure { certs := f.certs, leaf := f.leaf, group }
+
+/-- After a HelloRetryRequest for group `g` with `cookie` (`helloStep` = `retry`): a new key
+share only if the group changed, the second ClientHello with the same random and session id
+(§4.1.2), preceded by the compatibility CCS. -/
+def clientRetry (host : String) (roots : List X509.Cert) (insecure : Bool) (random sid ch : ByteArray)
+    (share : ByteArray × (ByteArray → Option ByteArray)) (sh1 : ServerHello) (body1 : ByteArray)
+    (g : Nat) (cookie : Option ByteArray) : Prog ClientInfo := do
+  let (group, share) ← if g = GROUP_X25519 then pure (GROUP_X25519, share) else do
+    let priv ← draw 32
+    pure (g, keyShare g priv)
+  let ch2 := clientHello random sid (group, share.1) host cookie
+  match plainRecord 22 0x0303 ch2 with
+  | none => clientAbort 80 "second ClientHello longer than 2^14 bytes"
+  | some rec => do
+    emit ccsRecord
+    emit rec
+    let (sh2, body2) ← readServerHello
+    match helloStep sid group (some sh1) sh2 with
+    | .proceed =>
+      clientKeys host roots insecure group share.2 (messageHash ch ++ hsMsg 2 body1 ++ ch2) true sh2 body2
+    | .abort a => clientAbort a "ServerHello after HelloRetryRequest rejected"
+    | .retry .. => clientAbort 10 "second HelloRetryRequest"
+
+/-- The first ClientHello (X25519 share; P-256 also offered) and what follows it. -/
+def clientHello1 (host : String) (roots : List X509.Cert) (insecure : Bool) (random sid : ByteArray)
+    (share : ByteArray × (ByteArray → Option ByteArray)) : Prog ClientInfo :=
+  match plainRecord 22 0x0301 (clientHello random sid (GROUP_X25519, share.1) host) with
+  | none => failConn none "TLS: ClientHello longer than 2^14 bytes"
+  | some rec => do
+    emit rec
+    let (sh1, body1) ← readServerHello
+    match helloStep sid GROUP_X25519 none sh1 with
+    | .abort a => clientAbort a "ServerHello rejected"
+    | .proceed =>
+      clientKeys host roots insecure GROUP_X25519 share.2 (clientHello random sid (GROUP_X25519, share.1) host) false sh1 body1
+    | .retry g cookie =>
+      clientRetry host roots insecure random sid (clientHello random sid (GROUP_X25519, share.1) host) share sh1 body1 g cookie
+
+/-- **The client handshake.** A fresh state (nothing is carried over from another connection);
+client random, session id and the X25519 private key are 32 fresh random bytes each; then
+`clientHello1`. The server's chain is checked by `X509.validate roots · host now` unless
+`insecure`. Returns after the client Finished is sent, with the application keys installed. -/
+def clientConnect (host : String) (roots : List X509.Cert) (insecure : Bool) : Prog ClientInfo := do
+  setSt {}
+  let random ← draw 32
+  let sid ← draw 32
+  let priv ← draw 32
+  clientHello1 host roots insecure random sid (keyShare GROUP_X25519 priv)
+
+/-! ## IO shell
+
+Sockets, the state reference and the OS random generator: the effects `Prog.interp` runs the
+engine with. Every function below runs an engine program (`Conn.write_eq` …). -/
 
 structure Conn where
   host : String
   sock : TCP.Socket.Client
-  rbuf : IO.Ref ByteArray
-  hsbuf : IO.Ref ByteArray
-  rd : IO.Ref Dir
-  wr : IO.Ref Dir
-  /-- close_notify received: reads return `none`. -/
-  closed : IO.Ref Bool
-  /-- A fatal error happened: nothing more is sent or received (§6). -/
-  failed : IO.Ref Bool
+  /-- the connection state the engine reads and writes -/
+  st : IO.Ref St
   /-- DER certificates the server presented (leaf first). -/
   peerCerts : List ByteArray
   /-- Chain validated against the trust store, hostname matched, CertificateVerify checked. -/
@@ -453,32 +886,7 @@ structure Conn where
 
 def tlsError (msg : String) : IO α := throw <| IO.userError s!"TLS: {msg}"
 
-/-- Read one raw record `(type, header, body)`; `.ok none` on TCP EOF; `.error a` for a header
-    `checkRecordLen` refuses (`record_overflow`, checked as soon as the 5 header bytes are in). -/
-partial def readRecord (sock : TCP.Socket.Client) (rbuf : IO.Ref ByteArray) :
-    IO (Except Nat (Option (Nat × ByteArray × ByteArray))) := do
-  let buf ← rbuf.get
-  if buf.size ≥ 5 then
-    let len := rd16 buf 3
-    if let some a := checkRecordLen (rd8 buf 0) len then return .error a
-    if buf.size ≥ 5 + len then
-      rbuf.set (buf.extract (5 + len) buf.size)
-      return .ok (some (rd8 buf 0, buf.extract 0 5, buf.extract 5 (5 + len)))
-  match ← (sock.recv? 16384).block with
-  | some d =>
-    if d.size == 0 then return .ok none
-    rbuf.modify (· ++ d)
-    readRecord sock rbuf
-  | none => return .ok none
-
 def sendRaw (sock : TCP.Socket.Client) (b : ByteArray) : IO Unit := (sock.send b).block
-
-/-- Send alert `a` under `prot` (`alertRecord`; best effort, a send error is ignored), then fail
-    with `"TLS: <alert name>: msg"`. -/
-def abortWith (sock : TCP.Socket.Client) (prot : Option Dir) (a : Nat) (msg : String) : IO α := do
-  if let some (r, _) := alertRecord prot a then
-    try sendRaw sock r catch _ => pure ()
-  tlsError s!"{alertName a}: {msg}"
 
 /-- Resolve and connect a TCP socket (IPv4 preferred). -/
 def tcpConnect (host : String) (port : UInt16) : IO TCP.Socket.Client := do
@@ -511,226 +919,57 @@ def TrustStore.load : IO TrustStore := do
 
 def unixNow : IO Int := return (← Std.Time.Timestamp.now).toSecondsSinceUnixEpoch.val
 
-/-- Read plaintext handshake records until one complete message is buffered. Before the
-    ServerHello the client has no keys, so its alerts are plaintext. -/
-partial def readPlainHs (sock : TCP.Socket.Client) (rbuf : IO.Ref ByteArray) (hs : ByteArray) :
-    IO (Nat × ByteArray × ByteArray) := do
-  match parseHs hs with
-  | some m => return m
-  | none =>
-    match ← readRecord sock rbuf with
-    | .error a => abortWith sock none a "record too long"
-    | .ok none => tlsError "connection closed during handshake"
-    | .ok (some (22, _, b)) =>
-      if let some a := checkPlainFragment 22 b then abortWith sock none a "empty handshake record"
-      readPlainHs sock rbuf (hs ++ b)
-    | .ok (some (21, _, b)) => tlsError s!"server alert: {alertName (rd8 b 1)}"
-    | .ok (some (20, _, b)) =>
-      if let some a := checkHsCCS (hs.size != 0) b then
-        abortWith sock none a "bad or misplaced change_cipher_spec"
-      readPlainHs sock rbuf hs
-    | .ok (some (t, _, _)) => abortWith sock none 10 s!"record type {t} before ServerHello"
+/-- The client's effects: a TCP socket, the state reference, the OS random generator
+(`IO.getRandomBytes`, the one trusted randomness primitive), the system clock. A receive error
+marks the connection failed. -/
+def socketEffects (sock : TCP.Socket.Client) (st : IO.Ref St) : Effects IO where
+  send b := sendRaw sock b
+  trySend b := try sendRaw sock b catch _ => pure ()
+  recv _ := do
+    try return some (← (sock.recv? 16384).block)
+    catch e => do st.modify fun s => { s with failed := true }; throw e
+  random n := IO.getRandomBytes n.toUSize
+  now := unixNow
+  get := st.get
+  set := st.set
+  fail msg := throw <| IO.userError msg
 
-/-- Read a ServerHello-type message; it must end its record (§5.1: it precedes a key change). -/
-def readServerHello (sock : TCP.Socket.Client) (rbuf : IO.Ref ByteArray) :
-    IO (ServerHello × ByteArray) := do
-  let (ty, body, rest) ← readPlainHs sock rbuf ByteArray.empty
-  if ty != 2 then abortWith sock none 10 s!"expected ServerHello, got handshake type {ty}"
-  if rest.size != 0 then
-    abortWith sock none 10 "ServerHello does not end its record (RFC 8446 §5.1)"
-  match Parser.run parseServerHello body with
-  | .ok sh => return (sh, body)
-  | .error e => abortWith sock none 50 s!"bad ServerHello: {e}"
-
-/-- An ephemeral key for one group: `(group, public share, shared-secret function)`. -/
-def mkShare (group : Nat) : IO (Nat × ByteArray × (ByteArray → Option ByteArray)) := do
-  let rnd ← IO.getRandomBytes 32
-  if group == GROUP_X25519 then
-    return (group, X25519.publicKey rnd, x25519Shared rnd)
-  else if group == GROUP_SECP256R1 then
-    let (d, pub) := EC.p256Keygen rnd
-    return (group, pub, EC.p256Shared d)
-  else tlsError s!"internal_error: unsupported group 0x{String.ofList (Nat.toDigits 16 group)}"
-
-/-- Open a TLS 1.3 connection to `host:port`.
-    The server must present a certificate chain that `X509.validate` accepts against `trust`
-    (system roots by default) and a valid CertificateVerify signature, unless `insecure`.
-    Protocol decisions: `helloStep` on each ServerHello, `flightStep` on each message of the
-    encrypted flight, `Dir.open` on each protected record, `Dir.seal` for our Finished. -/
+/-- Open a TLS 1.3 connection to `host:port`: runs `clientConnect` on a new socket. The server must
+present a certificate chain that `X509.validate` accepts against `trust` (system roots by default)
+and a valid CertificateVerify signature, unless `insecure`. -/
 def connect (host : String) (port : UInt16 := 443) (trust : Option TrustStore := none)
     (insecure : Bool := false) : IO Conn := do
   let store ← if insecure then pure { roots := [] } else match trust with
     | some t => pure t
     | none => TrustStore.load
   let sock ← tcpConnect host port
-  let rbuf ← IO.mkRef ByteArray.empty
-  let random ← IO.getRandomBytes 32
-  let sid ← IO.getRandomBytes 32
-  -- ClientHello 1 (X25519 share; P-256 also advertised)
-  let mut (group, pub, sharedOf) ← mkShare GROUP_X25519
-  let mut ch := clientHello random sid (group, pub) host
-  sendRaw sock (u8 22 ++ be16 0x0301 ++ be16 ch.size ++ ch)
-  let mut transcript := ch
-  let mut sentCCS := false
-  let (sh1, body1) ← readServerHello sock rbuf
-  let mut sh := sh1
-  let mut shBody := body1
-  match helloStep sid group none sh1 with
-  | .abort a => abortWith sock none a "ServerHello rejected"
-  | .proceed => pure ()
-  | .retry g cookie =>
-    -- HelloRetryRequest: one retry, with a new share only if the group changed (§4.1.2)
-    if g != group then
-      let (g', p, f) ← mkShare g
-      group := g'; pub := p; sharedOf := f
-    transcript := messageHash ch ++ hsMsg 2 body1
-    ch := clientHello random sid (group, pub) host cookie
-    sendRaw sock (ofHex "140303000101")   -- middlebox-compat CCS (Appendix D.4)
-    sentCCS := true
-    sendRaw sock (u8 22 ++ be16 0x0303 ++ be16 ch.size ++ ch)
-    transcript := transcript ++ ch
-    let (sh2, body2) ← readServerHello sock rbuf
-    match helloStep sid group (some sh1) sh2 with
-    | .proceed => sh := sh2; shBody := body2
-    | .abort a => abortWith sock none a "ServerHello after HelloRetryRequest rejected"
-    | .retry .. => abortWith sock none 10 "second HelloRetryRequest"
-  let some shared := sharedOf sh.keyShare | abortWith sock none 47 "invalid server key share"
-  transcript := transcript ++ hsMsg 2 shBody
-  let secrets := handshakeSecrets shared transcript
-  -- From here on the client has handshake keys: its alerts are protected (`alertRecord`).
-  let hsWr := some (Dir.ofSecret secrets.clientHs)
-  let now ← unixNow
-  let validate : Option (List ByteArray → Except String X509.Cert) :=
-    if insecure then none else some (fun certs => X509.validate store.roots certs host now)
-  -- Encrypted server flight: EncryptedExtensions, Certificate, CertificateVerify, Finished
-  let mut rd := Dir.ofSecret secrets.serverHs
-  let mut buf := ByteArray.empty
-  let mut f : Flight := { transcript }
-  while f.st != .connected do
-    match parseHs buf with
-    | some (ty, body, rest) =>
-      buf := rest
-      match flightStep secrets.serverHs validate f ty body with
-      | .ok f' => f := f'
-      | .error (a, msg) =>
-        let hint := if ty == 13 then " (CertificateRequest: client certificates are not supported)"
-          else ""
-        abortWith sock hsWr a s!"{msg}{hint}"
-    | none =>
-      match ← readRecord sock rbuf with
-      | .error a => abortWith sock hsWr a "record too long"
-      | .ok none => tlsError "connection closed during handshake"
-      | .ok (some (20, _, b)) =>
-        if let some a := checkHsCCS (buf.size != 0) b then
-          abortWith sock hsWr a "bad or misplaced change_cipher_spec"
-      | .ok (some (21, _, b)) => tlsError s!"server alert: {alertName (rd8 b 1)}"
-      | .ok (some (23, hdr, body)) =>
-        match rd.open hdr body with
-        | .error a => abortWith sock hsWr a "in handshake record"
-        | .ok ((content, ity), rd') =>
-          rd := rd'
-          if ity == 22 then buf := buf ++ content
-          else if ity == 21 then tlsError s!"server alert: {alertName (rd8 content 1)}"
-          else abortWith sock hsWr 10 s!"inner type {ity} during handshake"
-      | .ok (some (t, _, _)) => abortWith sock hsWr 10 s!"record type {t}"
-  -- §5.1: the Finished precedes a key change, so it must end its record
-  if buf.size != 0 then
-    abortWith sock hsWr 10 "data after the server Finished in the same record (RFC 8446 §5.1)"
-  -- Client: middlebox-compat CCS (unless already sent), then Finished
-  unless sentCCS do sendRaw sock (ofHex "140303000101")
-  let cfin := hsMsg 20 (finishedVerify secrets.clientHs f.transcript)
-  let some (cfinRec, _) := (Dir.ofSecret secrets.clientHs).seal 22 cfin
-    | abortWith sock hsWr 80 "sealing the Finished failed"
-  sendRaw sock cfinRec
-  let (cAp, sAp) := appSecrets secrets.master f.transcript
-  return {
-    host, sock, rbuf
-    hsbuf := ← IO.mkRef ByteArray.empty
-    rd := ← IO.mkRef (Dir.ofSecret sAp)
-    wr := ← IO.mkRef (Dir.ofSecret cAp)
-    closed := ← IO.mkRef false
-    failed := ← IO.mkRef false
-    peerCerts := f.certs
-    verified := !insecure
-    leaf := f.leaf
-    group := if group == GROUP_X25519 then "X25519" else "P-256" }
+  let st ← IO.mkRef ({} : St)
+  let info ← (clientConnect host store.roots insecure).interp (socketEffects sock st)
+  return { host, sock, st, peerCerts := info.certs, verified := !insecure, leaf := info.leaf
+           group := if info.group == GROUP_X25519 then "X25519" else "P-256" }
 
 namespace Conn
 
-/-- Protect and send `content` as records of type `ty` of at most 2^14 bytes each: the direction
-    is advanced by `Dir.sendStep` inside `modifyGet`, so what is stored is exactly the direction
-    after these records. Refused after a fatal error (§6). -/
-def sendRecord (c : Conn) (ty : UInt8) (content : ByteArray) : IO Unit := do
-  if ← c.failed.get then tlsError "connection failed; nothing more may be sent"
-  match ← c.wr.modifyGet (Dir.sendStep ty content) with
-  | some r => sendRaw c.sock r
-  | none => c.failed.set true; tlsError "sequence numbers exhausted"
+def effects (c : Conn) : Effects IO := socketEffects c.sock c.st
 
-def write (c : Conn) (data : ByteArray) : IO Unit := do
-  if data.size == 0 then return
-  c.sendRecord 23 data
-
-/-- Fail the connection: mark it failed, send `alert` (if any) under the current sending
-    direction (`alertRecord`, best effort), throw `msg`. -/
-def failWith (c : Conn) (msg : String) (alert : Option Nat) : IO α := do
-  let wasFailed ← c.failed.get
-  c.failed.set true
-  if let some a := alert then
-    unless wasFailed do
-      match ← c.wr.modifyGet (fun d => match alertRecord (some d) a with
-          | some (r, some d') => (some r, d')
-          | _ => (none, d)) with
-      | some r => try sendRaw c.sock r catch _ => pure ()
-      | none => pure ()
-  throw <| IO.userError msg
+/-- Send application data (`writeOp`). -/
+def write (c : Conn) (data : ByteArray) : IO Unit := (writeOp data).interp c.effects
 
 def writeString (c : Conn) (s : String) : IO Unit := c.write s.toUTF8
 
-/-- Handle post-handshake messages (NewSessionTicket, KeyUpdate) through `postHandshake`. -/
-partial def handlePostHandshake (c : Conn) : IO Unit := do
-  match parseHs (← c.hsbuf.get) with
-  | none => pure ()
-  | some (ty, body, rest) =>
-    c.hsbuf.set rest
-    match postHandshake true ty body rest with
-    | .ignore => pure ()  -- NewSessionTicket: no resumption support, ignore
-    | .keyUpdate requested =>
-      c.rd.modify fun d => Dir.ofSecret (nextTrafficSecret d.secret)
-      if requested then
-        c.sendRecord 22 (hsMsg 24 (u8 0))   -- sent under the old key, then switch (§4.6.3)
-        c.wr.modify fun d => Dir.ofSecret (nextTrafficSecret d.secret)
-    | .fatal a => c.failWith s!"TLS: {alertName a}: post-handshake message {ty}" (some a)
-    handlePostHandshake c
-
 /-- Next chunk of application data; `none` once the peer has sent close_notify.
 
-**Contract** (LeanBrowse relies on it): `read` returns `none` ONLY after a real close_notify (an
-authenticated alert record, `readStep` = `closeNotify`, `readOutcome` = `endOfData`;
-`Requirements.T9_read_contract`). Every other end of the stream throws: transport EOF without
-close_notify (`truncationError`, RFC 8446 §6.1), bad record MAC, a received alert other than
-close_notify, a decode error, a too-long record, or any other fatal error; for an error it
-detected itself it first sends the alert (`readOutcome`, `alertRecord`). After a throw nothing
-more is read or sent. -/
-partial def read (c : Conn) : IO (Option ByteArray) := do
-  if ← c.closed.get then return none
-  if ← c.failed.get then tlsError "connection failed"
-  let rr ← try readRecord c.sock c.rbuf catch e => do c.failed.set true; throw e
-  let d ← c.rd.get
-  let pending := (← c.hsbuf.get).size != 0
-  let ev := match rr with
-    | .error a => ReadEvent.fatal a
-    | .ok r => readStep d pending r
-  match readOutcome ev with
-  | .deliver content d' =>
-    c.rd.set d'
-    if content.size == 0 then c.read else return some content
-  | .handshake content d' =>
-    c.rd.set d'
-    c.hsbuf.modify (· ++ content)
-    handlePostHandshake c
-    c.read
-  | .endOfData => c.closed.set true; return none
-  | .fail msg alert => c.failWith msg alert
+**Contract** (LeanBrowse relies on it): `read` returns `none` ONLY after a real close_notify
+(`readOp` returns `eod` only then: `Requirements.T33_read_eod`). Every other end of the stream
+throws: transport EOF without close_notify (`truncationError`, RFC 8446 §6.1), bad record MAC, a
+received alert other than close_notify, a decode error, a too-long record, or any other fatal
+error; for an error it detected itself it first sends the alert. After a throw nothing more is
+read or sent. -/
+def read (c : Conn) : IO (Option ByteArray) := do
+  match ← (readOp true 0).interp c.effects with
+  | .data d => return some d
+  | .eod => return none
+  | .timeout => tlsError "timeout"
 
 /-- Read until the peer sends close_notify (throws `truncationError` on EOF without it). -/
 partial def readAll (c : Conn) (acc : ByteArray := ByteArray.empty) : IO ByteArray := do
@@ -738,10 +977,12 @@ partial def readAll (c : Conn) (acc : ByteArray := ByteArray.empty) : IO ByteArr
   | some d => c.readAll (acc ++ d)
   | none => return acc
 
-/-- Send close_notify (unless the connection failed) and shut the socket down. -/
+/-- Send a KeyUpdate (`keyUpdateOp`; `requestPeer`: ask the server to update its keys too). -/
+def keyUpdate (c : Conn) (requestPeer : Bool := false) : IO Unit := (keyUpdateOp requestPeer).interp c.effects
+
+/-- Send close_notify unless the connection failed (`closeOp`), then shut the socket down. -/
 def close (c : Conn) : IO Unit := do
-  unless ← c.failed.get do
-    try c.sendRecord 21 (alertBody 0) catch _ => pure ()
+  closeOp.interp c.effects
   try (c.sock.shutdown).block catch _ => pure ()
 
 end Conn
