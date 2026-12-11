@@ -29,4 +29,5 @@ import LeanTLS.Der.X509Props
 import LeanTLS.Der.Sec1
 import LeanTLS.Spec.X509Parse
 import LeanTLS.Spec.KeysProps
+import LeanTLS.Spec.SHA2Props
 import LeanTLS.Requirements

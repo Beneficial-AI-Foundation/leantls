@@ -26,13 +26,27 @@ def K : Array UInt64 := #[
   0x28db77f523047d84, 0x32caab7b40c72493, 0x3c9ebe0a15c9bebc, 0x431d67c49c100d4c,
   0x4cc5d4becb3e42b6, 0x597f299cfc657e2a, 0x5fcb6fab3ad6faec, 0x6c44198c4a475817]
 
-def H512 : Array UInt64 := #[
-  0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1,
-  0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179]
+/-- Hash state / working variables `a … h` (FIPS 180-4 §6.4.2). -/
+structure State where
+  a : UInt64
+  b : UInt64
+  c : UInt64
+  d : UInt64
+  e : UInt64
+  f : UInt64
+  g : UInt64
+  h : UInt64
 
-def H384 : Array UInt64 := #[
-  0xcbbb9d5dc1059ed8, 0x629a292a367cd507, 0x9159015a3070dd17, 0x152fecd8f70e5939,
-  0x67332667ffc00b31, 0x8eb44a8768581511, 0xdb0c2e0d64f98fa7, 0x47b5481dbefa4fa4]
+@[inline] def State.add (x y : State) : State :=
+  ⟨x.a + y.a, x.b + y.b, x.c + y.c, x.d + y.d, x.e + y.e, x.f + y.f, x.g + y.g, x.h + y.h⟩
+
+def H512 : State :=
+  ⟨0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1,
+   0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179⟩
+
+def H384 : State :=
+  ⟨0xcbbb9d5dc1059ed8, 0x629a292a367cd507, 0x9159015a3070dd17, 0x152fecd8f70e5939,
+   0x67332667ffc00b31, 0x8eb44a8768581511, 0xdb0c2e0d64f98fa7, 0x47b5481dbefa4fa4⟩
 
 @[inline] def rotr (x : UInt64) (n : UInt64) : UInt64 := (x >>> n) ||| (x <<< (64 - n))
 
@@ -46,42 +60,54 @@ theorem pad_size_mod (m : ByteArray) : (pad m).size % 128 = 0 := by
   simp [pad, ByteArray.size_append]; unfold padZeros; omega
 
 @[inline] def word (b : ByteArray) (i : Nat) : UInt64 :=
-  (List.range 8).foldl (fun acc k => (acc <<< 8) ||| (byteAt b (i + k)).toUInt64) 0
+  ((byteAt b i).toUInt64 <<< 56) ||| ((byteAt b (i+1)).toUInt64 <<< 48) |||
+  ((byteAt b (i+2)).toUInt64 <<< 40) ||| ((byteAt b (i+3)).toUInt64 <<< 32) |||
+  ((byteAt b (i+4)).toUInt64 <<< 24) ||| ((byteAt b (i+5)).toUInt64 <<< 16) |||
+  ((byteAt b (i+6)).toUInt64 <<< 8) ||| (byteAt b (i+7)).toUInt64
 
-def compress (h : Array UInt64) (blk : ByteArray) (off : Nat) : Array UInt64 := Id.run do
-  let mut w : Array UInt64 := Array.replicate 80 0
-  for t in [0:16] do
-    w := w.set! t (word blk (off + 8 * t))
-  for t in [16:80] do
-    let s0 := rotr w[t-15]! 1 ^^^ rotr w[t-15]! 8 ^^^ (w[t-15]! >>> 7)
-    let s1 := rotr w[t-2]! 19 ^^^ rotr w[t-2]! 61 ^^^ (w[t-2]! >>> 6)
-    w := w.set! t (w[t-16]! + s0 + w[t-7]! + s1)
-  let mut a := h[0]!; let mut b := h[1]!; let mut c := h[2]!; let mut d := h[3]!
-  let mut e := h[4]!; let mut f := h[5]!; let mut g := h[6]!; let mut hh := h[7]!
-  for t in [0:80] do
-    let S1 := rotr e 14 ^^^ rotr e 18 ^^^ rotr e 41
-    let ch := (e &&& f) ^^^ ((~~~e) &&& g)
-    let t1 := hh + S1 + ch + K[t]! + w[t]!
-    let S0 := rotr a 28 ^^^ rotr a 34 ^^^ rotr a 39
-    let maj := (a &&& b) ^^^ (a &&& c) ^^^ (b &&& c)
-    let t2 := S0 + maj
-    hh := g; g := f; f := e; e := d + t1; d := c; c := b; b := a; a := t1 + t2
-  return #[h[0]! + a, h[1]! + b, h[2]! + c, h[3]! + d, h[4]! + e, h[5]! + f, h[6]! + g, h[7]! + hh]
+@[inline] def ssig0 (x : UInt64) : UInt64 := rotr x 1 ^^^ rotr x 8 ^^^ (x >>> 7)
+@[inline] def ssig1 (x : UInt64) : UInt64 := rotr x 19 ^^^ rotr x 61 ^^^ (x >>> 6)
 
-def digestBytes (n : Nat) (h : Array UInt64) : ByteArray :=
-  ⟨Array.ofFn (n := n) fun i => (h[i.val / 8]! >>> (8 * (7 - (i.val % 8))).toUInt64).toUInt8⟩
+/-- Message schedule of the 128-byte block at offset `off`: its 16 words, then 64 more. -/
+def schedule (blk : ByteArray) (off : Nat) : Array UInt64 :=
+  Nat.fold 64 (fun i _ w =>
+      w.push (ssig1 w[i + 14]! + w[i + 9]! + ssig0 w[i + 1]! + w[i]!))
+    (Array.ofFn (n := 16) fun t => word blk (off + 8 * t.val))
 
-@[simp] theorem digestBytes_size (n : Nat) (h : Array UInt64) : (digestBytes n h).size = n :=
-  Array.size_ofFn
+/-- Round `t` on the working variables. -/
+@[inline] def round (w : Array UInt64) (t : Nat) (s : State) : State :=
+  let S1 := rotr s.e 14 ^^^ rotr s.e 18 ^^^ rotr s.e 41
+  let ch := (s.e &&& s.f) ^^^ ((~~~s.e) &&& s.g)
+  let t1 := s.h + S1 + ch + K[t]! + w[t]!
+  let S0 := rotr s.a 28 ^^^ rotr s.a 34 ^^^ rotr s.a 39
+  let maj := (s.a &&& s.b) ^^^ (s.a &&& s.c) ^^^ (s.b &&& s.c)
+  let t2 := S0 + maj
+  ⟨t1 + t2, s.a, s.b, s.c, s.d + t1, s.e, s.f, s.g⟩
 
-def core (iv : Array UInt64) (m : ByteArray) : Array UInt64 :=
+def compress (h : State) (blk : ByteArray) (off : Nat) : State :=
+  let w := schedule blk off
+  (Nat.fold 80 (fun t _ s => round w t s) h).add h
+
+/-- The state big-endian: all 8 words (SHA-512). -/
+def digest512 (h : State) : ByteArray :=
+  beN 8 h.a.toNat ++ beN 8 h.b.toNat ++ beN 8 h.c.toNat ++ beN 8 h.d.toNat ++
+    beN 8 h.e.toNat ++ beN 8 h.f.toNat ++ beN 8 h.g.toNat ++ beN 8 h.h.toNat
+
+/-- The first 6 words big-endian (SHA-384: the left-most 384 bits). -/
+def digest384 (h : State) : ByteArray :=
+  beN 8 h.a.toNat ++ beN 8 h.b.toNat ++ beN 8 h.c.toNat ++ beN 8 h.d.toNat ++
+    beN 8 h.e.toNat ++ beN 8 h.f.toNat
+
+def core (iv : State) (m : ByteArray) : State :=
   let p := pad m
   (List.range (p.size / 128)).foldl (fun h k => compress h p (128 * k)) iv
 
-def hash512 (m : ByteArray) : ByteArray := digestBytes 64 (core H512 m)
-def hash384 (m : ByteArray) : ByteArray := digestBytes 48 (core H384 m)
+def hash512 (m : ByteArray) : ByteArray := digest512 (core H512 m)
+def hash384 (m : ByteArray) : ByteArray := digest384 (core H384 m)
 
-@[simp] theorem hash512_size (m : ByteArray) : (hash512 m).size = 64 := digestBytes_size _ _
-@[simp] theorem hash384_size (m : ByteArray) : (hash384 m).size = 48 := digestBytes_size _ _
+@[simp] theorem hash512_size (m : ByteArray) : (hash512 m).size = 64 := by
+  simp [hash512, digest512, ByteArray.size_append]
+@[simp] theorem hash384_size (m : ByteArray) : (hash384 m).size = 48 := by
+  simp [hash384, digest384, ByteArray.size_append]
 
 end LeanTLS.SHA512
