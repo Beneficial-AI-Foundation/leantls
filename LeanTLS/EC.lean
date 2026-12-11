@@ -1,5 +1,6 @@
 import LeanTLS.RSA
 import LeanTLS.ASN1
+import LeanTLS.Der.Decode
 /-!
 # NIST P-256 / P-384: point arithmetic, ECDSA verification, P-256 ECDH
 
@@ -251,14 +252,15 @@ end Curve
 /-- P-256 scalars take 256 iterations of `smulFixed`. -/
 theorem p256_bits : P256.bits = 256 := by decide +kernel
 
-/-- DER `ECDSA-Sig-Value ::= SEQUENCE { r INTEGER, s INTEGER }`. -/
-def parseSig (b : ByteArray) : Option (Nat × Nat) := do
-  let t ← ASN1.tlv b 0
-  if t.tag != ASN1.TAG_SEQUENCE || t.stop != b.size then none
-  match ASN1.children b t with
-  | [r, s] =>
-    if r.tag != ASN1.TAG_INTEGER || s.tag != ASN1.TAG_INTEGER then none
-    else some (ASN1.natOf b r, ASN1.natOf b s)
+/-- DER `ECDSA-Sig-Value ::= SEQUENCE { r INTEGER, s INTEGER }` (RFC 5480 §2.2, SEC1 §C.8),
+read with the proved DER decoder: exactly one DER value, no trailing octets, both INTEGERs in
+minimal two's complement and non-negative (`Curve.parseSig_iff`). -/
+def parseSig (b : ByteArray) : Option (Nat × Nat) :=
+  match Der.decode (Der.octets b) with
+  | some (.cons 0x30 [ri, si]) =>
+    match Der.asNat ri, Der.asNat si with
+    | some r, some s => some (r, s)
+    | _, _ => none
   | _ => none
 
 /-- Verify a DER-encoded ECDSA signature over `msg` with hash `h`. -/

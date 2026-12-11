@@ -29,4 +29,6 @@ import LeanTLS.Der.X509Props
 import LeanTLS.Der.Sec1
 import LeanTLS.Spec.X509Parse
 import LeanTLS.Spec.KeysProps
+import LeanTLS.ECP521
+import LeanTLS.Curve.Curves
 import LeanTLS.Requirements
