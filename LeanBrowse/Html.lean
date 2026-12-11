@@ -1,8 +1,11 @@
+import LeanBrowse.Term
 /-!
 # HTML → text
 
 A forgiving tokenizer and a text renderer. Everything here is total (fuel-bounded structural
-recursion, no `partial`), so rendering any byte string terminates.
+recursion, no `partial`), so rendering any byte string terminates. The rendered title, lines and
+link targets contain no control character (`render_no_control`): text controls are shown as
+visible stand-ins (`Term.sanitize`), and link targets lose their controls.
 -/
 namespace LeanBrowse.Html
 
@@ -206,7 +209,7 @@ def R.openTag (r : R) (name : String) (as : List (String × String)) : R :=
     match attr as "href" with
     | some h =>
       if h.startsWith "#" || h.trimAscii.isEmpty then r
-      else { r with links := r.links.push h.trimAscii.toString, linkOpen := some r.links.size }
+      else { r with links := r.links.push (decodeEntities h.trimAscii.toString), linkOpen := some r.links.size }
     | none => r
   | _ => if blockTags.contains name then r.para else r
 
@@ -223,7 +226,15 @@ def R.closeTag (r : R) (name : String) : R :=
     | none => r
   | _ => if blockTags.contains name then r.para else r
 
+/-- Link targets: controls are removed (WHATWG URL parsing strips tab and newline as well). -/
+def cleanHref (s : String) : String := String.ofList (s.toList.filter (!Term.isControl ·))
+
+/-- Normalize newlines as the HTML input stream does: CRLF and lone CR become LF. -/
+def normalizeNewlines (s : String) : String :=
+  if s.contains '\r' then (s.replace "\r\n" "\n").replace "\r" "\n" else s
+
 def render (html : String) : Page :=
+  let html := normalizeNewlines html
   let r := (tokens html).foldl (fun r t =>
     match t with
     | .text s => r.addText s
@@ -231,9 +242,25 @@ def render (html : String) : Page :=
     | .closeTag n => r.closeTag n) ({} : R)
   let r := r.flush
   let lines := if !r.out.isEmpty && r.out.back! == "" then r.out.pop else r.out
-  { title := (" ".intercalate ((r.title.split Char.isWhitespace).toList.map (·.toString)
+  { title := Term.sanitize (" ".intercalate ((r.title.split Char.isWhitespace).toList.map (·.toString)
               |>.filter (!·.isEmpty)))
-    lines, links := r.links }
+    lines := lines.map Term.sanitize, links := r.links.map cleanHref }
+
+/-- **Rendered pages carry no terminal control characters**: for every input, every character of
+the title, of every line and of every link target is not a C0 control, DEL or C1 control, except
+TAB. (ESC, CSI U+009B, CR, LF, BEL, ... are all excluded.) -/
+theorem render_no_control (html : String) :
+    ∀ l ∈ (render html).title :: (render html).lines.toList ++ (render html).links.toList,
+      ∀ c ∈ l.toList, Term.isControl c = false ∨ c = '\t' := by
+  intro l hl c hc
+  simp only [render] at hl
+  simp only [List.mem_cons, List.mem_append, Array.toList_map, List.mem_map] at hl
+  rcases hl with (rfl | ⟨l', -, rfl⟩) | ⟨l', -, rfl⟩
+  · exact Term.sanitize_ok _ c hc
+  · exact Term.sanitize_ok _ c hc
+  · simp only [cleanHref, String.toList_ofList, List.mem_filter] at hc
+    left
+    simpa using hc.2
 
 /-- Word-wrap one line to `width` columns (continuation lines keep the list indent). -/
 def wrap (width : Nat) (line : String) : List String :=
