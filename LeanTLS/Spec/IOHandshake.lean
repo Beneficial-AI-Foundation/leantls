@@ -216,4 +216,67 @@ theorem clientKeys_ok (host roots ins ms dl g so tr sc sh shb) (w w' : World) (i
   · rename_i e w2 _
     exact absurd h (by simp)
 
+
+/-! ## The record reader: legacy_record_version is ignored (§5.1, Appendix D) -/
+
+theorem takeRecord_fields (ty n : Nat) (v frag rest : ByteArray) (hty : ty < 256) (hv : v.size = 2)
+    (hf : frag.size = n) (hn : n < 65536) :
+    takeRecord (u8 ty ++ v ++ be16 n ++ frag ++ rest) =
+      match checkRecordLen ty n with
+      | some a => some (.error a, u8 ty ++ v ++ be16 n ++ frag ++ rest)
+      | none => some (.ok (ty, u8 ty ++ v ++ be16 n, frag), rest) := by
+  have hH : (u8 ty ++ v ++ be16 n).size = 5 := by simp [ByteArray.size_append, hv]
+  have hA : (u8 ty ++ v).size = 3 := by simp [ByteArray.size_append, hv]
+  have hsz : (u8 ty ++ v ++ be16 n ++ frag ++ rest).size = 5 + n + rest.size := by
+    simp [ByteArray.size_append, hv, hf]
+  have b0 : rd8 (u8 ty ++ v ++ be16 n ++ frag ++ rest) 0 = ty := by
+    unfold rd8
+    rw [Record.byteAt_append_left _ _ _ (by simp [ByteArray.size_append, hv, hf]; omega),
+      Record.byteAt_append_left _ _ _ (by simp [ByteArray.size_append, hv]),
+      Record.byteAt_append_left _ _ _ (by simp [ByteArray.size_append, hv]),
+      Record.byteAt_append_left _ _ _ (by simp)]
+    exact rd8_u8 ty hty
+  have bi : ∀ i, i < 2 → byteAt (u8 ty ++ v ++ be16 n ++ frag ++ rest) (3 + i) = byteAt (be16 n) i := by
+    intro i hi
+    rw [Record.byteAt_append_left _ _ _ (by simp [ByteArray.size_append, hv, hf]; omega),
+      Record.byteAt_append_left _ _ _ (by simp [ByteArray.size_append, hv]; omega), ← hA,
+      Record.byteAt_append_right]
+  have b3 : rd16 (u8 ty ++ v ++ be16 n ++ frag ++ rest) 3 = n := by
+    have := rd16_be16 n hn
+    unfold rd16 rd8 at this ⊢
+    rw [show (3 : Nat) = 3 + 0 from rfl, bi 0 (by decide), show 3 + 0 + 1 = 3 + 1 from rfl, bi 1 (by decide)]
+    exact this
+  have hassoc : u8 ty ++ v ++ be16 n ++ frag ++ rest = (u8 ty ++ v ++ be16 n) ++ (frag ++ rest) := by
+    simp [ByteArray.append_assoc]
+  have e1 : (u8 ty ++ v ++ be16 n ++ frag ++ rest).extract 0 5 = u8 ty ++ v ++ be16 n := by
+    rw [hassoc]; exact ByteArray.extract_append_eq_left hH.symm
+  have e2 : (u8 ty ++ v ++ be16 n ++ frag ++ rest).extract 5 (5 + n) = frag := by
+    rw [hassoc, show (5 : Nat) = (u8 ty ++ v ++ be16 n).size + 0 by omega,
+      show (u8 ty ++ v ++ be16 n).size + 0 + n = (u8 ty ++ v ++ be16 n).size + n by omega,
+      ByteArray.extract_append_size_add]
+    exact ByteArray.extract_append_eq_left hf.symm
+  have e3 : (u8 ty ++ v ++ be16 n ++ frag ++ rest).extract (5 + n) (5 + n + rest.size) = rest := by
+    apply ByteArray.extract_append_eq_right
+    · simp [ByteArray.size_append, hv, hf]
+    · simp [ByteArray.size_append, hv, hf]
+  unfold takeRecord
+  rw [hsz, b0, b3]
+  rw [if_neg (by omega)]
+  split <;> rename_i h <;> rw [h]
+  rw [if_neg (by omega), e1, e2, e3]
+
+/-- **legacy_record_version is ignored** (§5.1, Appendix D, D.2): two records that differ only
+in the two version bytes are split off the receive buffer identically: same acceptance decision,
+same content type, same fragment, same remaining bytes. (The header itself, version included, is
+only passed on as the AEAD additional data of protected records, which §5.2 defines as the
+header as received; the plaintext handshake readers do not look at it.) -/
+theorem takeRecord_version (ty n : Nat) (v v' frag rest : ByteArray) (hty : ty < 256) (hv : v.size = 2)
+    (hv' : v'.size = 2) (hf : frag.size = n) (hn : n < 65536) :
+    (takeRecord (u8 ty ++ v ++ be16 n ++ frag ++ rest)).map
+        (fun p => (p.1.map fun r => (r.1, r.2.2), p.1.toBool, if p.1.toBool then p.2 else .empty)) =
+      (takeRecord (u8 ty ++ v' ++ be16 n ++ frag ++ rest)).map
+        (fun p => (p.1.map fun r => (r.1, r.2.2), p.1.toBool, if p.1.toBool then p.2 else .empty)) := by
+  rw [takeRecord_fields ty n v frag rest hty hv hf hn, takeRecord_fields ty n v' frag rest hty hv' hf hn]
+  split <;> rfl
+
 end LeanTLS.Model
