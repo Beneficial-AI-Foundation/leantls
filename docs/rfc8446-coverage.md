@@ -4,7 +4,8 @@ This is our reading of RFC 8446 against the code. It was made on branch `spec/rf
 carried into `integrate/hardening`, which merges it with fix/x509, fix/keys and fix/browse (see the
 last section). It is not an independent formalisation of TLS 1.3. The per-sentence table is
 [`rfc8446-musts.csv`](rfc8446-musts.csv) and the theorems are in
-[`LeanTLS/Requirements.lean`](../LeanTLS/Requirements.lean) (T1–T27).
+[`LeanTLS/Requirements.lean`](../LeanTLS/Requirements.lean) (T1–T27) and
+[`LeanTLS/Requirements/Srv.lean`](../LeanTLS/Requirements/Srv.lean) (T42–T48).
 
 ## How the table was made
 
@@ -34,16 +35,26 @@ last section). It is not an independent formalisation of TLS 1.3. The per-senten
 | total sentences | 318 |
 | N/A | 116 |
 | applicable | 202 |
-| proved | 120 |
-| implemented, not proved | 73 |
-| not implemented | 9 |
-| rows that were violated and are fixed now (`bug_fixed = yes`) | 54 |
-| distinct code defects fixed (numbered below) | 36 |
+| proved | 149 |
+| implemented, not proved | 52 |
+| not implemented | 1 |
+| rows that were violated and are fixed now (`bug_fixed = yes`) | 63 |
+| distinct code defects fixed (numbered below) | 40 |
 | normative definitions (D1–D5), all proved | 5 |
 
 Since the re-reviews (at `122bf64`): rows 9, 34, 41, 42, 48, 118 and 137 became `proved` (the
 server now sends a HelloRetryRequest and skips early data; rows 41, 42, 48, 118 and 137 were N/A
 because of that), and row 268 became `not-implemented` (signature_algorithms_cert).
+
+On `proof/srv` (T42–T48): rows 80, 149, 150, 151, 166, 167, 168 and 268 moved from
+`not-implemented` to `proved` (defects 37–40 below), and rows 19, 23, 58, 65, 153, 161, 162, 213,
+221, 222, 223, 229, 269, 279, 280, 283, 284, 285, 302, 308 and 311 from `implemented-not-proved` to
+`proved`. Rows 217, 218, 225, 295 and 300 stay `implemented-not-proved`: they are about the record
+reader and handshake buffering, which are IO (the io stream's work). Row 156 stays too: the
+end-entity-first part is proved (`T47_certificates_sni`), tolerance of extra certificates and any
+order is by reading. Rows 142, 145 and 146 (CertificateRequest after EncryptedExtensions, its
+signature_algorithms, unrecognized extensions) are still marked N/A although the client now
+checks them (`T42_flight`, `T42_cert_request`).
 
 Every proof in `Requirements.lean` is kernel-checked. There is no `sorry`, no `native_decide` and
 no new axiom (`#print axioms` on every T-theorem lists only `propext`, `Quot.sound` and `Classical.choice`).
@@ -118,18 +129,29 @@ Found by the re-reviews of `122bf64`:
     `T22_no_sni_for_ip`.
 36. Client: RSASSA-PSS certificate signatures (rsa_pss_rsae_sha256 "for certificates", §9.1,
     row 266) were not supported. `X509.verifyWith` now verifies them with RFC 4055 parameters.
+37. Client: a CertificateRequest aborted the handshake; it now answers with an empty Certificate
+    (the request's context) and Finished (§4.4.2, rows 149–151, 285). `T42_flight`, `T42_final`,
+    `T42_cert_request`.
+38. Server: its own chain's signature algorithms and keyUsage were not checked; `acceptWith` now
+    chooses among the identities for the name by key scheme, digitalSignature, advertised chain
+    algorithms and the SHA-1 rules, else handshake_failure (§4.2.3, §4.4.2.2, rows 80, 166–168).
+    `T43_server_identity`, `T43_refuse`.
+39. signature_algorithms_cert was neither sent nor read (§9.2, row 268). `T44_sig_algs_cert`.
+40. Server: after a HelloRetryRequest the identity was chosen from the first ClientHello's
+    server_name but the second's was reported; the second ClientHello must now keep server_name,
+    signature_algorithms and signature_algorithms_cert, else illegal_parameter (§4.1.2).
+    `T48_compat`.
 
 ## The most important things not proved or not implemented
 
 Not implemented:
-- **§9.2 (row 268):** signature_algorithms_cert is neither sent nor read; the server does not
-  send cookie (its HelloRetryRequest is stateful).
 - **§9.1 (row 265):** TLS_AES_128_GCM_SHA256 is a MUST, but only
   TLS_CHACHA20_POLY1305_SHA256 is implemented.
-- **§4.4.2 (rows 149–151):** when it receives a CertificateRequest, the client aborts instead of
-  sending an empty Certificate.
-- **§4.2.3, §4.4.2.2 (rows 80, 166–168):** the server does not check that its own configured
-  chain uses signature algorithms the client offered, or the keyUsage of its own certificate.
+- Client certificates: the client has none, so it always answers a CertificateRequest with an
+  empty Certificate; the server never requests one. The server does not send cookie (its
+  HelloRetryRequest is stateful).
+- The server's chain choice reads each certificate's signature algorithm from `X509.parse`
+  (trusted parser) and matches ECDSA by hash only, as OpenSSL does (the curve is not compared).
 
 Implemented but not proved:
 - **The IO.** What is proved is the pure decision functions that the connection code calls:
