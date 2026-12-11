@@ -6,8 +6,11 @@ import LeanTLS.Sign
 
 The server mirrors the client: one cipher suite (`TLS_CHACHA20_POLY1305_SHA256`), key exchange
 X25519 or P-256, certificates with ECDSA P-256 or RSA keys (signed with
-`ecdsa_secp256r1_sha256` / `rsa_pss_rsae_sha256`), ALPN `http/1.1`. No HelloRetryRequest, no
-session resumption, no 0-RTT, no client certificates.
+`ecdsa_secp256r1_sha256` / `rsa_pss_rsae_sha256`), ALPN `http/1.1`. A HelloRetryRequest is sent
+when the client lists X25519 or P-256 in supported_groups but sent no share for either
+(`negotiate` → `retry`, §4.1.1); the server keeps its state on the connection, so it sends no
+cookie. No session resumption, no 0-RTT (offered early data is skipped, §4.2.10), no client
+certificates.
 -/
 namespace LeanTLS.TLS13
 open Parser
@@ -76,14 +79,17 @@ def parseCHExts (acc : ClientHello) : Nat → Parser ClientHello
           let vs ← sub l (many n16 l)
           pure { acc with versions := vs }
         | 51 => do let ks ← vecOf16 keyShareEntry; pure { acc with shares := ks }
-        | _ => pure acc)
+        | _ => do let _ ← rest; pure acc)
       parseCHExts { acc with extTypes := acc.extTypes ++ [ty] } fuel) b i
 
-/-- Parse a ClientHello body (the handshake message without its 4-byte header). -/
+/-- Parse a ClientHello body (the handshake message without its 4-byte header). Every extension
+    is read (fuel = the block's length; `Parser.sub` refuses leftovers), and
+    `legacy_session_id` is at most 32 bytes (§4.1.2). -/
 def parseClientHello : Parser ClientHello := do
   let legacyVersion ← n16
   let random ← bytes 32
   let sidLen ← n8
+  if sidLen > 32 then fail "legacy_session_id longer than 32 bytes"
   let sid ← bytes sidLen
   let suites ← vecOf16 n16
   let compLen ← n8
@@ -92,33 +98,55 @@ def parseClientHello : Parser ClientHello := do
   -- extensions are optional in the grammar, but TLS 1.3 needs them
   fun b i =>
     if i ≥ b.size then .ok (ch, i) else
-    (do let extLen ← n16; sub extLen (parseCHExts ch 128)) b i
+    (do let extLen ← n16; sub extLen (parseCHExts ch extLen)) b i
 
 /-! ## Negotiation -/
 
 /-- What the server will do with a ClientHello. -/
 inductive Choice where
   | accept (group : Nat) (peerShare : ByteArray) (scheme : Nat) (alpn : Bool)
+  /-- Send a HelloRetryRequest asking for a key share for `group` (§4.1.1, §4.1.4). -/
+  | retry (group : Nat)
   /-- Abort with this alert description. -/
   | alert (code : Nat)
   deriving Inhabited
 
 def http11 : ByteArray := ofString "http/1.1"
 
-/-- RFC 8446 §4.1.1 server choices, for a certificate key that signs with `scheme`. -/
+/-- The server's group among those the client lists in supported_groups: X25519, else P-256. -/
+def pickGroup (ch : ClientHello) : Option Nat :=
+  if ch.groups.contains GROUP_X25519 then some GROUP_X25519
+  else if ch.groups.contains GROUP_SECP256R1 then some GROUP_SECP256R1 else none
+
+/-- A usable key share the client sent: the first X25519 share of 32 bytes, else the first P-256
+    share of 65 bytes. -/
+def findShare (ch : ClientHello) : Option (Nat × ByteArray) :=
+  match ch.shares.find? (fun (g, k) => g == GROUP_X25519 && k.size == 32) with
+  | some s => some s
+  | none => ch.shares.find? (fun (g, k) => g == GROUP_SECP256R1 && k.size == 65)
+
+/-- RFC 8446 §4.1.1 server choices, for a certificate key that signs with `scheme`, in this
+    order: version (`protocol_version`), cipher suite and signature scheme
+    (`handshake_failure`), group overlap in supported_groups (`handshake_failure`), ALPN
+    (`no_application_protocol`), then the key share: a usable one is accepted; a share for X25519
+    or P-256 of the wrong size is `illegal_parameter`; no share for a group both sides support
+    means a HelloRetryRequest for the server's group. -/
 def negotiate (ch : ClientHello) (scheme : Nat) : Choice :=
   if !ch.versions.contains 0x0304 then .alert 70                  -- protocol_version
   else if !ch.suites.contains TLS_CHACHA20_POLY1305_SHA256 then .alert 40  -- handshake_failure
   else if !ch.sigAlgs.contains scheme then .alert 40
-  else if !ch.alpn.isEmpty && !ch.alpn.contains http11 then .alert 120   -- no_application_protocol
-  else
-    let alpn := ch.alpn.contains http11
-    match ch.shares.find? (fun (g, k) => g == GROUP_X25519 && k.size == 32) with
-    | some (_, k) => .accept GROUP_X25519 k scheme alpn
-    | none =>
-      match ch.shares.find? (fun (g, k) => g == GROUP_SECP256R1 && k.size == 65) with
-      | some (_, k) => .accept GROUP_SECP256R1 k scheme alpn
-      | none => .alert 40   -- would need a HelloRetryRequest (not implemented)
+  else match pickGroup ch with
+    | none => .alert 40                                          -- no supported_groups overlap
+    | some g =>
+      if !ch.alpn.isEmpty && !ch.alpn.contains http11 then .alert 120   -- no_application_protocol
+      else
+        let alpn := ch.alpn.contains http11
+        match findShare ch with
+        | some (g', k) => .accept g' k scheme alpn
+        | none =>
+          if ch.shares.any (fun (g', _) => g' == GROUP_X25519 || g' == GROUP_SECP256R1) then
+            .alert 47                                            -- malformed share for our group
+          else .retry g                                          -- §4.1.1: HelloRetryRequest
 
 /-- RFC 8446 checks on a ClientHello that come before negotiation (`none` = no objection):
 * Appendix D.5: `legacy_version` 0x0300 (SSL 3.0) or lower → `protocol_version` (70);
@@ -129,6 +157,7 @@ def negotiate (ch : ClientHello) (scheme : Nat) : Choice :=
     `missing_extension` (109); without `pre_shared_key` (41), `supported_groups` (10) is required,
     and `supported_groups` and `key_share` (51) come together → `missing_extension` (109);
   - §4.2.9: `pre_shared_key` (41) without `psk_key_exchange_modes` (45) → `missing_extension`;
+  - §4.2.11: `pre_shared_key` must be the last extension → `illegal_parameter` (47);
   - §4.2.8: every key share must be for a group listed in `supported_groups` → `illegal_parameter`
     (47), so the server never answers with a share for a group the client did not list.
 A ClientHello without TLS 1.3 in `supported_versions` is left to `negotiate` (`protocol_version`). -/
@@ -141,6 +170,7 @@ def checkClientHello (ch : ClientHello) : Option Nat :=
   else if !ch.extTypes.contains 41 && !ch.extTypes.contains 10 then some 109
   else if ch.extTypes.contains 10 != ch.extTypes.contains 51 then some 109
   else if ch.extTypes.contains 41 && !ch.extTypes.contains 45 then some 109
+  else if ch.extTypes.contains 41 && ch.extTypes.getLast? != some 41 then some 47
   else if ch.shares.any (fun (g, _) => !ch.groups.contains g) then some 47
   else none
 
@@ -150,6 +180,22 @@ def serverChoice (ch : ClientHello) (scheme : Nat) : Choice :=
   match checkClientHello ch with
   | some a => .alert a
   | none => negotiate ch scheme
+
+/-- The server's decision on the second ClientHello, after a HelloRetryRequest for `group`
+    (`Server.accept` calls exactly this): the checks of `checkClientHello`; no `early_data`
+    (§4.1.2: "Early data is not permitted after a HelloRetryRequest") → `illegal_parameter`;
+    exactly one key share, for `group` (§4.1.2, §4.2.8) → otherwise `illegal_parameter`; then
+    `negotiate`, which must accept that share (anything but an alert is `illegal_parameter`). -/
+def serverChoice2 (ch : ClientHello) (group scheme : Nat) : Choice :=
+  match checkClientHello ch with
+  | some a => .alert a
+  | none =>
+    if ch.extTypes.contains 42 then .alert 47
+    else if ch.shares.map (·.1) != [group] then .alert 47
+    else match negotiate ch scheme with
+      | .accept g k sc alpn => if g == group then .accept g k sc alpn else .alert 47
+      | .retry _ => .alert 47
+      | .alert a => .alert a
 
 /-! ## Server messages -/
 
@@ -162,6 +208,16 @@ def serverHelloBody (random sid : ByteArray) (group : Nat) (pub : ByteArray) : B
 
 def serverHello (random sid : ByteArray) (group : Nat) (pub : ByteArray) : ByteArray :=
   Record.hsMsg 2 (serverHelloBody random sid group pub)
+
+/-- HelloRetryRequest body (§4.1.4): a ServerHello with `random = hrrRandom`, the echoed session
+    id, our cipher suite, and exactly supported_versions = 0x0304 and key_share = the selected
+    group. -/
+def helloRetryRequestBody (sid : ByteArray) (group : Nat) : ByteArray :=
+  be16 0x0303 ++ hrrRandom ++ vec8 sid ++ be16 TLS_CHACHA20_POLY1305_SHA256 ++ u8 0 ++
+    vec16 (ext 43 (be16 0x0304) ++ ext 51 (be16 group))
+
+def helloRetryRequest (sid : ByteArray) (group : Nat) : ByteArray :=
+  Record.hsMsg 2 (helloRetryRequestBody sid group)
 
 def encryptedExtensions (alpn : Bool) : ByteArray :=
   Record.hsMsg 8 (vec16 (if alpn then ext 16 (vec16 (vec8 http11)) else ByteArray.empty))
@@ -189,5 +245,51 @@ def serverFlight (secrets : HsSecrets) (transcript : ByteArray) (chain : List By
   let fin := finishedMsg secrets.serverHs t
   let flight := encryptedExtensions alpn ++ certificateMsg chain ++ certVerifyMsg scheme sig ++ fin
   pure (flight, t ++ fin)
+
+/-! ## Facts about the negotiation helpers -/
+
+theorem findShare_some (ch : ClientHello) (g : Nat) (k : ByteArray)
+    (h : findShare ch = some (g, k)) :
+    (g, k) ∈ ch.shares ∧ ((g = GROUP_X25519 ∧ k.size = 32) ∨ (g = GROUP_SECP256R1 ∧ k.size = 65)) := by
+  unfold findShare at h
+  split at h
+  · rename_i s hf
+    cases h
+    have hm := List.mem_of_find?_eq_some hf
+    have hp := List.find?_some hf
+    simp only [Bool.and_eq_true, beq_iff_eq] at hp
+    exact ⟨hm, Or.inl hp⟩
+  · have hm := List.mem_of_find?_eq_some h
+    have hp := List.find?_some h
+    simp only [Bool.and_eq_true, beq_iff_eq] at hp
+    exact ⟨hm, Or.inr hp⟩
+
+theorem pickGroup_some (ch : ClientHello) (g : Nat) (h : pickGroup ch = some g) :
+    g ∈ ch.groups ∧ (g = GROUP_X25519 ∨ g = GROUP_SECP256R1) := by
+  unfold pickGroup at h
+  split at h
+  · rename_i h1; cases h; exact ⟨by simpa using h1, Or.inl rfl⟩
+  · split at h
+    · rename_i _ h2; cases h; exact ⟨by simpa using h2, Or.inr rfl⟩
+    · cases h
+
+theorem pickGroup_none (ch : ClientHello) :
+    pickGroup ch = none ↔ GROUP_X25519 ∉ ch.groups ∧ GROUP_SECP256R1 ∉ ch.groups := by
+  unfold pickGroup
+  by_cases h1 : GROUP_X25519 ∈ ch.groups <;> by_cases h2 : GROUP_SECP256R1 ∈ ch.groups <;>
+    simp [h1, h2]
+
+theorem alpn_ok_of (ch : ClientHello) (h : ¬ (!ch.alpn.isEmpty && !ch.alpn.contains http11) = true) :
+    ch.alpn = [] ∨ http11 ∈ ch.alpn := by
+  by_cases hm : http11 ∈ ch.alpn
+  · exact Or.inr hm
+  · left
+    cases hc : ch.alpn with
+    | nil => rfl
+    | cons x xs =>
+      exfalso
+      apply h
+      rw [hc] at hm ⊢
+      simp [hm]
 
 end LeanTLS.TLS13
