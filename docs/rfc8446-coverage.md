@@ -34,12 +34,19 @@ last section). It is not an independent formalisation of TLS 1.3. The per-senten
 | total sentences | 318 |
 | N/A | 116 |
 | applicable | 202 |
-| proved | 120 |
-| implemented, not proved | 73 |
+| proved | 140 |
+| implemented, not proved | 53 |
 | not implemented | 9 |
 | rows that were violated and are fixed now (`bug_fixed = yes`) | 54 |
 | distinct code defects fixed (numbered below) | 36 |
 | normative definitions (D1–D5), all proved | 5 |
+
+Since the io stream (T28–T34, whole connections in the model of the engine): rows 11, 12, 17,
+46, 68, 96, 101, 204, 205, 207, 208, 225, 243, 245, 249, 251, 255, 295 and 300 became `proved`;
+rows 226 and 246 stay `proved` and now cite T34/T33 (226 covers every send path, including a second
+ClientHello with a large cookie, which is now fragmented); rows 169, 203, 211 and 212 went back to
+`implemented-not-proved` (the decision is proved; that the engine's handshake readers dispatch it
+is code, not a theorem). Rows 55 and 83 are left to the srv and der streams.
 
 Since the re-reviews (at `122bf64`): rows 9, 34, 41, 42, 48, 118 and 137 became `proved` (the
 server now sends a HelloRetryRequest and skips early data; rows 41, 42, 48, 118 and 137 were N/A
@@ -132,22 +139,20 @@ Not implemented:
   chain uses signature algorithms the client offered, or the keyUsage of its own certificate.
 
 Implemented but not proved:
-- **The IO.** What is proved is the pure decision functions that the connection code calls:
-  - `helloStep`, `flightStep`, `checkCertVerify`, `checkFinished`, `readStep`,
-    `postHandshake`, `Dir.seal`/`Dir.open` in Client.lean;
-  - `serverChoice`, `serverFlight`, `checkFirstMessage`, `checkClientFinished` in
-    ServerMessages.lean and Server.lean.
-
-  That the IO calls them correctly is visible in the code but not proved. This covers:
-  - sending the second ClientHello, and the server's HelloRetryRequest exchange;
-  - installing keys after Finished and after KeyUpdate;
-  - refusing further I/O after a fatal error;
-  - dropping the compatibility CCS and skipping early data;
-  - sending the alerts the pure steps decide (`abortWith`, `failWith`, `sendAlert`; best effort).
-  Writes are the exception in part: `Conn.write` stores the direction `Dir.sendStep` returns
-  (`IO.Ref.modifyGet`), and `T2_writes` proves that any sequence of such writes uses strictly
-  increasing sequence numbers; that the IO really stores it is still by reading (a mutant that
-  drops the stored state compiles).
+- **The IO shell.** The connection logic is one program per operation (`clientConnect`,
+  `serverAccept`, `writeOp`, `readOp`, `keyUpdateOp`, `closeOp`) over an effect interface
+  (`Prog`, Client.lean); `connect`, `accept` and every `Conn` operation run it through the one
+  interpreter `Prog.interp` with socket effects, and the model `Model.run` is that interpreter
+  with pure effects (`run_eq_interp`, T28). T28–T34 prove, for every input stream, random tape and
+  clock: the client's first flight and its second ClientHello (T29), fresh disjoint random draws
+  (T30), sequence numbers and keys over whole connections, the Finished under the handshake key
+  and application keys only after it (T31, kills mutant M7), KeyUpdate (T32), alerts, close,
+  silence after failure, end-of-data only after close_notify, handshake and read deadlines (T33),
+  and that every record sent on every path is well-formed (T34). Not proved: the server's flight
+  shape in the model (its records are well-formed, T34), and that the handshake readers dispatch
+  the proved CCS/flight decisions (rows 169, 203, 211, 212, 216–219). Trusted: the socket and
+  transport effects deliver and send the bytes given, in order; the clock; `IO.Ref` used by one
+  task; `IO.getRandomBytes` returns uniformly random bytes.
 - **The parsers** (`parseServerHello`, `parseClientHello`, `parseCertificateCtx`, `X509.parse`,
   PEM/base64, `timeOf`) are not specified as a whole: every protocol theorem is about the parsed
   value. Facts proved about them: `run_ok` (exact consumption), `parseServerHello_isHRR`,
@@ -155,7 +160,7 @@ Implemented but not proved:
 - **The correctness of the cryptographic primitives** (ChaCha20-Poly1305, SHA-256, HMAC/HKDF,
   X25519, P-256, RSA-PSS). They are checked by test vectors elsewhere, not here. The theorems in
   this file treat them as given functions.
-- **KeyUpdate** has not been tested against a live peer.
+- **KeyUpdate** is tested live against `openssl s_client` (`sc_keyupdate`: three KeyUpdates, echo intact).
 
 ## Gaps owned by the other branches, after the merge
 

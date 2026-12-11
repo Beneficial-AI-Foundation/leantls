@@ -2117,10 +2117,12 @@ theorem T33_deadline (a : Nat) (sec : ByteArray) (n : Nat) (w : World) (hf : w.s
     (∀ k (w w' : World), run (readLoop t ms dl k) w = (.ok .eod, w') →
       w'.st.closed = true ∧ (w.st.closed = true ∨
         ∃ d p ty hdr body, readStep d p (some (ty, hdr, body)) = .closeNotify)) ∧
+    (∀ k (w : World), w.st.failed = false → w.st.closed = true → run (readLoop t ms dl (k + 1)) w = (.ok .eod, w)) ∧
     Good (some d) none (clientStart host roots ins ms d) ∧
     (run p w).2.recvs = w.recvs := by
   refine ⟨markFailed_alert a sec n w hf hwr hn, closeOp_sends sec n w hf hwr hn, fun w hw => ?_,
-    readLoop_eod t ms dl, clientStart_good host roots ins ms none, hg.run_no_recv w hc (by simp)⟩
+    readLoop_eod t ms dl, fun k w h1 h2 => readLoop_after_close t ms dl k w h1 h2,
+    clientStart_good host roots ins ms none, hg.run_no_recv w hc (by simp)⟩
   have := failed_silent w hw data req t ms total
   exact ⟨this.1, this.2.1, this.2.2.1, this.2.2.2.1⟩
 

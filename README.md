@@ -140,7 +140,9 @@ def main : IO Unit := do
 to a trusted root, the certificate is expired or doesn't name the host, or the CertificateVerify
 signature is invalid. `c.read` returns `none` only after the server's close_notify; a connection
 closed without one throws `LeanTLS.truncationError` (RFC 8446 §6.1), and every other failure
-throws too (`Requirements.T9_read_contract`). Whether data that ended without close_notify is
+throws too (`Requirements.T9_read_contract`). `connect` takes `timeoutMs` (each read, default
+30000) and `handshakeMs` (the whole handshake, default 30000): past the deadline the handshake
+fails with "handshake timed out" and `c.read` throws "read timed out" (`Requirements.T33_deadline`). Whether data that ended without close_notify is
 complete is the application's decision (lbrowse uses HTTP framing). The pure building blocks can also be used on their own: `SHA256.hash`,
 `SHA512.hash384`, `hmac`, `HKDF`, `AEAD.sealMsg`/`openMsg`, `X25519.x25519`, `RSA.verifyPss`,
 `EC.verifyDer`, `X509.parse` and `X509.validate`.
@@ -468,13 +470,17 @@ work on `String`s, which the kernel does not evaluate.
 
 ### What is trusted, not proved
 
-- **The IO is not verified.** The theorems are about pure functions; that the connection code,
-  the server and the browser's read loop call them and act on their answers is visible in the
-  code but not proved. This covers sending the second ClientHello, the server's
-  HelloRetryRequest exchange, installing keys, refusing I/O after a fatal error, sending the
-  alerts the pure steps decide, skipping early data, and that lbrowse prints only through
-  `Term.emit`/`Term.emitErr`. Writes store the state `Dir.sendStep` returns (`T2_writes` covers
-  any sequence of such writes), but that the IO stores it is still by reading.
+- **The IO shell, not the connection logic.** The connection logic (handshakes, writes, reads,
+  KeyUpdate, close, alerts, deadlines) is one program per operation over an effect interface
+  (`Prog` in Client.lean). `connect`, `accept` and every `Conn` operation run it through the one
+  interpreter `Prog.interp`; the pure model `Model.run` is that interpreter with pure effects, and
+  T28–T34 prove whole-connection properties in it for every input stream, random tape and clock
+  (first flight, second ClientHello, sequence numbers and keys, KeyUpdate, close_notify, silence
+  after failure, end-of-data only after close_notify, deadlines, well-formed records on every send
+  path). Trusted: that the socket/transport effects send and receive the bytes given, in order;
+  that `recv ms` returns within about `ms` milliseconds; the clock; `IO.Ref` used by one task at a
+  time. Still by reading: that the handshake readers dispatch the proved CCS/flight decisions, the
+  server's flight shape, and that lbrowse prints only through `Term.emit`/`Term.emitErr`.
 - **The parsers** are not specified as a whole: every protocol theorem is about the parsed
   `ServerHello`, `ClientHello`, extension types or `Cert` fields. `parseServerHello`,
   `parseClientHello`, `parseCertificateCtx`, `X509.parse`, PEM/base64 and `timeOf` are trusted,
@@ -486,8 +492,10 @@ work on `String`s, which the kernel does not evaluate.
   valid RSA key always signs (that needs Fermat's little theorem and the CRT, which are not in
   Lean's core library; the load-time self-test checks one message, and primality of `p` and `q`
   is not checked). `X509.validate_sound` treats signature verification as a black box.
-- **Randomness and the clock:** `IO.getRandomBytes` (ephemeral keys, randoms, PSS salts) and
-  `unixNow` (certificate validity) are trusted.
+- **Randomness and the clock:** "`IO.getRandomBytes` returns uniformly random bytes" is trusted
+  (ephemeral keys, randoms, session ids, PSS salts). In the model the random tape is an input and
+  T30 proves every fresh value is its own disjoint tape segment of the exact length, never
+  reused. The clock (`unixMs`: deadlines; `/1000` for certificate validity) is trusted.
 - **The compiled binary:** the Lean compiler, the C compiler, the Lean runtime and the GMP-backed
   `Nat` externs are trusted for all running code, not only for `native_decide` specs.
 - **Timing is not expressible in Lean.** The side-channel changes come with functional-equivalence
