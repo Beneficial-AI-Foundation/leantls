@@ -55,10 +55,11 @@ theorem T2_ofSecret (sec : ByteArray) :
 "If a TLS implementation would need to wrap a sequence number, it MUST either rekey (Section
 4.6.3) or terminate the connection."
 
-Proved: `Dir.seal` (every record the client sends via `Conn.sendRecord`, every record the server
-sends after the handshake via `Dir.sealAll`) protects with the current sequence number, which is
-below 2^64, and the next direction has the same keys and sequence number + 1; it refuses
-(`none`, the callers then fail the connection) exactly when the sequence number has reached 2^64. -/
+Proved: `Dir.seal` (every protected record either side sends goes through it: `Dir.sealAll`
+for writes and the server's handshake flight, `alertRecord` for alerts, the client's Finished)
+protects with the current sequence number, which is below 2^64, and the next direction has the
+same keys and sequence number + 1; it refuses (`none`, the callers then fail the connection)
+exactly when the sequence number has reached 2^64. -/
 theorem T2_seal (d : Dir) (ty : UInt8) (c r : ByteArray) (d' : Dir)
     (h : d.seal ty c = some (r, d')) :
     d.seq < 2 ^ 64 ∧ r = sealRecord d.keys.key d.keys.iv d.seq ty c ∧
@@ -94,8 +95,8 @@ theorem T2_open (d : Dir) (hdr body : ByteArray) (r : ByteArray × UInt8) (d' : 
     · cases h
   · cases h
 
-/-- `Dir.seal` applied to a list of records in turn (what `Conn.write`'s loop and `Dir.sealAll`
-do, one record at a time). -/
+/-- `Dir.seal` applied to a list of records in turn (what `Dir.sealAll` does, one record at a
+time). -/
 def sealRun (d : Dir) : List (UInt8 × ByteArray) → Option (List ByteArray × Dir)
   | [] => some ([], d)
   | (ty, c) :: ms =>
@@ -137,6 +138,144 @@ theorem sealRun_spec : ∀ (ms : List (UInt8 × ByteArray)) (d : Dir) (rs : List
           refine ⟨by rw [hseq] at a; omega, ?_⟩
           simp only [List.getElem?_cons_succ, List.getElem_cons_succ, b, hkeys, hseq]
           congr 2; omega
+
+theorem sealRun_append : ∀ (ms1 ms2 : List (UInt8 × ByteArray)) (d d1 d2 : Dir)
+    (rs1 rs2 : List ByteArray), sealRun d ms1 = some (rs1, d1) → sealRun d1 ms2 = some (rs2, d2) →
+    sealRun d (ms1 ++ ms2) = some (rs1 ++ rs2, d2)
+  | [], ms2, d, d1, d2, rs1, rs2, h1, h2 => by
+    simp only [sealRun, Option.some.injEq, Prod.mk.injEq] at h1
+    obtain ⟨rfl, rfl⟩ := h1
+    simpa using h2
+  | (ty, c) :: ms1, ms2, d, d1, d2, rs1, rs2, h1, h2 => by
+    simp only [sealRun] at h1
+    split at h1
+    · cases h1
+    · rename_i r d0 hs
+      split at h1
+      · cases h1
+      · rename_i rs0 d3 h3
+        simp only [Option.some.injEq, Prod.mk.injEq] at h1
+        obtain ⟨rfl, rfl⟩ := h1
+        have := sealRun_append ms1 ms2 d0 d3 d2 rs0 rs2 h3 h2
+        simp [sealRun, hs, this]
+
+theorem sealAll_go_spec (ty : UInt8) (data : ByteArray) : ∀ (fuel off : Nat) (d : Dir)
+    (acc out : ByteArray) (d' : Dir), Dir.sealAll.go ty data fuel off d acc = some (out, d') →
+    ∃ (cs rs : List ByteArray), sealRun d (cs.map (ty, ·)) = some (rs, d') ∧
+      out = rs.foldl (· ++ ·) acc ∧ ∀ c ∈ cs, c.size ≤ 16384
+  | 0, off, d, acc, out, d', h => by
+    simp only [Dir.sealAll.go, Option.some.injEq, Prod.mk.injEq] at h
+    obtain ⟨rfl, rfl⟩ := h
+    exact ⟨[], [], rfl, rfl, by simp⟩
+  | fuel + 1, off, d, acc, out, d', h => by
+    have hsz : (data.extract off (off + min 16384 (data.size - off))).size ≤ 16384 := by
+      simp only [ByteArray.size_extract]; omega
+    simp only [Dir.sealAll.go] at h
+    split at h
+    · cases h
+    · rename_i r d1 hs
+      split at h
+      · simp only [Option.some.injEq, Prod.mk.injEq] at h
+        obtain ⟨rfl, rfl⟩ := h
+        refine ⟨[data.extract off (off + min 16384 (data.size - off))], [r], ?_, rfl, ?_⟩
+        · simp [sealRun, hs]
+        · intro c hc; simp only [List.mem_singleton] at hc; subst hc; exact hsz
+      · obtain ⟨cs, rs, h1, h2, h3⟩ := sealAll_go_spec ty data fuel _ d1 _ out d' h
+        refine ⟨data.extract off (off + min 16384 (data.size - off)) :: cs, r :: rs, ?_, h2, ?_⟩
+        · simp [sealRun, hs, h1]
+        · intro c hc
+          simp only [List.mem_cons] at hc
+          rcases hc with rfl | hc
+          · exact hsz
+          · exact h3 c hc
+
+/-- **`Dir.sealAll` is `Dir.seal`, record by record** (so T2_seal, `sealRun_spec` and
+T2_no_nonce_reuse apply to it): its output is the concatenation of the records `sealRun`
+produces for chunks of at most 2^14 bytes, and the direction it returns is the one after them.
+`Dir.sealAll` seals every write of both `Conn`s (`Dir.sendStep`) and the server's handshake
+flight (`Server.accept`). -/
+theorem sealAll_spec (d : Dir) (ty : UInt8) (data out : ByteArray) (d' : Dir)
+    (h : d.sealAll ty data = some (out, d')) :
+    ∃ (cs rs : List ByteArray), sealRun d (cs.map (ty, ·)) = some (rs, d') ∧ out = concatAll rs ∧
+      ∀ c ∈ cs, c.size ≤ 2 ^ 14 := by
+  obtain ⟨cs, rs, h1, h2, h3⟩ := sealAll_go_spec ty data _ _ d _ out d' h
+  exact ⟨cs, rs, h1, h2, fun c hc => by have := h3 c hc; simpa using this⟩
+
+/-- Successive writes on one connection, each through `Dir.sendStep` with the direction the
+previous one returned (what both `Conn`s do: every `sendRecord`/`sendRecords`/`write` stores the
+direction `Dir.sendStep` returns, with `IO.Ref.modifyGet`). The result is the bytes each write
+sends. -/
+def writeRun (d : Dir) : List (UInt8 × ByteArray) → Option (List ByteArray × Dir)
+  | [] => some ([], d)
+  | (ty, data) :: ws =>
+    match Dir.sendStep ty data d with
+    | (none, _) => none
+    | (some out, d') => (writeRun d' ws).map fun (outs, d'') => (out :: outs, d'')
+
+theorem sendStep_some (ty : UInt8) (data out : ByteArray) (d d' : Dir)
+    (h : Dir.sendStep ty data d = (some out, d')) : d.sealAll ty data = some (out, d') := by
+  unfold Dir.sendStep at h
+  split at h
+  · rename_i o d0 hs
+    simp only [Prod.mk.injEq, Option.some.injEq] at h
+    obtain ⟨rfl, rfl⟩ := h
+    exact hs
+  · simp at h
+
+theorem writeRun_sealRun : ∀ (ws : List (UInt8 × ByteArray)) (d : Dir) (outs : List ByteArray)
+    (d' : Dir), writeRun d ws = some (outs, d') →
+    ∃ (rss : List (List ByteArray)) (ms : List (UInt8 × ByteArray)),
+      sealRun d ms = some (rss.flatten, d') ∧ outs = rss.map concatAll ∧ ∀ m ∈ ms, m.2.size ≤ 2 ^ 14
+  | [], d, outs, d', h => by
+    simp only [writeRun, Option.some.injEq, Prod.mk.injEq] at h
+    obtain ⟨rfl, rfl⟩ := h
+    exact ⟨[], [], rfl, rfl, by simp⟩
+  | (ty, data) :: ws, d, outs, d', h => by
+    simp only [writeRun] at h
+    cases hst : Dir.sendStep ty data d with
+    | mk o d1 =>
+      rw [hst] at h
+      cases o with
+      | none => cases h
+      | some out =>
+        simp only at h
+        cases hw : writeRun d1 ws with
+        | none => rw [hw] at h; cases h
+        | some p =>
+          obtain ⟨outs1, d2⟩ := p
+          rw [hw] at h
+          simp only [Option.map_some, Option.some.injEq, Prod.mk.injEq] at h
+          obtain ⟨rfl, rfl⟩ := h
+          obtain ⟨cs, rs, h1, h2, h3⟩ := sealAll_spec d ty data out d1 (sendStep_some _ _ _ _ _ hst)
+          obtain ⟨rss, ms, h4, h5, h6⟩ := writeRun_sealRun ws d1 outs1 d2 hw
+          refine ⟨rs :: rss, cs.map (ty, ·) ++ ms, ?_, ?_, ?_⟩
+          · simpa using sealRun_append _ _ _ _ _ _ _ h1 h4
+          · simp [h2, h5]
+          · intro m hm
+            simp only [List.mem_append, List.mem_map] at hm
+            rcases hm with ⟨c, hc, rfl⟩ | hm
+            · exact h3 c hc
+            · exact h6 m hm
+
+/-- **T2e — consecutive records written on a connection use strictly increasing sequence
+numbers (§5.3).** For any sequence of writes on a connection whose sending direction starts as
+`d` (each write through `Dir.sendStep`, the direction it returns kept for the next one, see
+`writeRun`), the bytes of the writes are the records of one `sealRun`: record `i` of the whole
+sequence is sealed with sequence number `d.seq + i` (below 2^64) and content of at most 2^14
+bytes, and the direction afterwards has sequence number `d.seq` + the number of records. So
+no two records of a connection's direction share a sequence number, hence (T1, `d` from
+`Dir.ofSecret`: T2_no_nonce_reuse) a nonce. -/
+theorem T2_writes (d : Dir) (ws : List (UInt8 × ByteArray)) (outs : List ByteArray) (d' : Dir)
+    (h : writeRun d ws = some (outs, d')) :
+    ∃ (rss : List (List ByteArray)) (ms : List (UInt8 × ByteArray)),
+      outs = rss.map concatAll ∧ rss.flatten.length = ms.length ∧ d'.seq = d.seq + ms.length ∧
+      ∀ i (hi : i < ms.length), d.seq + i < 2 ^ 64 ∧ ms[i].2.size ≤ 2 ^ 14 ∧
+        rss.flatten[i]? = some (sealRecord d.keys.key d.keys.iv (d.seq + i) ms[i].1 ms[i].2) := by
+  obtain ⟨rss, ms, h1, h2, h3⟩ := writeRun_sealRun ws d outs d' h
+  obtain ⟨hl, hs, _, hall⟩ := sealRun_spec ms d _ d' h1
+  refine ⟨rss, ms, h2, hl, hs, fun i hi => ?_⟩
+  obtain ⟨a, b⟩ := hall i hi
+  exact ⟨a, h3 _ (List.getElem_mem hi), b⟩
 
 /-- **T2d — no nonce reuse within a direction (§5.3, combining T1 and T2).**
 Proved: when a direction made by `Dir.ofSecret` protects a sequence of records with `Dir.seal`,
@@ -252,11 +391,15 @@ implementation other than an initial ClientHello"; "Implementations MUST set the
 to all zeros before encrypting"; "An AEAD algorithm used in TLS 1.3 MUST NOT produce an expansion
 greater than 255 octets"; "Application Data records MUST NOT be written to the wire unprotected".
 
-Proved: `sealRecord` (the only function either side uses to write a record after the
-ServerHello, through `Dir.seal`/`Dir.sealAll`, apart from the fixed middlebox CCS) writes the
-header `23 ‖ 0x0303 ‖ length` with length = content + 1 (type) + 16 (tag), authenticates that
-header, and encrypts `content ‖ type` with no (hence all-zero) padding; the AEAD adds exactly 16
-bytes; with content ≤ 2^14 the length is within 2^14 + 256. -/
+Proved: `sealRecord` writes the header `23 ‖ 0x0303 ‖ length` with length = content + 1 (type)
++ 16 (tag), authenticates that header, and encrypts `content ‖ type` with no (hence all-zero)
+padding; the AEAD adds exactly 16 bytes; with content ≤ 2^14 the length is within 2^14 + 256.
+`sealRecord` is what both sides use for every record after the ServerHello, apart from the fixed
+middlebox CCS (checked by reading `connect` and `Server.accept`): the server's flight and all
+writes through `Dir.sealAll` (`sealAll_spec`), every alert after the keys change through
+`alertRecord` (`T7_alert_sealed`), the client Finished through `Dir.seal`. Alerts are plaintext
+only before the ServerHello (the client: before it processed one; the server: before it sent
+one). -/
 theorem T7_record_format (key iv : ByteArray) (seq : Nat) (ty : UInt8) (c : ByteArray)
     (hc : c.size ≤ 2 ^ 14) :
     sealRecord key iv seq ty c =
@@ -266,6 +409,37 @@ theorem T7_record_format (key iv : ByteArray) (seq : Nat) (ty : UInt8) (c : Byte
     (∀ k n a m, (AEAD.sealMsg k n a m).size = m.size + 16) ∧
     c.size + 17 ≤ 2 ^ 14 + 256 :=
   ⟨sealRecord_eq key iv seq ty c, AEAD.sealMsg_size, by omega⟩
+
+/-- **T7b — the alert records sent after the keys change are protected.** `alertRecord (some d)`
+(every alert the client sends once it has handshake keys, every alert the server sends once it
+sent the ServerHello) is `sealRecord` under `d` with the current sequence number, of the 2-byte
+alert body. -/
+theorem T7_alert_sealed (d : Dir) (a : Nat) (r : ByteArray) (p : Option Dir)
+    (h : alertRecord (some d) a = some (r, p)) :
+    d.seq < 2 ^ 64 ∧ r = sealRecord d.keys.key d.keys.iv d.seq 21 (alertBody a) ∧
+      ∃ d', p = some d' ∧ d'.seq = d.seq + 1 ∧ d'.keys = d.keys := by
+  simp only [alertRecord] at h
+  cases hs : d.seal 21 (alertBody a) with
+  | none => rw [hs] at h; cases h
+  | some q =>
+    obtain ⟨r', d'⟩ := q
+    rw [hs] at h
+    simp only [Option.map_some, Option.some.injEq, Prod.mk.injEq] at h
+    obtain ⟨rfl, rfl⟩ := h
+    obtain ⟨hlt, hr, hseq, hk, _⟩ := T2_seal d 21 (alertBody a) r' d' hs
+    exact ⟨hlt, hr, d', rfl, hseq, hk⟩
+
+/-- **T7c — the length of what is sent (§5.1, §5.2).** "The length MUST NOT exceed 2^14 bytes."
+(TLSPlaintext) "The length [of TLSCiphertext] MUST NOT exceed 2^14 + 256 bytes."
+Proved: every write through `Dir.sealAll` (both `Conn`s' writes, the server's flight) is a
+`sealRun` of chunks of at most 2^14 bytes, so (T7_record_format) every record sent has a
+plaintext of at most 2^14 bytes and a length field of at most 2^14 + 256. -/
+theorem T7_sent_length (d : Dir) (ty : UInt8) (data out : ByteArray) (d' : Dir)
+    (h : d.sealAll ty data = some (out, d')) :
+    ∃ (cs rs : List ByteArray), sealRun d (cs.map (ty, ·)) = some (rs, d') ∧ out = concatAll rs ∧
+      ∀ c ∈ cs, c.size ≤ 2 ^ 14 ∧ c.size + 17 ≤ 2 ^ 14 + 256 := by
+  obtain ⟨cs, rs, h1, h2, h3⟩ := sealAll_spec d ty data out d' h
+  exact ⟨cs, rs, h1, h2, fun c hc => ⟨h3 c hc, by have := h3 c hc; omega⟩⟩
 
 /-- **T8 — change_cipher_spec and unexpected records (§5).**
 "An implementation may receive an unencrypted record of type change_cipher_spec consisting of the
@@ -278,14 +452,26 @@ ClientHello message or after the peer's Finished message, it MUST be treated as 
 record type." "If a TLS implementation receives an unexpected record type, it MUST terminate the
 connection with an "unexpected_message" alert."
 
-Proved: during the handshake the client and server drop a plaintext CCS only if `isCompatCCS`
-holds, i.e. it is exactly the byte 0x01 (`readPlainHs`, the flight loop in `connect`, the
-Finished loop in `Server.accept` fail otherwise); after the handshake `readStep` (every record
-read by `Conn.read` and `Server.Conn.read`) answers `unexpected_message` (10) to every record
-whose outer type is not application_data (23), CCS included, and to any decrypted record whose
-inner type is not application data, handshake or alert (a protected CCS included). -/
+Proved: during the handshake the client and server drop a plaintext CCS only if `checkHsCCS`
+allows it: it is exactly the byte 0x01 and no handshake message is partly received
+(`readPlainHs`, the flight loop in `connect`, the ClientHello and Finished loops in
+`Server.accept` send `unexpected_message` and fail otherwise); after the handshake `readStep`
+(every record read by `Conn.read` and `Server.Conn.read`) answers `unexpected_message` (10) to
+every record whose outer type is not application_data (23), CCS included, and to any decrypted
+record whose inner type is not application data, handshake or alert (a protected CCS
+included). -/
 theorem T8_ccs (b : ByteArray) : isCompatCCS b = true ↔ b.size = 1 ∧ byteAt b 0 = 1 :=
   isCompatCCS_iff b
+
+theorem T8_hs_ccs (pending : Bool) (b : ByteArray) :
+    (checkHsCCS pending b = none ↔ pending = false ∧ b.size = 1 ∧ byteAt b 0 = 1) ∧
+    (checkHsCCS pending b = none ∨ checkHsCCS pending b = some 10) := by
+  constructor
+  · unfold checkHsCCS
+    cases pending <;> simp [isCompatCCS_iff]
+  · unfold checkHsCCS; split
+    · simp
+    · split <;> simp
 
 theorem T8_unexpected_record (d : Dir) (p : Bool) (ty : Nat) (hdr body : ByteArray)
     (hty : ty ≠ 23) : readStep d p (some (ty, hdr, body)) = .fatal 10 := by
@@ -309,11 +495,14 @@ Proved for `readStep` (called on every record by `Conn.read` and `Server.Conn.re
   `openChecked`, T4/T5) authenticated under the current key and sequence number, only when no
   handshake message is half-received, and the sequence number then advances by one;
 * AEAD failure is `bad_record_mac` (20);
+* while a handshake message is partly received, every record other than a handshake record
+  (application data, an alert, close_notify included) is `unexpected_message` (§5.1);
 * `closeNotify` only comes from an authenticated alert record of exactly two bytes whose
   description is 0;
-* transport EOF is `truncated`, never end-of-data: the client's `Conn.read` throws
-  `truncationError` for it, and returns end-of-data (`none`) only after close_notify, after which it
-  reads nothing more (the `closed` flag). (The server reports EOF as a close, see the CSV.) -/
+* transport EOF is `truncated`, never end-of-data; `readOutcome` (which both `read`s dispatch on)
+  turns it into a failure with `truncationError` and reports end-of-data only for `closeNotify`
+  (`T9_read_outcome`). Both `read`s throw `truncationError` on EOF and return end-of-data only after
+  close_notify, after which they read nothing more (the `closed` flag). -/
 theorem T9_data (d : Dir) (p : Bool) (ty : Nat) (hdr body c : ByteArray) (d' : Dir)
     (h : readStep d p (some (ty, hdr, body)) = .data c d') :
     ty = 23 ∧ p = false ∧ d.seq < 2 ^ 64 ∧
@@ -329,11 +518,12 @@ theorem T9_data (d : Dir) (p : Bool) (ty : Nat) (hdr body c : ByteArray) (d' : D
       obtain ⟨hlt, hoc, hs, hk, _⟩ := T2_open d hdr body (c', ity) d'' ho
       by_cases hity : ity = 23
       · subst hity
+        have h2322 : ¬ (23 : UInt8) = 22 := by decide
         cases p
-        · simp only [Bool.false_eq_true, ↓reduceIte, ReadEvent.data.injEq] at h
+        · simp only [Bool.false_eq_true, false_and, ↓reduceIte, ReadEvent.data.injEq] at h
           obtain ⟨rfl, rfl⟩ := h
           exact ⟨rfl, rfl, hlt, hoc, hs, hk⟩
-        · simp at h
+        · simp [h2322] at h
       · revert h
         simp only [hity, ↓reduceIte]
         repeat' split
@@ -362,7 +552,9 @@ theorem T9_close_notify (d : Dir) (p : Bool) (ty : Nat) (hdr body : ByteArray)
       by_cases h21 : ity = 21
       · subst h21
         simp only [show ¬ (21 : UInt8) = 23 by decide, show ¬ (21 : UInt8) = 22 by decide,
-          ↓reduceIte] at h
+          not_false_eq_true, and_true, ↓reduceIte] at h
+        split at h
+        · cases h
         split at h
         · cases h
         · rename_i lvl desc hpa
@@ -397,6 +589,33 @@ theorem T9_read_contract (d : Dir) (p : Bool) (r : Option (Nat × ByteArray × B
   · cases h
   · obtain ⟨rfl, c, d', _, ho, hs, hd⟩ := T9_close_notify d p ty hdr body h
     exact ⟨hdr, body, c, d', rfl, ho, hs, hd⟩
+
+/-- **T9 interleaving (§5.1).** While a handshake message is partly received, a record whose
+inner type is not handshake is `unexpected_message`: application data, alerts and close_notify
+cannot end or interrupt a fragmented handshake message. -/
+theorem T9_no_interleave (d : Dir) (hdr body c : ByteArray) (ity : UInt8) (d' : Dir)
+    (h : d.open hdr body = .ok ((c, ity), d')) (h22 : ity ≠ 22) :
+    readStep d true (some (23, hdr, body)) = .fatal 10 := by
+  simp [readStep, h, h22]
+
+theorem readOutcome_endOfData (e : ReadEvent) : readOutcome e = .endOfData ↔ e = .closeNotify := by
+  cases e <;> simp [readOutcome]
+
+/-- **Which alert for which read error.** `readOutcome` asks for an alert exactly for an error
+this side detected (`.fatal a` → alert `a`, e.g. `bad_record_mac`, `unexpected_message`,
+`record_overflow`), never in answer to the peer's alert or to a transport EOF. -/
+theorem readOutcome_alert (e : ReadEvent) (m : String) (al : Option Nat)
+    (h : readOutcome e = .fail m al) (a : Nat) : al = some a ↔ e = .fatal a := by
+  cases e <;> simp [readOutcome] at h <;> obtain ⟨-, rfl⟩ := h <;> simp
+
+/-- **T9 read outcome.** What `Conn.read` and `Server.Conn.read` actually dispatch on: end-of-data
+only after an authenticated close_notify; a transport EOF fails with `truncationError` and no
+alert. -/
+theorem T9_read_outcome (d : Dir) (p : Bool) (r : Option (Nat × ByteArray × ByteArray)) :
+    (readOutcome (readStep d p r) = .endOfData → ∃ hdr body c d', r = some (23, hdr, body) ∧
+      d.open hdr body = .ok ((c, 21), d') ∧ c.size = 2 ∧ rd8 c 1 = 0) ∧
+    (r = none → readOutcome (readStep d p r) = .fail truncationError none) :=
+  ⟨fun h => (T9_read_contract d p r).1 ((readOutcome_endOfData _).1 h), fun h => by subst h; rfl⟩
 
 /-! ## Key schedule (RFC 8446 §7) -/
 
@@ -882,6 +1101,36 @@ theorem T15_unexpected (s : ByteArray) (v : Option (List ByteArray → Except St
   unfold flightStep clientStep
   cases f.st <;> simp only <;> (try split) <;> simp_all
 
+theorem certificateChain_ok (body : ByteArray) (certs : List ByteArray)
+    (h : certificateChain body = .ok certs) :
+    certs ≠ [] ∧ ∃ ctx es, Parser.run parseCertificateCtx body = .ok (ctx, es) ∧ ctx.size = 0 ∧
+      certs = es.map (·.1) ∧ ∀ e ∈ es, e.2.size = 0 := by
+  unfold certificateChain at h
+  split at h
+  · cases h
+  · rename_i ctx es hp
+    split at h
+    · cases h
+    · rename_i hctx
+      split at h
+      · cases h
+      · rename_i hne
+        split at h
+        · cases h
+        · rename_i hext
+          simp only [Except.ok.injEq] at h
+          subst h
+          refine ⟨?_, ctx, es, hp, by simpa using hctx, rfl, ?_⟩
+          · intro hm
+            apply hne
+            cases es with
+            | nil => rfl
+            | cons e es => simp at hm
+          · intro e he
+            cases hs : e.2.size with
+            | zero => rfl
+            | succ n => exact absurd (List.any_eq_true.mpr ⟨e, he, by simp [hs]⟩) hext
+
 /-- **T15b — the client's view of the server's flight (§4.3.1, §4.4.2, §4.4.3, §4.4.4).**
 "The client MUST check EncryptedExtensions for the presence of any forbidden extensions and if any
 are found MUST abort the handshake with an "illegal_parameter" alert." "If the server supplies an
@@ -937,16 +1186,7 @@ theorem T15_flight (s : ByteArray) (v : Option (List ByteArray → Except String
   rcases ms with _ | ⟨⟨ty5, b5⟩, ms⟩
   · simp only [flightRun, Except.ok.injEq] at h
     subst h
-    have hcne : certs ≠ [] := by
-      intro he; subst he
-      unfold certificateChain at hcc
-      split at hcc
-      · cases hcc
-      · split at hcc
-        · cases hcc
-        · split at hcc
-          · cases hcc
-          · rename_i hne; simp at hcc; subst hcc; simp at hne
+    have hcne : certs ≠ [] := (certificateChain_ok _ _ hcc).1
     have hf := (ctEq_iff _ _).mp (by
       unfold checkFinished at hfin; split at hfin; · assumption
       · cases hfin)
@@ -1037,36 +1277,57 @@ theorem T17_certificate_verify (key : X509.PubKey) (transcript body : ByteArray)
     · simp
     · split <;> simp
 
+/-- **T17b — which algorithm, hash and curve each scheme means (§4.2.3).** "ecdsa_secp256r1_sha256"
+(0x0403) is ECDSA on P-256 with SHA-256, "ecdsa_secp384r1_sha384" (0x0503) ECDSA on P-384 with
+SHA-384, "rsa_pss_rsae_sha256/384/512" (0x0804/0x0805/0x0806) RSASSA-PSS with SHA-256/384/512
+(MGF1 with the same hash, salt length = hash length). Every other scheme or key type is refused
+(`verifyCV_scheme`). -/
+theorem cv_scheme_table (pk : RSA.PublicKey) (cv : String) (pt sig th : ByteArray) :
+    let m := X509.certVerifyContent th
+    X509.verifyCertificateVerify (.ec cv pt) 0x0403 sig th =
+      (cv == X509.OID_P256 && EC.verifyDer EC.P256 pt .sha256 m sig) ∧
+    X509.verifyCertificateVerify (.ec cv pt) 0x0503 sig th =
+      (cv == X509.OID_P384 && EC.verifyDer EC.P384 pt .sha384 m sig) ∧
+    X509.verifyCertificateVerify (.rsa pk) 0x0804 sig th = RSA.verifyPss pk .sha256 m sig ∧
+    X509.verifyCertificateVerify (.rsa pk) 0x0805 sig th = RSA.verifyPss pk .sha384 m sig ∧
+    X509.verifyCertificateVerify (.rsa pk) 0x0806 sig th = RSA.verifyPss pk .sha512 m sig :=
+  ⟨rfl, rfl, rfl, rfl, rfl⟩
+
 /-- **T18 — the server's Certificate message (§4.4.2, §4.4.2.4).**
 "The server's certificate_list MUST always be non-empty." "If the server supplies an empty
 Certificate message, the client MUST abort the handshake with a "decode_error" alert."
 "certificate_request_context: ... in the case of server authentication, this field SHALL be zero
 length."
 
+"[Extensions in CertificateEntry] MUST correspond to one from the client's ClientHello"; an
+unsolicited extension is "unsupported_extension" (§4.2).
+
 Proved: `certificateChain` (called by `flightStep` on the Certificate message, T15b) returns a
-non-empty list only, from a message with an empty context; an empty list or an unparsable
-message is `decode_error` (50), a non-empty context `illegal_parameter` (47). -/
+non-empty list only, from a message whose context, as read from the wire (byte 0 is its length,
+`parseCertificateCtx_ctx`), is empty, and whose entries carry no extensions (the client asks for
+none); an empty list or an unparsable message is `decode_error` (50), a non-empty context
+`illegal_parameter` (47), an entry extension `unsupported_extension` (110). -/
 theorem T18_certificate (body : ByteArray) (certs : List ByteArray)
     (h : certificateChain body = .ok certs) :
-    certs ≠ [] ∧ ∃ ctx, Parser.run parseCertificateCtx body = .ok (ctx, certs) ∧ ctx.size = 0 := by
-  unfold certificateChain at h
-  split at h
-  · cases h
-  · rename_i ctx cs hp
-    split at h
-    · cases h
-    · rename_i hctx
-      split at h
-      · cases h
-      · rename_i hne
-        simp only [Except.ok.injEq] at h
-        subst h
-        exact ⟨by simpa using hne, ctx, hp, by simpa using hctx⟩
+    certs ≠ [] ∧ ∃ ctx es, Parser.run parseCertificateCtx body = .ok (ctx, es) ∧
+      ctx = body.extract 1 (1 + rd8 body 0) ∧ ctx.size = 0 ∧ certs = es.map (·.1) ∧
+      ∀ e ∈ es, e.2.size = 0 := by
+  obtain ⟨hne, ctx, es, hp, hc, hm, he⟩ := certificateChain_ok body certs h
+  exact ⟨hne, ctx, es, hp, parseCertificateCtx_ctx body ctx es hp, hc, hm, he⟩
 
 theorem T18_empty (body : ByteArray) (ctx : ByteArray)
     (hp : Parser.run parseCertificateCtx body = .ok (ctx, [])) (hctx : ctx.size = 0) :
     certificateChain body = .error 50 := by
   simp [certificateChain, hp, hctx]
+
+theorem T18_entry_extension (body : ByteArray) (ctx : ByteArray) (es : List (ByteArray × ByteArray))
+    (hp : Parser.run parseCertificateCtx body = .ok (ctx, es)) (hctx : ctx.size = 0)
+    (he : ∃ e ∈ es, e.2.size ≠ 0) : certificateChain body = .error 110 := by
+  obtain ⟨e, hm, hs⟩ := he
+  have hne : es.isEmpty = false := by cases es <;> simp_all
+  have hany : es.any (fun e => e.2.size != 0) = true :=
+    List.any_eq_true.mpr ⟨e, hm, by simpa using hs⟩
+  simp [certificateChain, hp, hctx, hne, hany]
 
 /-- **T19 — extension rules (§4.2, §4.3.1).**
 "Implementations MUST NOT send extension responses if the remote endpoint did not send the
@@ -1189,7 +1450,8 @@ be used"; "Implementations MUST NOT send a ClientHello.legacy_version ... set to
 
 Proved: `clientHelloBody` (the only ClientHello `connect` sends) is legacy_version 0x0303, the
 random, the session id, the single suite TLS_CHACHA20_POLY1305_SHA256, compression methods
-`[0]`, and extensions server_name, supported_groups = [X25519, P-256], signature_algorithms,
+`[0]`, and extensions server_name (only for a DNS name, `serverNameExt`, T22b),
+supported_groups = [X25519, P-256], signature_algorithms,
 ALPN, supported_versions = [0x0304], psk_key_exchange_modes, one key_share entry, and the cookie
 only when echoing one; the offered signature schemes contain no MD5/SHA-1/SHA-224 hash
 (code points with hash byte ≥ 4) and no DSA (signature byte 2), and the legacy RSASSA-PKCS1-v1_5
@@ -1201,7 +1463,7 @@ theorem T22_client_hello (r sid : ByteArray) (g : Nat) (pub : ByteArray) (host :
     clientHelloBody r sid (g, pub) host cookie =
       be16 0x0303 ++ r ++ vec8 sid ++ vec16 (be16 TLS_CHACHA20_POLY1305_SHA256) ++ vec8 (u8 0) ++
       vec16 (concatAll [
-        ext 0 (vec16 (u8 0 ++ vec16 (ofString host))),
+        serverNameExt host,
         ext 10 (vec16 (be16 GROUP_X25519 ++ be16 GROUP_SECP256R1)),
         ext 13 (vec16 (concatAll (sigAlgs.map be16))),
         ext 16 (vec16 (vec8 (ofString "http/1.1"))),
@@ -1213,6 +1475,18 @@ theorem T22_client_hello (r sid : ByteArray) (g : Nat) (pub : ByteArray) (host :
     sigAlgs = [0x0403, 0x0503, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601] :=
   ⟨rfl, by decide, rfl⟩
 
+/-- **T22b — no SNI for IP address literals (RFC 6066 §3, required by §9.2).** "Literal IPv4 and
+IPv6 addresses are not permitted in "HostName"."
+Proved: for a host that is an IP literal (`IP.isIPLiteral`: every address `IP.hostIP` parses,
+and numeric-looking hosts), `serverNameExt` (the first extension of `clientHelloBody`, T22) is
+empty, so the ClientHello carries no server_name extension; for any other host it is exactly
+`server_name = host_name(host)`. -/
+theorem T22_no_sni_for_ip (host : String) :
+    (IP.isIPLiteral host = true → serverNameExt host = ByteArray.empty) ∧
+    (IP.isIPLiteral host = false →
+      serverNameExt host = ext 0 (vec16 (u8 0 ++ vec16 (ofString host)))) :=
+  ⟨serverNameExt_ip host, serverNameExt_name host⟩
+
 /-! ## Server (RFC 8446 §4.1.1, §4.1.2, §4.2, §9.2) -/
 
 theorem negotiate_accept' (ch : ClientHello) (scheme g : Nat) (k : ByteArray) (sc : Nat)
@@ -1220,7 +1494,7 @@ theorem negotiate_accept' (ch : ClientHello) (scheme g : Nat) (k : ByteArray) (s
     0x0304 ∈ ch.versions ∧ TLS_CHACHA20_POLY1305_SHA256 ∈ ch.suites ∧ scheme ∈ ch.sigAlgs ∧
     sc = scheme ∧ (g, k) ∈ ch.shares ∧
     ((g = GROUP_X25519 ∧ k.size = 32) ∨ (g = GROUP_SECP256R1 ∧ k.size = 65)) ∧
-    alpn = ch.alpn.contains http11 := by
+    alpn = ch.alpn.contains http11 ∧ (ch.alpn = [] ∨ http11 ∈ ch.alpn) := by
   unfold negotiate at h
   split at h; · cases h
   rename_i h1
@@ -1229,30 +1503,25 @@ theorem negotiate_accept' (ch : ClientHello) (scheme g : Nat) (k : ByteArray) (s
   split at h; · cases h
   rename_i h3
   split at h; · cases h
+  split at h; · cases h
+  rename_i h4
   have h1 : 0x0304 ∈ ch.versions := by simpa using h1
   have h2 : TLS_CHACHA20_POLY1305_SHA256 ∈ ch.suites := by simpa using h2
   have h3 : scheme ∈ ch.sigAlgs := by simpa using h3
   split at h
-  · rename_i a k' hf
-    cases h
-    have hm := List.mem_of_find?_eq_some hf
-    have hp := List.find?_some hf
-    simp only [Bool.and_eq_true, beq_iff_eq] at hp
-    exact ⟨h1, h2, h3, rfl, by rw [← hp.1]; exact hm, Or.inl ⟨rfl, hp.2⟩, rfl⟩
-  · split at h
-    · rename_i a k' hf
-      cases h
-      have hm := List.mem_of_find?_eq_some hf
-      have hp := List.find?_some hf
-      simp only [Bool.and_eq_true, beq_iff_eq] at hp
-      exact ⟨h1, h2, h3, rfl, by rw [← hp.1]; exact hm, Or.inr ⟨rfl, hp.2⟩, rfl⟩
-    · cases h
+  · rename_i g' k' hf
+    simp only [Choice.accept.injEq] at h
+    obtain ⟨rfl, rfl, rfl, rfl⟩ := h
+    obtain ⟨hm, hs⟩ := findShare_some ch _ _ hf
+    exact ⟨h1, h2, h3, rfl, hm, hs, rfl, alpn_ok_of ch h4⟩
+  · split at h <;> cases h
 
 theorem checkClientHello_none (ch : ClientHello) (h : checkClientHello ch = none)
     (hv : 0x0304 ∈ ch.versions) :
     0x0300 < ch.legacyVersion ∧ ch.compression.toList = [0] ∧ ch.extTypes.Nodup ∧
     13 ∈ ch.extTypes ∧ (41 ∈ ch.extTypes ∨ 10 ∈ ch.extTypes) ∧
-    (10 ∈ ch.extTypes ↔ 51 ∈ ch.extTypes) ∧ ∀ s ∈ ch.shares, s.1 ∈ ch.groups := by
+    (10 ∈ ch.extTypes ↔ 51 ∈ ch.extTypes) ∧ (41 ∈ ch.extTypes → ch.extTypes.getLast? = some 41) ∧
+    ∀ s ∈ ch.shares, s.1 ∈ ch.groups := by
   unfold checkClientHello at h
   split at h; · cases h
   rename_i h1
@@ -1271,13 +1540,17 @@ theorem checkClientHello_none (ch : ClientHello) (h : checkClientHello ch = none
   split at h; · cases h
   rename_i h7b
   split at h; · cases h
+  rename_i h7c
+  split at h; · cases h
   rename_i h8
-  refine ⟨by omega, by simpa using h3, by simpa using h4, by simpa using h5, ?_, ?_, ?_⟩
+  refine ⟨by omega, by simpa using h3, by simpa using h4, by simpa using h5, ?_, ?_, ?_, ?_⟩
   · by_cases h41 : 41 ∈ ch.extTypes
     · exact Or.inl h41
     · right; simpa [h41] using h6
   · have := h7; simp only [bne_iff_ne, ne_eq, Decidable.not_not] at this
     simpa using this
+  · intro h41
+    exact Classical.byContradiction fun hn => h7c (by simp [h41, hn])
   · intro s hs
     have := h8
     simp only [List.any_eq_true, Bool.not_eq_eq_eq_not, Bool.not_true, not_exists, not_and] at this
@@ -1310,7 +1583,10 @@ chosen key share is one the client sent, of the right size, for X25519 or P-256 
 its supported_groups; legacy_version was above 0x0300; compression was exactly `[0]`; no
 extension type was repeated; signature_algorithms was present; supported_groups and key_share
 were either both present or both absent (and supported_groups present unless pre_shared_key
-was); and the server answers with ALPN exactly when the client offered http/1.1. -/
+was); pre_shared_key, if present, was the last extension; and the server answers with ALPN
+exactly when the client offered http/1.1, and refuses a client whose ALPN list lacks it.
+(The parser reads every extension: `Parser.sub` refuses leftovers, so "no extension type was
+repeated" is about the whole block.) -/
 theorem T23_server_accepts (ch : ClientHello) (scheme g : Nat) (k : ByteArray) (sc : Nat)
     (alpn : Bool) (h : serverChoice ch scheme = .accept g k sc alpn) :
     0x0304 ∈ ch.versions ∧ TLS_CHACHA20_POLY1305_SHA256 ∈ ch.suites ∧ scheme ∈ ch.sigAlgs ∧
@@ -1319,14 +1595,15 @@ theorem T23_server_accepts (ch : ClientHello) (scheme g : Nat) (k : ByteArray) (
     0x0300 < ch.legacyVersion ∧ ch.compression.toList = [0] ∧ ch.extTypes.Nodup ∧
     13 ∈ ch.extTypes ∧ (41 ∈ ch.extTypes ∨ 10 ∈ ch.extTypes) ∧
     (10 ∈ ch.extTypes ↔ 51 ∈ ch.extTypes) ∧
-    alpn = ch.alpn.contains http11 := by
+    (41 ∈ ch.extTypes → ch.extTypes.getLast? = some 41) ∧
+    alpn = ch.alpn.contains http11 ∧ (ch.alpn = [] ∨ http11 ∈ ch.alpn) := by
   unfold serverChoice at h
   split at h
   · cases h
   · rename_i hc
-    obtain ⟨h1, h2, h3, h4, h5, h6, h7⟩ := negotiate_accept' ch scheme g k sc alpn h
-    obtain ⟨c1, c2, c3, c4, c5, c6, c7⟩ := checkClientHello_none ch hc h1
-    exact ⟨h1, h2, h3, h4, h5, c7 _ h5, h6, c1, c2, c3, c4, c5, c6, h7⟩
+    obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8⟩ := negotiate_accept' ch scheme g k sc alpn h
+    obtain ⟨c1, c2, c3, c4, c5, c6, c7, c8⟩ := checkClientHello_none ch hc h1
+    exact ⟨h1, h2, h3, h4, h5, c8 _ h5, h6, c1, c2, c3, c4, c5, c6, c7, h7, h8⟩
 
 theorem privKey_scheme (k : Sign.PrivKey) : k.scheme = 0x0403 ∨ k.scheme = 0x0804 := by
   cases k <;> simp [Sign.PrivKey.scheme]
@@ -1495,9 +1772,9 @@ parameters ..., it MUST abort the handshake with either a "handshake_failure" or
 
 Proved: `serverChoice` only ever answers with one of protocol_version (70), illegal_parameter
 (47), missing_extension (109), handshake_failure (40) or no_application_protocol (120); and a
-well-formed TLS 1.3 ClientHello whose key shares are all for groups other than X25519 and P-256
-gets handshake_failure (40) — LeanTLS does not send a HelloRetryRequest (§4.1.1 says it MUST when
-supported_groups overlaps but key_share does not; see the CSV, not implemented). -/
+well-formed TLS 1.3 ClientHello (version, suite, signature scheme acceptable) whose
+supported_groups lists neither X25519 nor P-256 gets handshake_failure (40), whatever its ALPN
+list: the group check comes before the ALPN check. -/
 theorem T23c_server_alerts (ch : ClientHello) (scheme a : Nat)
     (h : serverChoice ch scheme = .alert a) : a ∈ [70, 47, 109, 40, 120] := by
   have hc : ∀ b, checkClientHello ch = some b → b ∈ [70, 47, 109] := by
@@ -1506,7 +1783,7 @@ theorem T23c_server_alerts (ch : ClientHello) (scheme a : Nat)
     unfold checkClientHello
     repeat' split
     all_goals (intro hb; cases hb; try simp)
-  have hn : negotiate ch scheme = .alert a → a ∈ [70, 40, 120] := by
+  have hn : negotiate ch scheme = .alert a → a ∈ [70, 40, 120, 47] := by
     unfold negotiate
     repeat' split
     all_goals (intro hb; cases hb; try simp)
@@ -1519,28 +1796,187 @@ theorem T23c_server_alerts (ch : ClientHello) (scheme a : Nat)
   · have := hn h
     simp at this ⊢; omega
 
-theorem T23c_no_share (ch : ClientHello) (scheme : Nat) (hc : checkClientHello ch = none)
+theorem T23c_no_group (ch : ClientHello) (scheme : Nat) (hc : checkClientHello ch = none)
+    (hv : 0x0304 ∈ ch.versions) (hs : TLS_CHACHA20_POLY1305_SHA256 ∈ ch.suites)
+    (hsig : scheme ∈ ch.sigAlgs)
+    (hno : GROUP_X25519 ∉ ch.groups ∧ GROUP_SECP256R1 ∉ ch.groups) :
+    serverChoice ch scheme = .alert 40 := by
+  have hp : pickGroup ch = none := (pickGroup_none ch).2 hno
+  unfold serverChoice
+  rw [hc]
+  unfold negotiate
+  simp [hv, hs, hsig, hp]
+
+/-- **T23d — HelloRetryRequest (§4.1.1, §4.1.4, §4.2.8).** "If the server selects an (EC)DHE
+group and the client did not offer a compatible "key_share" extension in the initial
+ClientHello, the server MUST respond with a HelloRetryRequest (Section 4.1.4) message."
+
+Proved for `serverChoice` (called by `Server.accept`; on `retry g` it sends
+`helloRetryRequest ch.sessionId g` (T25b) and the compatibility CCS, then reads a second
+ClientHello and decides with `serverChoice2`, T23e): a ClientHello that passes the checks, offers
+TLS 1.3, our suite and the certificate's scheme, has an acceptable ALPN list, lists X25519 or
+P-256 in supported_groups (`pickGroup`) but sent no key share for either gets a
+HelloRetryRequest for that group; and `retry g` is answered only in that situation, with `g` a
+group the client listed and that we support. -/
+theorem T23d_hrr (ch : ClientHello) (scheme g : Nat) (hc : checkClientHello ch = none)
     (hv : 0x0304 ∈ ch.versions) (hs : TLS_CHACHA20_POLY1305_SHA256 ∈ ch.suites)
     (hsig : scheme ∈ ch.sigAlgs) (halpn : ch.alpn = [] ∨ http11 ∈ ch.alpn)
+    (hg : pickGroup ch = some g)
     (hno : ∀ s ∈ ch.shares, s.1 ≠ GROUP_X25519 ∧ s.1 ≠ GROUP_SECP256R1) :
-    serverChoice ch scheme = .alert 40 := by
+    serverChoice ch scheme = .retry g := by
   have h1 : ch.shares.find? (fun (g, k) => g == GROUP_X25519 && k.size == 32) = none := by
     rw [List.find?_eq_none]
-    intro ⟨g, k⟩ hm
+    intro ⟨g', k⟩ hm
     have := (hno _ hm).1
     simp_all
   have h2 : ch.shares.find? (fun (g, k) => g == GROUP_SECP256R1 && k.size == 65) = none := by
     rw [List.find?_eq_none]
-    intro ⟨g, k⟩ hm
+    intro ⟨g', k⟩ hm
     have := (hno _ hm).2
     simp_all
-  have ha : (!ch.alpn.isEmpty && !ch.alpn.contains http11) = false := by
-    rcases halpn with h | h <;> simp [h]
-  simp only [serverChoice, hc, negotiate]
-  have hv' : ch.versions.contains 0x0304 = true := by simpa using hv
-  have hs' : ch.suites.contains TLS_CHACHA20_POLY1305_SHA256 = true := by simpa using hs
-  have hsig' : ch.sigAlgs.contains scheme = true := by simpa using hsig
-  rw [hv', hs', hsig', ha, h1, h2]
-  rfl
+  have hf : findShare ch = none := by simp [findShare, h1, h2]
+  have hany : (ch.shares.any fun (g', _) => g' == GROUP_X25519 || g' == GROUP_SECP256R1) = false := by
+    rw [List.any_eq_false]
+    intro ⟨g', k⟩ hm
+    have := hno _ hm
+    simp_all
+  have ha : ¬ ch.alpn = [] → http11 ∈ ch.alpn := by
+    intro hne; rcases halpn with h | h
+    · exact absurd h hne
+    · exact h
+  unfold serverChoice
+  rw [hc]
+  unfold negotiate
+  simp [hv, hs, hsig, hg, hf, hany] <;> exact ha
+
+theorem T23d_retry_only (ch : ClientHello) (scheme g : Nat) (h : serverChoice ch scheme = .retry g) :
+    checkClientHello ch = none ∧ 0x0304 ∈ ch.versions ∧ TLS_CHACHA20_POLY1305_SHA256 ∈ ch.suites ∧
+    scheme ∈ ch.sigAlgs ∧ (ch.alpn = [] ∨ http11 ∈ ch.alpn) ∧ pickGroup ch = some g ∧
+    g ∈ ch.groups ∧ (g = GROUP_X25519 ∨ g = GROUP_SECP256R1) ∧
+    ∀ s ∈ ch.shares, s.1 ≠ GROUP_X25519 ∧ s.1 ≠ GROUP_SECP256R1 := by
+  unfold serverChoice at h
+  split at h; · cases h
+  rename_i hc
+  unfold negotiate at h
+  split at h; · cases h
+  rename_i h1
+  split at h; · cases h
+  rename_i h2
+  split at h; · cases h
+  rename_i h3
+  split at h; · cases h
+  rename_i g0 hg0
+  split at h; · cases h
+  rename_i h4
+  split at h; · cases h
+  split at h; · cases h
+  rename_i hany
+  simp only [Choice.retry.injEq] at h
+  subst h
+  obtain ⟨hm, hgs⟩ := pickGroup_some ch _ hg0
+  refine ⟨hc, by simpa using h1, by simpa using h2, by simpa using h3, alpn_ok_of ch h4, hg0, hm,
+    hgs, ?_⟩
+  intro ⟨g1, k1⟩ hs
+  constructor <;> intro he <;> apply hany <;> exact List.any_eq_true.mpr ⟨_, hs, by simp_all⟩
+
+/-- **T23e — the second ClientHello (§4.1.2, §4.1.4, §4.2.8, §4.2.10).** "the client MUST send
+the same ClientHello without modification, except as follows: If a "key_share" extension was
+supplied in the HelloRetryRequest, replacing the list of shares with a list containing a single
+KeyShareEntry from the indicated group. Removing the "early_data" extension ... if one was
+present." "[the server's share] MUST be in the same group as one of the client's shares."
+
+Proved: `serverChoice2` (called by `Server.accept` on the second ClientHello after a
+HelloRetryRequest for `group`) accepts only a ClientHello without early_data whose key_share is
+exactly one share, for `group`, and then only that share, with everything T23 states for a first
+ClientHello. -/
+theorem T23e_second_hello (ch : ClientHello) (group scheme g : Nat) (k : ByteArray) (sc : Nat)
+    (alpn : Bool) (h : serverChoice2 ch group scheme = .accept g k sc alpn) :
+    g = group ∧ ch.shares.map (·.1) = [group] ∧ 42 ∉ ch.extTypes ∧
+    serverChoice ch scheme = .accept g k sc alpn := by
+  unfold serverChoice2 at h
+  split at h; · cases h
+  rename_i hc
+  split at h; · cases h
+  rename_i h42
+  split at h; · cases h
+  rename_i hsh
+  split at h
+  · rename_i g' k' sc' alpn' hn
+    split at h
+    · rename_i hg
+      simp only [Choice.accept.injEq] at h
+      obtain ⟨rfl, rfl, rfl, rfl⟩ := h
+      refine ⟨by simpa using hg, by simpa using hsh, by simpa using h42, ?_⟩
+      simp [serverChoice, hc, hn]
+    · cases h
+  · cases h
+  · cases h
+
+/-- **T23f — early data the server does not accept (§4.2.10).** "If the server ... ignore[s]
+the extension ... it skips past early data by attempting to deprotect received records using
+the handshake traffic key, discarding records which fail deprotection (up to the configured
+max_early_data_size)."
+Proved: `skipEarly` (applied by `Server.accept` to every record of the client's second flight
+that `Dir.open` refuses) skips a record only if the client offered early_data, the failure is
+`bad_record_mac`, and the bytes skipped stay within `maxEarlySkip`; anything else is fatal with
+the failure's alert. -/
+theorem T23f_skip_early (offered : Bool) (skipped len err n : Nat)
+    (h : Server.skipEarly offered skipped len err = some n) :
+    offered = true ∧ err = 20 ∧ n = skipped + len ∧ n ≤ Server.maxEarlySkip := by
+  unfold Server.skipEarly at h
+  split at h
+  · rename_i hc
+    simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hc
+    cases h
+    exact ⟨hc.1.1, hc.1.2, rfl, hc.2⟩
+  · cases h
+
+theorem T23f_no_skip (skipped len err : Nat) : Server.skipEarly false skipped len err = none := by
+  simp [Server.skipEarly]
+
+/-- **T25b — the HelloRetryRequest as sent (§4.1.3, §4.1.4).** "a HelloRetryRequest has the
+same format as a ServerHello message, ... the special value [random] ... SHA-256 of
+"HelloRetryRequest""; it carries supported_versions and key_share (the selected group only).
+Proved (by definition): `helloRetryRequest` is legacy_version 0x0303 ‖ `hrrRandom` ‖ the echoed
+session id ‖ our suite ‖ compression 0 ‖ supported_versions = 0x0304, key_share = `group`. -/
+theorem T25b_hello_retry (sid : ByteArray) (g : Nat) :
+    helloRetryRequest sid g =
+      Record.hsMsg 2 (be16 0x0303 ++ hrrRandom ++ vec8 sid ++ be16 TLS_CHACHA20_POLY1305_SHA256 ++
+        u8 0 ++ vec16 (ext 43 (be16 0x0304) ++ ext 51 (be16 g))) := rfl
+
+theorem alertBody_fields (a : Nat) (ha : a < 256) :
+    (alertBody a).size = 2 ∧ rd8 (alertBody a) 0 = (if a = 0 then 1 else 2) ∧
+      rd8 (alertBody a) 1 = a := by
+  refine ⟨by simp [alertBody, ByteArray.size_append], ?_, ?_⟩
+  · unfold alertBody
+    rw [rd8_append_left _ _ 0 (by simp)]
+    exact rd8_u8 _ (by split <;> omega)
+  · unfold alertBody
+    have := byteAt_append_right (u8 (if a = 0 then 1 else 2)) (u8 a) 0
+    simp only [u8_size, Nat.add_zero] at this
+    simp only [rd8, this]
+    exact rd8_u8 a ha
+
+/-- **T27 — the alerts LeanTLS sends (§6, §6.2, §4.6.2).** "Upon transmission or receipt of a
+fatal alert message, both parties MUST immediately close the connection." "A client that
+receives a CertificateRequest message without having sent the "post_handshake_auth" extension
+MUST send an "unexpected_message" fatal alert." "alerts ... are encrypted as specified by the
+current connection state."
+
+Proved: the alert body for description `a` is two bytes, level fatal (2) for every description
+but close_notify (warning, 1), then `a`; `alertRecord none a` (used only before the sender has
+keys) is the plaintext record `21 ‖ 0x0303 ‖ 2 ‖ body`; `alertRecord (some d) a` is sealed
+(T7b); the read path sends an alert exactly for the errors it detects (`readOutcome_alert`); and
+a post-handshake CertificateRequest (13) is `unexpected_message` for the client (T20), which
+`handlePostHandshake` sends sealed under the application key before failing. Which alert each
+handshake error sends is the code the pure step returns (`helloStep`: T12–T14, `flightStep`:
+T15–T18, `checkHsCCS`: T8); the IO sends it with `abortWith`/`failWith` (checked by reading). -/
+theorem T27_alerts (a : Nat) (ha : a < 256) (body rest : ByteArray) :
+    ((alertBody a).size = 2 ∧ rd8 (alertBody a) 0 = (if a = 0 then 1 else 2) ∧
+      rd8 (alertBody a) 1 = a) ∧
+    alertRecord none a = some (u8 21 ++ be16 0x0303 ++ be16 2 ++ alertBody a, none) ∧
+    postHandshake true 13 body rest = .fatal 10 ∧
+    readOutcome (.fatal a) = .fail s!"TLS: {alertName a}" (some a) :=
+  ⟨alertBody_fields a ha, rfl, by simp [postHandshake], rfl⟩
 
 end LeanTLS.Requirements

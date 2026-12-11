@@ -69,26 +69,17 @@ theorem negotiate_accept (ch : ClientHello) (scheme g : Nat) (k : ByteArray) (sc
   split at h; · cases h
   rename_i h3
   split at h; · cases h
+  split at h; · cases h
   have h1 : 0x0304 ∈ ch.versions := by simpa using h1
   have h2 : TLS_CHACHA20_POLY1305_SHA256 ∈ ch.suites := by simpa using h2
   have h3 : scheme ∈ ch.sigAlgs := by simpa using h3
   split at h
-  · rename_i a k' hf
-    cases h
-    have hm := List.mem_of_find?_eq_some hf
-    have hp := List.find?_some hf
-    simp only [Bool.and_eq_true, beq_iff_eq] at hp
-    exact ⟨h1, h2, h3, rfl, by rw [← hp.1]; exact hm,
-      Or.inl ⟨rfl, hp.2⟩⟩
-  · split at h
-    · rename_i a k' hf
-      cases h
-      have hm := List.mem_of_find?_eq_some hf
-      have hp := List.find?_some hf
-      simp only [Bool.and_eq_true, beq_iff_eq] at hp
-      exact ⟨h1, h2, h3, rfl, by rw [← hp.1]; exact hm,
-        Or.inr ⟨rfl, hp.2⟩⟩
-    · cases h
+  · rename_i g' k' hf
+    simp only [Choice.accept.injEq] at h
+    obtain ⟨rfl, rfl, rfl, rfl⟩ := h
+    obtain ⟨hm, hs⟩ := findShare_some ch _ _ hf
+    exact ⟨h1, h2, h3, rfl, hm, hs⟩
+  · split at h <;> cases h
 
 /-- A client that does not offer TLS 1.3 gets `protocol_version` (TLS 1.2 is never spoken). -/
 theorem negotiate_tls13_only (ch : ClientHello) (scheme : Nat) (h : 0x0304 ∉ ch.versions) :
@@ -123,9 +114,9 @@ theorem serverHello_roundtrip :
 
 /-- **A loaded certificate/key pair belongs together.** If `ofPem` succeeds, the private key is a
 consistent key pair (`KeyOk`), its public half is exactly the leaf certificate's key, the
-load-time self-test signature was made and passes the client's verifier with the leaf key, and
+load-time self-test signature was made and passes LeanTLS's own verifier with the leaf key, and
 every CertificateVerify signature the identity ever produces (any transcript, any salt) passes
-the client's verifier with the leaf key. -/
+LeanTLS's own verifier with the leaf key. -/
 theorem identity_ofPem_matches (certPem keyPem : String) (i : Server.Identity)
     (h : Server.Identity.ofPem certPem keyPem = .ok i) :
     ∃ der leaf, i.chain.head? = some der ∧ X509.parse der = .ok leaf ∧
