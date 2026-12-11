@@ -1,11 +1,13 @@
 # RFC 8446 coverage of LeanTLS
 
-This is our reading of RFC 8446 against the code. It was made on branch `spec/rfc8446` and
-carried into `integrate/hardening`, which merges it with fix/x509, fix/keys and fix/browse (see the
-last section). It is not an independent formalisation of TLS 1.3. The per-sentence table is
-[`rfc8446-musts.csv`](rfc8446-musts.csv) and the theorems are in
-[`LeanTLS/Requirements.lean`](../LeanTLS/Requirements.lean) (T1–T27) and
-[`LeanTLS/Requirements/Srv.lean`](../LeanTLS/Requirements/Srv.lean) (T42–T48).
+This is our reading of RFC 8446 against the code. It was made on branch `spec/rfc8446`, carried
+into `integrate/hardening` (fix/x509, fix/keys, fix/browse, see the last section) and into
+`integrate/p2` (the io, srv, der, aes and der2 streams and T69–T75). It is not an independent
+formalisation of TLS 1.3. The per-sentence table is [`rfc8446-musts.csv`](rfc8446-musts.csv) and
+the theorems are in [`LeanTLS/Requirements.lean`](../LeanTLS/Requirements.lean),
+[`LeanTLS/Requirements/Srv.lean`](../LeanTLS/Requirements/Srv.lean) (T42–T48) and
+[`LeanTLS/Requirements/Engine.lean`](../LeanTLS/Requirements/Engine.lean) (T69–T75); the index of
+T1–T75 is [`requirements-index.md`](requirements-index.md).
 
 ## How the table was made
 
@@ -33,14 +35,30 @@ last section). It is not an independent formalisation of TLS 1.3. The per-senten
 | | count |
 |---|---|
 | total sentences | 318 |
-| N/A | 116 |
-| applicable | 202 |
-| proved | 140 |
-| implemented, not proved | 53 |
-| not implemented | 9 |
-| rows that were violated and are fixed now (`bug_fixed = yes`) | 54 |
+| N/A | 113 |
+| applicable | 205 |
+| proved | 203 |
+| implemented, not proved | 2 |
+| not implemented | 0 |
+| rows that were violated and are fixed now (`bug_fixed = yes`) | 63 |
 | distinct code defects fixed (numbered below) | 36 |
 | normative definitions (D1–D5), all proved | 5 |
+
+On `integrate/p2` (the five streams merged, then T69–T75 over the engine model): the counts above
+are regenerated from the CSV. Rows 2, 5, 27, 28, 94, 169, 186, 203, 210, 211, 212, 216, 217, 218,
+219, 220, 228, 244, 247, 248, 253, 254, 267, 294 and 318 moved from `implemented-not-proved` to
+`proved`: the handshake readers of both sides act on the proved CCS, interleaving, alignment and
+message decisions and send their alerts (T69, T70), what is sent ends at record boundaries with
+the right record versions (T71), a successful server handshake has the proved shape with a fresh
+random (T72), the client completes only after authenticating the server (T73; EncryptedExtensions
+is only checked, T73_encrypted_extensions), nothing is sent or received after a failure (T74),
+and after the handshake plaintext and interleaved records fail the connection (T75). Rows 142,
+145 and 146 moved from N/A to `proved` (the client checks the CertificateRequest: T42_flight,
+T42_cert_request). Row 19's note now names both suites (T45_suites covers ChaCha20-Poly1305 and
+AES-128-GCM). Still `implemented-not-proved`: row 156 (extra certificates in any order: the path
+search uses the whole pool, by reading) and row 209 (KeyUpdate before keys of the new generation:
+each step of the read loop is proved, `readStep_keys` and T75, but not one statement over a whole
+`readOp`). Memory erasure of keys (row 244) is not done; T74 proves they are never used again.
 
 Since the io stream (T28–T34, whole connections in the model of the engine): rows 11, 12, 17,
 46, 68, 96, 101, 204, 205, 207, 208, 225, 243, 245, 249, 251, 255, 295 and 300 became `proved`;
@@ -60,8 +78,8 @@ On `proof/srv` (T42–T48): rows 80, 149, 150, 151, 166, 167, 168 and 268 moved 
 reader and handshake buffering, which are IO (the io stream's work). Row 156 stays too: the
 end-entity-first part is proved (`T47_certificates_sni`), tolerance of extra certificates and any
 order is by reading. Rows 142, 145 and 146 (CertificateRequest after EncryptedExtensions, its
-signature_algorithms, unrecognized extensions) are still marked N/A although the client now
-checks them (`T42_flight`, `T42_cert_request`).
+signature_algorithms, unrecognized extensions) stayed N/A on that branch; `integrate/p2` marks
+them `proved` (`T42_flight`, `T42_cert_request`).
 
 The der2 stream (proof/der2) moved no row (the certificate rows were already `proved`) but
 removed assumptions behind them: T62–T64 prove SHA-2, RSA (PKCS#1 v1.5, PSS) and ECDSA
@@ -160,8 +178,6 @@ Found by the re-reviews of `122bf64`:
 ## The most important things not proved or not implemented
 
 Not implemented:
-- **§9.1 (row 265):** TLS_AES_128_GCM_SHA256 is a MUST, but only
-  TLS_CHACHA20_POLY1305_SHA256 is implemented.
 - Client certificates: the client has none, so it always answers a CertificateRequest with an
   empty Certificate; the server never requests one. The server does not send cookie (its
   HelloRetryRequest is stateful).
@@ -178,18 +194,20 @@ Implemented but not proved:
   (T30), sequence numbers and keys over whole connections, the Finished under the handshake key
   and application keys only after it (T31, kills mutant M7), KeyUpdate (T32), alerts, close,
   silence after failure, end-of-data only after close_notify, handshake and read deadlines (T33),
-  and that every record sent on every path is well-formed (T34). Not proved: the server's flight
-  shape in the model (its records are well-formed, T34), and that the handshake readers dispatch
-  the proved CCS/flight decisions (rows 169, 203, 211, 212, 216–219). Trusted: the socket and
+  and that every record sent on every path is well-formed (T34). T69–T75 add that the handshake
+  readers act on the proved decisions and the server's and client's handshake shape. Not proved:
+  row 209 as one statement over a whole read (see above). Trusted: the socket and
   transport effects deliver and send the bytes given, in order; the clock; `IO.Ref` used by one
   task; `IO.getRandomBytes` returns uniformly random bytes.
 - **The parsers** (`parseServerHello`, `parseClientHello`, `parseCertificateCtx`, `X509.parse`,
   PEM/base64, `timeOf`) are not specified as a whole: every protocol theorem is about the parsed
   value. Facts proved about them: `run_ok` (exact consumption), `parseServerHello_isHRR`,
   `parseCertificateCtx_ctx`, `parseExts_unknownCritical`, `bcCA_iff`.
-- **The correctness of the cryptographic primitives** (ChaCha20-Poly1305, SHA-256, HMAC/HKDF,
-  X25519, P-256, RSA-PSS). They are checked by test vectors elsewhere, not here. The theorems in
-  this file treat them as given functions.
+- **The correctness of the cryptographic primitives** used for keys and encryption
+  (ChaCha20-Poly1305, HMAC/HKDF, X25519, P-256 ECDH) and all signing: checked by test vectors,
+  not proved. AES-128 and GCM follow FIPS 197 and SP 800-38D (T49, T50); SHA-2 and signature
+  verification are proved against FIPS 180-4, RFC 8017 and SEC 1 (T62–T64, T68). The protocol
+  theorems treat the primitives as given functions.
 - **KeyUpdate** is tested live against `openssl s_client` (`sc_keyupdate`: three KeyUpdates, echo intact).
 
 ## Gaps owned by the other branches, after the merge

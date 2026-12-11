@@ -1,0 +1,83 @@
+# Requirements index (T1–T75)
+
+Every `T<n>` theorem of the RFC 8446 requirement files, with its file and topic. The theorems
+quote the RFC sentences in their docstrings and are about the functions the binaries call;
+`docs/rfc8446-musts.csv` maps each RFC sentence to the theorems that cover it. Numbers T55–T58
+were not used by any stream.
+
+Files: `R` = `LeanTLS/Requirements.lean`, `S` = `LeanTLS/Requirements/Srv.lean`,
+`E` = `LeanTLS/Requirements/Engine.lean`.
+
+| T | file | topic | theorems |
+|---|---|---|---|
+| T1 | R | per-record nonce (§5.3) | `T1_nonce` |
+| T2 | R | sequence numbers start at zero (§5.3) | `T2_ofSecret`, `T2_seal`, `T2_seal_none`, `T2_open`, `T2_writes`, `T2_no_nonce_reuse` |
+| T3 | R | record length limits (§5.1, §5.2) | `T3_record_length` |
+| T4 | R | AEAD failure (§5.2) | `T4_bad_record_mac`, `T4_released_only_if_authentic` |
+| T5 | R | inner plaintext (§5.2, §5.4) | `T5_inner_plaintext`, `T5_all_zero`, `T5_too_long` |
+| T6 | R | no empty handshake or alert fragments (§5.1, §5.4) | `T6_no_empty_fragments`, `T6_plain_fragment` |
+| T7 | R | what a protected record looks like on the wire (§5.1, §5.2, §5.4) | `T7_record_format`, `T7_alert_sealed`, `T7_sent_length` |
+| T8 | R | change_cipher_spec and unexpected records (§5) | `T8_ccs`, `T8_hs_ccs`, `T8_unexpected_record`, `T8_unexpected_inner` |
+| T9 | R | after the handshake: what is released, alerts, closure (§5.1, §5.2, §6, §6.1) | `T9_data`, `T9_bad_record_mac`, `T9_close_notify`, `T9_eof`, `T9_read_contract`, `T9_no_interleave`, `T9_read_outcome` |
+| T10 | R | HKDF-Expand-Label encodes `HkdfLabel` exactly (§7.1) | `T10_hkdfLabel` |
+| T11 | R | the key schedule computes the RFC formulas (§7.1, §7.2, §7.3, §4.4.4) | `T11_key_schedule` |
+| T12 | R | the client accepts a ServerHello only if (§4.1.3, §4.1.4, §4.2, §4.2.1, §4.2.8, Appendix D.5): | `T12_serverHello_accepted` |
+| T13 | R | downgrade protection (§4.1.3) | `T13_downgrade`, `T13_tls12`, `T13_ssl3` |
+| T14 | R | HelloRetryRequest (§4.1.4, §4.2.8, §4.2.2) | `T14_second_hrr`, `T14_retry`, `T14_no_change` |
+| T15 | R | handshake message order (§4, §4.3.1, §4.4.3, Appendix A) | `T15_order`, `T15_unexpected`, `T15_flight` |
+| T16 | R | Finished verification (§4.4.4) | `T16_finished` |
+| T17 | R | CertificateVerify (§4.4.3) | `T17_certificate_verify` |
+| T18 | R | the server's Certificate message (§4.4.2, §4.4.2.4) | `T18_certificate`, `T18_empty`, `T18_entry_extension` |
+| T19 | R | extension rules (§4.2, §4.3.1) | `T19_extensions` |
+| T20 | R | KeyUpdate and other post-handshake messages (§4.6.3, §5.1, §4.6.2, §4.5, §4.1.2) | `T20_post_handshake` |
+| T21 | R | X25519 shared secret checks (§7.4.2, §4.2.8.2) | `T21_x25519` |
+| T22 | R | what the client offers (§4.1.2, §4.2.1, §4.2.3, §4.2.8, §9.1, Appendix D.5) | `T22_client_hello`, `T22_no_sni_for_ip` |
+| T23 | R | what the server accepts (§4.1.1, §4.1.2, §4.2, §4.2.1, §4.2.3, §4.2.8, §4.4.3, §9.2, Appendix D.5) | `T23_server_accepts`, `T23b_server_refuses`, `T23c_server_alerts`, `T23c_no_group`, `T23d_hrr`, `T23d_retry_only`, `T23e_second_hello`, `T23f_skip_early`, `T23f_no_skip` |
+| T24 | R | the server's flight (§4.3.1, §4.4.1–§4.4.4, §4.2.3) | `T24_server_flight` |
+| T25 | R | ServerHello and EncryptedExtensions as sent (§4.1.3, §4.2, §4.2.1, App. D.4) | `T25_server_hello`, `T25b_hello_retry` |
+| T26 | R | the server's message order (§4, §4.4.4, §5.1, Appendix A.2) | `T26_server_order` |
+| T27 | R | the alerts LeanTLS sends (§6, §6.2, §4.6.2) | `T27_alerts` |
+| T28 | R | one engine; the binaries run it; nothing persists between connections | `T28_engine` |
+| T29 | R | the client's flights | `T29_flights` |
+| T30 | R | fresh randomness | `T30_random` |
+| T31 | R | keys and sequence numbers over whole connections | `T31_seal_inv` |
+| T32 | R | KeyUpdate | `T32_key_update` |
+| T33 | R | alerts, close, failure, end of data, deadlines | `T33_deadline` |
+| T34 | R | every record sent is well-formed | `T34_records` |
+| T35 | R | DER (X.690 §8.1, §10; RFC 5280 §4.1: certificates are DER encoded) | `T35_der` |
+| T36 | R | the certificate (RFC 5280 §4.1, §4.1.1.2, §4.1.2.5) | `T36_certificate` |
+| T37 | R | extensions fail closed (RFC 5280 §4.2) | `T37_extensions` |
+| T38 | R | certificate keys (RFC 8446 §4.2.3; RFC 3279 §2.3.1; RFC 5480 §2.1.1) | `T38_keys` |
+| T39 | R | elliptic curve points (RFC 8446 §4.2.8.2, §7.4.2; SEC1 §2.3.3–2.3.4) | `T39_ec_points` |
+| T40 | R | certification path (RFC 5280 §6.1, §4.2.1.9, §4.2.1.10, §4.2.1.12) | `T40_path`, `T40b_work` |
+| T41 | R | certificate signature algorithms (RFC 8446 §4.4.2.4, §4.2.3, §9.1) | `T41_sig_algs`, `T41b_bad_certificate` |
+| T42 | S | the client's view of a flight with or without a CertificateRequest (§4.3.2, §4.2, Appendix A.1) | `T42_flight`, `T42_final`, `T42_cert_request` |
+| T43 | S | the certificate the server uses (§4.2.3, §4.4.2.2) | `T43_server_identity`, `T43_refuse`, `T43_chain_info` |
+| T44 | S | signature_algorithms_cert is sent, read and used (§4.2.3, §9.2) | `T44_sig_algs_cert`, `T44_client_verifies` |
+| T45 | S | unrecognized cipher suites are ignored (§4.1.2) | `T45_suites`, `T45_legacy_version`, `T45_unknown_exts` |
+| T46 | S | handshake and alert fragments as sent (§5.1) | `T46_fragments`, `T46_app_data`, `T46_record_headers` |
+| T47 | S | missing_extension (§9.2) | `T47_missing_extension`, `T47_certificates_sni` |
+| T48 | S | compatibility mode, SSL 2.0 hellos, and the second ClientHello (Appendix D.4, D.5, §4.1.2) | `T48_compat` |
+| T49 | R | AES-128 (FIPS 197), the block cipher of TLS_AES_128_GCM_SHA256 (§9.1, Appendix B.4) | `T49_aes` |
+| T50 | R | AES-128-GCM as the record layer's AEAD (§5.2, Appendix B.4; SP 800-38D) | `T50_gcm` |
+| T51 | R | cipher suite negotiation with both suites (§4.1.1, §4.1.2, §4.1.3, §4.1.4, §9.1) | `T51_suites` |
+| T52 | R | the record layer with either suite (§5.2, §5.3, §5.5, §7.3, Appendix B.4) | `T52_record` |
+| T53 | R | the server's certificate list (RFC 8446 §4.4.2) | `T53_server_identity` |
+| T54 | R | the server certificate is X.509 v3 (RFC 8446 §4.4.2.2) | `T54_x509v3` |
+| T59 | R | the AEADs and the tag comparison | `T59_aead_trace` |
+| T60 | R | elliptic-curve secrets | `T60_ecc_trace` |
+| T61 | R | RSA private exponentiation | `T61_rsa_trace` |
+| T62 | R | SHA-256, SHA-384 and SHA-512 are FIPS 180-4's (FIPS 180-4 §5, §6.2, §6.4, §6.5) | `T62_sha2` |
+| T63 | R | RSA signature verification is RFC 8017's (§8.1.2, §8.2.2, §9.1, §9.2, §B.2.1) | `T63_rsa_verify` |
+| T64 | R | ECDSA verification on P-256, P-384 and P-521 (SEC 1 §4.1.4, FIPS 186-5 §6.4.2, SEC 1 §2.2.1, §2.3.3–2.3.4, … | `T64_ecdsa` |
+| T65 | R | PEM bundles and base64 (RFC 7468 §2–3, §5.2; RFC 4648 §4) | `T65_pem` |
+| T66 | R | distinguished-name matching and name constraints along the path (RFC 5280 §7.1, §6.1.3 (b),(c), §4.2.1.10) | `T66_names` |
+| T67 | R | private keys (RFC 8017 A.1.2, RFC 5915 §3, RFC 5208 §5 / RFC 5958 §2) | `T67_private_keys` |
+| T68 | R | every certificate signature path building accepts is a valid signature (RFC 5280 §6.1.3 (a)(1), RFC 8017 … | `T68_cert_signatures` |
+| T69 | E | change_cipher_spec during the client handshake (§5) | `T69_ccs`, `T69_records`, `T69_decisions` |
+| T70 | E | the server's ClientHello reader (§4, §5, §5.1, §6) | `T70_client_hello`, `T70_finished` |
+| T71 | E | what is sent ends at a record boundary; record versions (§5.1) | `T71_alignment` |
+| T72 | E | the shape of a successful server handshake (§2, §4, §4.1.3, §4.4.4, Appendix E.5) | `T72_server_shape` |
+| T73 | E | the client completes only after authenticating the server (§4.4, Appendix C.5, Appendix E.5) | `T73_client_connected`, `T73_encrypted_extensions` |
+| T74 | E | after a fatal alert nothing more is sent or received (§6, §6.2) | `T74_failure` |
+| T75 | E | records after the handshake; KeyUpdate (§4.6.3, §5, §5.1, §6) | `T75_after_handshake` |

@@ -202,7 +202,7 @@ the client's close_notify rule: `some none` only after close_notify.
 | Signing, private keys | `Sign.lean` | ECDSA P-256 with RFC 6979 nonces (blinded inversion), RSA-PSS (base blinding), key-pair checks on load, verify-after-sign, PKCS#8 / SEC1 / PKCS#1 PEM |
 | Server handshake (pure) | `ServerMessages.lean` | ClientHello parsing, negotiation (accept, HelloRetryRequest or alert), ServerHello … Finished |
 | Server connection (IO) | `Server.lean` | `Std.Async`, caller-supplied transport, SNI, HelloRetryRequest, early data skipped, sealed alerts, KeyUpdate, close_notify |
-| RFC 8446 requirements | `Requirements.lean`, `Requirements/Srv.lean` | T1–T61 (index in `Requirements.lean`): MUST-level sentences as theorems about the functions above and about whole connections in the engine model |
+| RFC 8446 requirements | `Requirements.lean`, `Requirements/Srv.lean`, `Requirements/Engine.lean` | T1–T75 (index in [`docs/requirements-index.md`](docs/requirements-index.md)): MUST-level sentences as theorems about the functions above and about whole connections in the engine model |
 | Specs | `LeanTLS/Spec/*.lean` | known-answer vectors (`Kernel`, `Native`, `RFC8448`, `Signatures`, `X509`, `Server`) and general properties (`X509Props`, `KeysProps`) |
 | URL parsing and resolution | `LeanBrowse/Url.lean` | RFC 3986 §5.2 |
 | Chunked transfer coding | `Chunked.lean` | RFC 9112 §7.1 |
@@ -266,14 +266,18 @@ theorem quantifies over every key, message, byte string, certificate or URL. Unl
 - Output sizes: `hash_size`, `hmac_size`, `expand_size`, `expandLabel_size`, `trafficKeys_sizes`,
   `pad_size_mod`.
 
-### RFC 8446 requirements (`LeanTLS/Requirements.lean`, for all inputs)
+### RFC 8446 requirements (`LeanTLS/Requirements.lean`, `Requirements/Srv.lean`, `Requirements/Engine.lean`, for all inputs)
 
 The MUST-level sentences of RFC 8446 that apply to LeanTLS are stated as theorems about the
 functions the client and server connection code calls, and (T28–T34, T69–T75) about whole
-connections run by the engine. The index of T1–T75 is at the top of `LeanTLS/Requirements.lean`
-(T42–T48 are in `LeanTLS/Requirements/Srv.lean`). Each theorem's docstring quotes
+connections run by the engine. The index of T1–T75 (file and topic of each) is
+[`docs/requirements-index.md`](docs/requirements-index.md). Each theorem's docstring quotes
 the RFC sentence. The per-sentence table is [`docs/rfc8446-musts.csv`](docs/rfc8446-musts.csv);
-counts and gaps are in [`docs/rfc8446-coverage.md`](docs/rfc8446-coverage.md). COUNTS_PLACEHOLDER
+counts and gaps are in [`docs/rfc8446-coverage.md`](docs/rfc8446-coverage.md). Of the 318
+MUST-level sentences, 113 do not apply (features LeanTLS does not have); of the 205 that apply,
+203 are proved and 2 are implemented but not proved: row 156 (tolerating extra certificates in
+any order is by reading) and row 209 (the KeyUpdate rule is proved step by step, not as one
+statement over a whole read). None is missing.
 
 - **Record layer:** the nonce is `iv XOR seq` (T1). Each direction has its own sequence number,
   which starts at 0, increases by one per record and refuses to wrap, so no nonce repeats (T2).
@@ -299,7 +303,9 @@ counts and gaps are in [`docs/rfc8446-coverage.md`](docs/rfc8446-coverage.md). C
 - **Alerts:** the pure steps decide which alert each error gets (`helloStep`, `flightStep`,
   `checkHsCCS`, `readOutcome_alert`: an alert only for an error this side detected). Both sides
   send it, best effort: plaintext before keys (the server: before it sent its ServerHello),
-  sealed under the current key afterwards (`T7_alert_sealed`, `T27_alerts`). Sending is IO.
+  sealed under the current key afterwards (`T7_alert_sealed`, `T27_alerts`). The handshake
+  readers send it: every record or message a decision refuses ends the handshake with that
+  decision's alert (T69, T70).
 - **Client handshake:** a ServerHello or HelloRetryRequest is accepted only after the version,
   session id, cipher suite, compression and extension checks, and the downgrade-sentinel and HRR
   rules (T12–T14, T19). The client reaches the connected state only on EncryptedExtensions,
@@ -329,6 +335,19 @@ counts and gaps are in [`docs/rfc8446-coverage.md`](docs/rfc8446-coverage.md). C
   and server_name (T47); middlebox CCS and SSL 2.0 hellos (T48).
 - **Key schedule:** HKDF-Expand-Label and the key schedule match the RFC 8446 §7 formulas
   (T10, T11).
+- **The engine acts on the decisions (T69–T75, in the engine model):** both sides' handshake
+  readers drop a compatibility change_cipher_spec and abort with unexpected_message on any other
+  one, on a protected change_cipher_spec, on records interleaved with a partly received
+  handshake message and on a ServerHello, ClientHello or Finished that does not end its record;
+  every alert `authStep`, `helloStep`, `checkFirstMessage` and `checkClientFinished` decide is
+  sent (T69, T70). What is sent ends at a record boundary, with record version 0x0301 only for
+  the initial ClientHello (T71). A successful `serverAccept` sent at most one HelloRetryRequest,
+  the ServerHello with a fresh random, and one sealed EncryptedExtensions, Certificate,
+  CertificateVerify, Finished, and returns only after a verified client Finished, with the
+  application keys installed (T72); `clientConnect` returns only after the server flight was
+  authenticated and, unless `insecure`, the chain validated for the host (T73). After a failure
+  nothing is sent or received (T74). After the handshake a plaintext or interleaved record fails
+  the connection, and the receiving key changes only through a received KeyUpdate (T75).
 
 ### X.509 (`LeanTLS/Spec/X509Props.lean`, for all inputs)
 
@@ -547,8 +566,11 @@ work on `String`s, which the kernel does not evaluate.
   after failure, end-of-data only after close_notify, deadlines, well-formed records on every send
   path). Trusted: that the socket/transport effects send and receive the bytes given, in order;
   that `recv ms` returns within about `ms` milliseconds; the clock; `IO.Ref` used by one task at a
-  time. Still by reading: that the handshake readers dispatch the proved CCS/flight decisions, the
-  server's flight shape, and that lbrowse prints only through `Term.emit`/`Term.emitErr`.
+  time. T69–T75 prove that the handshake readers act on the proved decisions and the shape of a
+  successful server and client handshake. Still by reading: that lbrowse prints only through
+  `Term.emit`/`Term.emitErr`. Not done: erasing key bytes from memory after a connection ends or
+  fails (the runtime frees them when they are no longer referenced; T74 proves they are never
+  used again).
 - **The TLS message parsers** are not specified as a whole: every protocol theorem is about the
   parsed `ServerHello`, `ClientHello` or extension types. `parseServerHello`, `parseClientHello`,
   and `parseCertificateCtx` are trusted, apart from the facts proved about them
@@ -611,7 +633,7 @@ locally.
   from unchecked session-id echo and missing downgrade-sentinel and HelloRetryRequest checks to
   EOF without close_notify being reported as a clean end, a server that never sent a
   HelloRetryRequest, a client that sent no alerts and a server that sent plaintext alerts after
-  the ServerHello. The requirements are T1–T27 and T42–T48.
+  the ServerHello. The requirements are T1–T75 ([index](docs/requirements-index.md)).
 - X.509 (der stream, after the independent review): non-critical nameConstraints were ignored
   (now enforced for dNSName and iPAddress in every CA, the trust anchor included, critical or
   not; a CA with another constraint form is rejected); a trust anchor that signed another

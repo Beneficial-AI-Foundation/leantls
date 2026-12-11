@@ -29,6 +29,8 @@ What this is and is not:
   clock, `IO.Ref`, and `IO.getRandomBytes` (README).
 * `docs/rfc8446-musts.csv` maps every MUST/SHALL/REQUIRED sentence of the RFC to a requirement
   here, or says why it is not applicable, or that it is implemented but not proved, or missing.
+  `docs/requirements-index.md` lists T1–T75 with file and topic (T42–T48 are in
+  `Requirements/Srv.lean`, T69–T75 in `Requirements/Engine.lean`).
 
 All proofs are kernel-checked; no `native_decide`, no `sorry`, no new axioms.
 -/
