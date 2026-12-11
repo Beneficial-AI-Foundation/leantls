@@ -6,7 +6,8 @@ import LeanBrowse.Screen
 
 Former unit tests, stated as theorems. General properties are proved next to the code:
 `Chunked.decode_encode`, `Chunked.decodeRest_truncated`, `parseResponse_content_length`,
-`parseResponse_chunked`, `finishRead_broken`, `nextHop_no_downgrade`, `requestTarget_no_dot_segments`,
+`parseResponse_chunked`, `finishRead_broken`, `framing_complete_shown`,
+`readLoopStep_broken_incomplete`, `closeDelimited_not_complete`, `nextHop_no_downgrade`, `requestTarget_no_dot_segments`,
 `requestTarget_no_crlf`, `cleanHost_no_crlf`, `Html.render_no_control`, `Term.Doc.plain_ok`,
 `removeDots_no_dotdot`, `removeDots_no_dot`, and the totality of the HTML tokenizer (structural
 recursion, no `partial`).
@@ -146,6 +147,31 @@ theorem chunked_rejects_no_final_crlf :
 theorem response_chunked_truncated :
     (parseResponse "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n".toUTF8).toOption.isNone
       = true := by
+  native_decide
+
+/-! ### Missing close_notify after a complete response (`readLoopStep`, `framing_complete_shown`) -/
+
+/-- A response complete by Content-Length stops the read loop at once (a TCP EOF without
+close_notify that follows is never read) ... -/
+theorem loop_stops_at_content_length :
+    (readLoopStep .empty (.data "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".toUTF8)).2
+      = some .complete := by
+  native_decide
+
+/-- ... and so does a chunked response once its last chunk and final CRLF arrived ... -/
+theorem loop_stops_at_chunked_end :
+    (readLoopStep .empty (.data "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n".toUTF8)).2
+      = some .complete := by
+  native_decide
+
+/-- ... but not before (the stream then breaks: a truncation, "incomplete page") ... -/
+theorem loop_continues_short_body :
+    (readLoopStep .empty (.data "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nok".toUTF8)).2 = none := by
+  native_decide
+
+/-- ... and never for a close-delimited body, which needs a clean end (close_notify). -/
+theorem loop_continues_close_delimited :
+    (readLoopStep .empty (.data "HTTP/1.1 200 OK\r\n\r\nok".toUTF8)).2 = none := by
   native_decide
 
 /-- An interim 103 response is skipped. -/

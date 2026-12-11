@@ -261,6 +261,7 @@ inductive ReadEnd where
   /-- a read failed (for TLS: TCP EOF without close_notify, a bad record, an alert, ...) or the
   response grew past `maxResponseSize` -/
   | broken (reason : String)
+  deriving DecidableEq
 
 /-- The page, given everything read and how reading ended. A broken connection is **never** a
 page: whatever arrived is reported as incomplete. -/
@@ -282,6 +283,144 @@ theorem finishRead_ok (raw : ByteArray) (e : ReadEnd) (r : Response) (h : finish
   | complete => exact ⟨h, by simp⟩
   | closed => exact ⟨h, by simp⟩
 
+/-! ## The read loop: when a missing close_notify is a truncation
+
+Many servers (Google, for example) close TCP without TLS close_notify right after a complete
+response. RFC 8446 §6.1 and RFC 9112 §9.8 leave it to the application whether that is a
+truncation. The rule here, for every byte stream:
+
+* Reading stops as soon as the bytes read are a complete response **by their own framing**
+  (`responseComplete`: `Content-Length` bytes arrived, or the chunked last chunk and the end of the
+  trailer section arrived, or 204/304). Whatever the transport does afterwards (close_notify, a
+  TCP EOF without it, a bad record, an alert) is never read, so it cannot change the page
+  (`readLoopStep_complete`), and that page is shown (`responseComplete_accepted`,
+  `framing_complete_shown`).
+* A broken read (TLS: TCP EOF without close_notify, bad record, alert, ...) is reported only while
+  the framing does not yet say the response is complete (`readLoopStep_broken_incomplete`), and
+  it is never shown as a page (`finishRead_broken`): that is a truncation.
+* A close-delimited body (no `Content-Length`, not chunked, not 204/304) is never complete by
+  framing (`closeDelimited_not_complete`), so it is shown only after a clean end: TLS
+  close_notify, or TCP EOF for plain http. Over TLS, an EOF without close_notify is a truncation.
+
+`tlsReadResponse` and `recvAll` are this step function in a loop (IO, not verified). -/
+
+/-- What one read of the transport gave. -/
+inductive ReadResult where
+  /-- application bytes -/
+  | data (d : ByteArray)
+  /-- a clean end: TLS close_notify (`Conn.read` returns `none`), or TCP EOF for plain http -/
+  | closed
+  /-- the read threw: TLS EOF without close_notify, a bad record, an alert, a socket error -/
+  | failed (reason : String)
+
+/-- One step of the read loop: everything read so far, and `some e` when reading stops. -/
+def readLoopStep (acc : ByteArray) : ReadResult → ByteArray × Option ReadEnd
+  | .data d =>
+    let acc := acc ++ d
+    if responseComplete acc then (acc, some .complete)
+    else if acc.size > maxResponseSize then (acc, some (.broken "response too large"))
+    else (acc, none)
+  | .closed => (acc, some .closed)
+  | .failed e => (acc, some (.broken e))
+
+/-- `finalHead` and `parseResponseAux` skip the same interim responses. -/
+theorem parseResponseAux_finalHead : ∀ (fuel : Nat) (raw : ByteArray) (r : Response) (rest : ByteArray),
+    finalHead fuel raw = some (r, rest) → parseResponseAux fuel raw = finishBody r rest
+  | 0, _, _, _, h => by simp [finalHead] at h
+  | fuel + 1, raw, r, rest, h => by
+    simp only [finalHead] at h
+    simp only [parseResponseAux]
+    split at h
+    · cases h
+    · rename_i r0 rest0 hp
+      split at h
+      · rename_i h1
+        simp only [h1, ↓reduceIte]
+        exact parseResponseAux_finalHead fuel rest0 r rest h
+      · rename_i h1
+        simp only [h1]
+        simp only [Option.some.injEq, Prod.mk.injEq] at h
+        obtain ⟨rfl, rfl⟩ := h
+        rfl
+
+/-- **A response that is complete by its framing is accepted**: `parseResponse` returns a page
+for it. -/
+theorem responseComplete_accepted (raw : ByteArray) (h : responseComplete raw = true) :
+    ∃ r, finishRead raw .complete = .ok r := by
+  unfold responseComplete at h
+  split at h
+  · cases h
+  · rename_i r rest hf
+    have hp := parseResponseAux_finalHead 8 raw r rest hf
+    split at h
+    · cases h
+    · split at h
+      · cases h
+      · cases hb : finishBody r rest with
+        | error e => simp [hb, Except.toOption] at h
+        | ok r' => exact ⟨r', by simp [finishRead, parseResponse, hp, hb]⟩
+
+/-- **Once the framing says the response is complete, reading stops**: the transport is not read
+again, so a later close_notify, TCP EOF without close_notify or error cannot change the result. -/
+theorem readLoopStep_complete (acc d : ByteArray) (h : responseComplete (acc ++ d) = true) :
+    readLoopStep acc (.data d) = (acc ++ d, some .complete) := by
+  simp [readLoopStep, h]
+
+/-- **A response complete by framing is shown, whatever the transport does next** (in particular
+when the server then closes TCP without close_notify). -/
+theorem framing_complete_shown (acc d : ByteArray) (h : responseComplete (acc ++ d) = true) :
+    ∃ r, readLoopStep acc (.data d) = (acc ++ d, some .complete) ∧
+      finishRead (acc ++ d) .complete = .ok r := by
+  obtain ⟨r, hr⟩ := responseComplete_accepted _ h
+  exact ⟨r, readLoopStep_complete acc d h, hr⟩
+
+/-- The loop goes on only while the framing does not say the response is complete. -/
+theorem readLoopStep_continue (acc raw : ByteArray) (ev : ReadResult)
+    (h : readLoopStep acc ev = (raw, none)) : responseComplete raw = false := by
+  cases ev with
+  | data d =>
+    simp only [readLoopStep] at h
+    split at h
+    · cases h
+    · rename_i hc
+      split at h
+      · cases h
+      · simp only [Prod.mk.injEq] at h
+        obtain ⟨rfl, -⟩ := h
+        simpa using hc
+  | closed => simp [readLoopStep] at h
+  | failed e => simp [readLoopStep] at h
+
+/-- **A truncation is reported only before the framing says the response is complete**: if the
+bytes read so far are not a complete response and a step ends the loop as broken, the bytes are
+still not a complete response (and by `finishRead_broken` no page is shown). -/
+theorem readLoopStep_broken_incomplete (acc raw : ByteArray) (ev : ReadResult) (m : String)
+    (hacc : responseComplete acc = false) (h : readLoopStep acc ev = (raw, some (.broken m))) :
+    responseComplete raw = false := by
+  cases ev with
+  | data d =>
+    simp only [readLoopStep] at h
+    split at h
+    · simp at h
+    · rename_i hc
+      split at h
+      · simp only [Prod.mk.injEq] at h
+        obtain ⟨rfl, -⟩ := h
+        simpa using hc
+      · simp at h
+  | closed => simp [readLoopStep] at h
+  | failed e =>
+    simp only [readLoopStep, Prod.mk.injEq] at h
+    obtain ⟨rfl, -⟩ := h
+    exact hacc
+
+/-- **A close-delimited body is never complete by framing**: it is shown only after a clean end
+(`ReadEnd.closed`: TLS close_notify, or TCP EOF for plain http). -/
+theorem closeDelimited_not_complete (raw : ByteArray) (r : Response) (rest : ByteArray)
+    (h : finalHead 8 raw = some (r, rest)) (hc : r.closeDelimited = true) :
+    responseComplete raw = false := by
+  simp [responseComplete, h, hc]
+
 /-- What we know about the transport of a fetched page. -/
 structure Transport where
   tls : Bool
@@ -296,31 +435,33 @@ structure TlsConfig where
   trust : Option LeanTLS.TrustStore := none
   insecure : Bool := false
 
+/-- Plain http: read until the response is complete by framing, or TCP EOF (a clean end for
+plain http), or an error. `readLoopStep` decides. -/
 partial def recvAll (sock : Std.Async.TCP.Socket.Client) (acc : ByteArray := .empty) :
     IO (ByteArray × ReadEnd) := do
-  let d? ← try (sock.recv? 65536).block catch e => return (acc, .broken (toString e))
-  match d? with
-  | some d =>
-    if d.size == 0 then return (acc, .closed)
-    let acc := acc ++ d
-    if responseComplete acc then return (acc, .complete)
-    if acc.size > maxResponseSize then return (acc, .broken "response too large")
-    recvAll sock acc
-  | none => return (acc, .closed)
+  let ev ← try
+      match ← (sock.recv? 65536).block with
+      | some d => pure (if d.size == 0 then ReadResult.closed else .data d)
+      | none => pure .closed
+    catch e => pure (.failed (toString e))
+  match readLoopStep acc ev with
+  | (acc, some e) => return (acc, e)
+  | (acc, none) => recvAll sock acc
 
-/-- Read until the response is complete. `c.read` returning `none` means the server closed with
-close_notify; any exception (including LeanTLS's error for a TCP EOF without close_notify) means the
-connection broke, and `finishRead` reports the page as incomplete. -/
+/-- TLS: read until the response is complete by framing (the rest of the stream is then not
+read, `readLoopStep_complete`), or `c.read` returns `none` (close_notify), or `c.read` throws
+(including LeanTLS's `truncationError` for a TCP EOF without close_notify), which is a broken
+read: `finishRead` reports the page as incomplete. -/
 partial def tlsReadResponse (c : LeanTLS.Conn) (acc : ByteArray := .empty) :
     IO (ByteArray × ReadEnd) := do
-  let d? ← try c.read catch e => return (acc, .broken (toString e))
-  match d? with
-  | some d =>
-    let acc := acc ++ d
-    if responseComplete acc then return (acc, .complete)
-    if acc.size > maxResponseSize then return (acc, .broken "response too large")
-    tlsReadResponse c acc
-  | none => return (acc, .closed)
+  let ev ← try
+      match ← c.read with
+      | some d => pure (ReadResult.data d)
+      | none => pure .closed
+    catch e => pure (.failed (toString e))
+  match readLoopStep acc ev with
+  | (acc, some e) => return (acc, e)
+  | (acc, none) => tlsReadResponse c acc
 
 /-- The request head. Path and host are sanitized (`requestTarget_no_crlf`, `cleanHost_no_crlf`),
 so nothing from a URL can add a header line. -/
