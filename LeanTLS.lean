@@ -31,4 +31,6 @@ import LeanTLS.Spec.X509Parse
 import LeanTLS.Spec.KeysProps
 import LeanTLS.ECP521
 import LeanTLS.Curve.Curves
+import LeanTLS.Spec.SHA2Props
+import LeanTLS.Spec.RSAProps
 import LeanTLS.Requirements
