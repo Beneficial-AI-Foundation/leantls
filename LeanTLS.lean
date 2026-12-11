@@ -1,4 +1,5 @@
 import LeanTLS.Bytes
+import LeanTLS.IP
 import LeanTLS.SHA256
 import LeanTLS.HKDF
 import LeanTLS.ChaCha20

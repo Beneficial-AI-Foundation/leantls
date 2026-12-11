@@ -1,7 +1,12 @@
 import LeanTLS.Record
 import LeanTLS.SHA256
+import LeanTLS.IP
 /-!
 # TLS 1.3 handshake messages: ClientHello builder, ServerHello / Certificate parsers
+
+The parsers are total cursor parsers. `Parser.run` and `Parser.sub` require their input to be
+consumed exactly (RFC 8446 §6: trailing bytes are a `decode_error`), and the extension and
+certificate loops get as much fuel as their input has bytes, so no element is silently dropped.
 -/
 namespace LeanTLS.TLS13
 open LeanTLS.Record
@@ -28,13 +33,64 @@ def bytes (n : Nat) : Parser ByteArray := fun b i =>
 def n8 : Parser Nat := fun b i => if i + 1 ≤ b.size then .ok (rd8 b i, i + 1) else .error "truncated"
 def n16 : Parser Nat := fun b i => if i + 2 ≤ b.size then .ok (rd16 b i, i + 2) else .error "truncated"
 def n24 : Parser Nat := fun b i => if i + 3 ≤ b.size then .ok (rd24 b i, i + 3) else .error "truncated"
-def run (p : Parser α) (b : ByteArray) : Except String α := (p b 0).map (·.1)
-/-- Run `p` on the next `n` bytes as a sub-buffer. -/
+/-- The rest of the (sub-)buffer, skipped. -/
+def rest : Parser ByteArray := fun b i => .ok (b.extract i b.size, max i b.size)
+/-- Run `p` on the whole buffer; it must consume all of it (trailing bytes are an error). -/
+def run (p : Parser α) (b : ByteArray) : Except String α :=
+  match p b 0 with
+  | .ok (a, j) => if j = b.size then .ok a else .error "trailing bytes"
+  | .error e => .error e
+/-- Run `p` on the next `n` bytes as a sub-buffer; it must consume all of them. -/
 def sub (n : Nat) (p : Parser α) : Parser α := do
   let s ← bytes n
   match p s 0 with
-  | .ok (a, _) => pure a
+  | .ok (a, j) => if j = s.size then pure a else fail "trailing bytes"
   | .error e => fail e
+
+/-! Reading a successful parse backwards (used for the field theorems below). -/
+
+theorem bind_ok {α β : Type} {p : Parser α} {f : α → Parser β} {b : ByteArray} {i : Nat} {x : β}
+    {k : Nat} (h : (p >>= f) b i = .ok (x, k)) : ∃ a j, p b i = .ok (a, j) ∧ f a b j = .ok (x, k) := by
+  change bind' p f b i = _ at h
+  unfold bind' at h
+  split at h
+  · rename_i a j hp; exact ⟨a, j, hp, h⟩
+  · cases h
+
+theorem pure_ok {α : Type} {a x : α} {b : ByteArray} {i k : Nat}
+    (h : (pure a : Parser α) b i = .ok (x, k)) : x = a ∧ k = i := by
+  change Except.ok (a, i) = _ at h
+  simp only [Except.ok.injEq, Prod.mk.injEq] at h
+  exact ⟨h.1.symm, h.2.symm⟩
+
+theorem bytes_ok {n : Nat} {b : ByteArray} {i : Nat} {s : ByteArray} {j : Nat}
+    (h : bytes n b i = .ok (s, j)) : s = b.extract i (i + n) ∧ j = i + n := by
+  unfold bytes at h
+  split at h
+  · simp only [Except.ok.injEq, Prod.mk.injEq] at h; exact ⟨h.1.symm, h.2.symm⟩
+  · cases h
+
+theorem n8_ok {b : ByteArray} {i v j : Nat} (h : n8 b i = .ok (v, j)) : v = rd8 b i ∧ j = i + 1 := by
+  unfold n8 at h
+  split at h
+  · simp only [Except.ok.injEq, Prod.mk.injEq] at h; exact ⟨h.1.symm, h.2.symm⟩
+  · cases h
+
+theorem n16_ok {b : ByteArray} {i v j : Nat} (h : n16 b i = .ok (v, j)) : v = rd16 b i ∧ j = i + 2 := by
+  unfold n16 at h
+  split at h
+  · simp only [Except.ok.injEq, Prod.mk.injEq] at h; exact ⟨h.1.symm, h.2.symm⟩
+  · cases h
+
+theorem run_ok {α : Type} {p : Parser α} {b : ByteArray} {a : α} (h : run p b = .ok a) :
+    p b 0 = .ok (a, b.size) := by
+  unfold run at h
+  split at h
+  · rename_i a' j hp
+    split at h
+    · rename_i hj; cases h; rw [hp, hj]
+    · cases h
+  · cases h
 end Parser
 
 open Parser
@@ -53,13 +109,27 @@ def sigAlgs : List Nat :=
 
 def concatAll (l : List ByteArray) : ByteArray := l.foldl (· ++ ·) ByteArray.empty
 
+/-- The server_name extension for `host`, or nothing when `host` is an IP address literal
+    (RFC 6066 §3: "Literal IPv4 and IPv6 addresses are not permitted in HostName"). -/
+def serverNameExt (host : String) : ByteArray :=
+  if IP.isIPLiteral host then ByteArray.empty else ext 0 (vec16 (u8 0 ++ vec16 (ofString host)))
+
+/-- **No SNI for IP literals.** -/
+theorem serverNameExt_ip (host : String) (h : IP.isIPLiteral host = true) :
+    serverNameExt host = ByteArray.empty := by
+  simp [serverNameExt, h]
+
+theorem serverNameExt_name (host : String) (h : IP.isIPLiteral host = false) :
+    serverNameExt host = ext 0 (vec16 (u8 0 ++ vec16 (ofString host))) := by
+  simp [serverNameExt, h]
+
 /-- ClientHello body offering TLS 1.3, `TLS_CHACHA20_POLY1305_SHA256`, groups X25519 and P-256,
-    with one key share `(group, public key)`; `cookie` echoes a HelloRetryRequest cookie. -/
+    with one key share `(group, public key)`; `cookie` echoes a HelloRetryRequest cookie.
+    server_name is sent only for a DNS name (`serverNameExt`). -/
 def clientHelloBody (random sessionId : ByteArray) (share : Nat × ByteArray) (host : String)
     (cookie : Option ByteArray := none) : ByteArray :=
-  let h := ofString host
   let exts := concatAll [
-    ext 0 (vec16 (u8 0 ++ vec16 h)),                       -- server_name
+    serverNameExt host,                                    -- server_name (not for IP literals)
     ext 10 (vec16 (be16 GROUP_X25519 ++ be16 GROUP_SECP256R1)), -- supported_groups
     ext 13 (vec16 (concatAll (sigAlgs.map be16))),         -- signature_algorithms
     ext 16 (vec16 (vec8 (ofString "http/1.1"))),           -- ALPN
@@ -91,7 +161,6 @@ structure ServerHello where
   version : Nat
   keyShareGroup : Nat
   keyShare : ByteArray
-  isHRR : Bool
   /-- Raw `cookie` extension data from a HelloRetryRequest (to be echoed). -/
   cookie : Option ByteArray := none
   /-- `ServerHello.legacy_version`. -/
@@ -105,7 +174,16 @@ structure ServerHello where
   /-- Extension types in the order received (duplicates kept). -/
   extTypes : List Nat := []
 
-def parseExts (acc : ServerHello) : Nat → Parser ServerHello
+/-- A HelloRetryRequest is a ServerHello whose `random` is exactly `hrrRandom` (§4.1.3): all
+    32 bytes are compared. -/
+def ServerHello.isHRR (sh : ServerHello) : Bool := sh.random == hrrRandom
+
+theorem ServerHello.isHRR_iff (sh : ServerHello) : sh.isHRR = true ↔ sh.random = hrrRandom := by
+  simp [ServerHello.isHRR]
+
+/-- ServerHello / HelloRetryRequest extensions; `hrr` selects the key_share format
+    (HelloRetryRequest: only `selected_group`). -/
+def parseExts (hrr : Bool) (acc : ServerHello) : Nat → Parser ServerHello
   | 0 => pure acc
   | fuel + 1 => fun b i =>
     if i ≥ b.size then .ok (acc, i) else
@@ -117,24 +195,45 @@ def parseExts (acc : ServerHello) : Nat → Parser ServerHello
         | 44 => do let c ← bytes len; pure { acc with cookie := some c }
         | 51 => do
           let g ← n16
-          if acc.isHRR then pure { acc with keyShareGroup := g } else
+          if hrr then pure { acc with keyShareGroup := g } else
           let kl ← n16; let k ← bytes kl
           pure { acc with keyShareGroup := g, keyShare := k }
-        | _ => pure acc)
-      parseExts { acc with extTypes := acc.extTypes ++ [ty] } fuel) b i
+        | _ => do let _ ← rest; pure acc)
+      parseExts hrr { acc with extTypes := acc.extTypes ++ [ty] } fuel) b i
 
-def parseServerHello : Parser ServerHello := do
-  let legacyVersion ← n16
-  let random ← bytes 32
+/-- Everything after `random`. `legacy_session_id_echo` is at most 32 bytes (§4.1.3). -/
+def parseServerHelloRest (isHRR : Bool) : Parser ServerHello := do
   let sidLen ← n8
+  if sidLen > 32 then fail "legacy_session_id_echo longer than 32 bytes"
   let sid ← bytes sidLen
   let suite ← n16
   let comp ← n8
   let extLen ← n16
-  sub extLen (parseExts
+  sub extLen (parseExts isHRR
     { cipherSuite := suite, version := 0x0303, keyShareGroup := 0, keyShare := ByteArray.empty,
-      isHRR := random == hrrRandom, legacyVersion, random, sessionIdEcho := sid,
-      compression := comp } 64)
+      sessionIdEcho := sid, compression := comp } extLen)
+
+def parseServerHello : Parser ServerHello := do
+  let legacyVersion ← n16
+  let random ← bytes 32
+  let sh ← parseServerHelloRest (random == hrrRandom)
+  pure { sh with legacyVersion, random }
+
+/-- **The parsed `random` is bytes 2–33 of the message, and the message is a HelloRetryRequest
+    exactly when they are `hrrRandom`.** -/
+theorem parseServerHello_isHRR (b : ByteArray) (sh : ServerHello)
+    (h : Parser.run parseServerHello b = .ok sh) :
+    sh.random = b.extract 2 34 ∧ (sh.isHRR = true ↔ sh.random = hrrRandom) := by
+  refine ⟨?_, ServerHello.isHRR_iff sh⟩
+  have h := Parser.run_ok h
+  unfold parseServerHello at h
+  obtain ⟨lv, j1, h1, h⟩ := Parser.bind_ok h
+  obtain ⟨-, rfl⟩ := Parser.n16_ok h1
+  obtain ⟨rnd, j2, h2, h⟩ := Parser.bind_ok h
+  obtain ⟨rfl, rfl⟩ := Parser.bytes_ok h2
+  obtain ⟨sh0, j3, -, h⟩ := Parser.bind_ok h
+  obtain ⟨rfl, -⟩ := Parser.pure_ok h
+  rfl
 
 /-- Extension types of an extension block (the block without its length prefix), in order. -/
 def parseExtTypes : Nat → Parser (List Nat)
@@ -151,7 +250,7 @@ def parseExtTypes : Nat → Parser (List Nat)
 /-- EncryptedExtensions body (RFC 8446 §4.3.1): the extension types it carries. -/
 def parseEncryptedExtensions : Parser (List Nat) := do
   let l ← n16
-  sub l (parseExtTypes 128)
+  sub l (parseExtTypes l)
 
 /-- The transcript prefix replacing ClientHello1 after a HelloRetryRequest (RFC 8446 §4.4.1). -/
 def messageHash (ch1 : ByteArray) : ByteArray := hsMsg 254 (SHA256.hash ch1)
@@ -165,28 +264,50 @@ def parseCertVerify : Parser (Nat × ByteArray) := do
 
 /-! ## Certificate (chain extraction; validation is in `LeanTLS.X509`) -/
 
-def parseCertEntries : Nat → Parser (List ByteArray)
+/-- `CertificateEntry`s: `(DER certificate, raw extensions block)`. -/
+def parseCertEntries : Nat → Parser (List (ByteArray × ByteArray))
   | 0 => pure []
   | fuel + 1 => fun b i =>
     if i ≥ b.size then .ok ([], i) else
     (do
       let cl ← n24; let c ← bytes cl
-      let el ← n16; let _ ← bytes el
+      let el ← n16; let e ← bytes el
       let rest ← parseCertEntries fuel
-      pure (c :: rest)) b i
+      pure ((c, e) :: rest)) b i
+
+/-- `certificate_list` (with its 3-byte length), every entry parsed. -/
+def parseCertList : Parser (List (ByteArray × ByteArray)) := do
+  let listLen ← n24
+  sub listLen (parseCertEntries listLen)
 
 def parseCertificate : Parser (List ByteArray) := do
   let ctxLen ← n8
   let _ ← bytes ctxLen
-  let listLen ← n24
-  sub listLen (parseCertEntries 64)
+  let es ← parseCertList
+  pure (es.map (·.1))
 
-/-- Certificate body with its `certificate_request_context`: `(context, DER certificates)`. -/
-def parseCertificateCtx : Parser (ByteArray × List ByteArray) := do
+/-- Certificate body: `(certificate_request_context, entries)`, each entry
+    `(DER certificate, extensions block)`. -/
+def parseCertificateCtx : Parser (ByteArray × List (ByteArray × ByteArray)) := do
   let ctxLen ← n8
   let ctx ← bytes ctxLen
-  let listLen ← n24
-  let certs ← sub listLen (parseCertEntries 64)
-  pure (ctx, certs)
+  let es ← parseCertList
+  pure (ctx, es)
+
+/-- **The context returned is the one on the wire**: byte 0 is its length, and it is the bytes
+    after it. -/
+theorem parseCertificateCtx_ctx (b ctx : ByteArray) (es : List (ByteArray × ByteArray))
+    (h : Parser.run parseCertificateCtx b = .ok (ctx, es)) :
+    ctx = b.extract 1 (1 + rd8 b 0) := by
+  have h := Parser.run_ok h
+  unfold parseCertificateCtx at h
+  obtain ⟨l, j1, h1, h⟩ := Parser.bind_ok h
+  obtain ⟨rfl, rfl⟩ := Parser.n8_ok h1
+  obtain ⟨c, j2, h2, h⟩ := Parser.bind_ok h
+  obtain ⟨rfl, rfl⟩ := Parser.bytes_ok h2
+  obtain ⟨es', j3, -, h⟩ := Parser.bind_ok h
+  obtain ⟨he, -⟩ := Parser.pure_ok h
+  simp only [Prod.mk.injEq] at he
+  rw [he.1, Nat.zero_add, Nat.add_comm]
 
 end LeanTLS.TLS13
