@@ -3,7 +3,10 @@ import LeanTLS.SHA512
 /-!
 # RSA signature verification (RFC 8017): RSASSA-PKCS1-v1_5 and RSASSA-PSS
 
-Public-key operations only (verification), over `Nat` (GMP-backed).
+Public-key operations only (verification), over `Nat` (GMP-backed). `powMod` is also used for
+the server's private-key operations (`LeanTLS.Sign`), which blind their inputs first; it is
+square-and-multiply with a branch per exponent bit and GMP-backed `Nat` products, so it is
+**not constant-time**. `powMod_eq` proves it computes `b ^ e % m`.
 -/
 namespace LeanTLS.RSA
 
@@ -28,6 +31,43 @@ def powMod (b e m : Nat) : Nat :=
   (List.range (Nat.log2 e + 1)).reverse.foldl (fun r t =>
     let r := r * r % m
     if e.testBit t then r * b % m else r) (1 % m)
+
+/-- One square-and-multiply step, read top-down: from `b ^ (e / 2^(j+1)) % m` to `b ^ (e / 2^j) % m`. -/
+theorem powMod_step (b e m j : Nat) :
+    (if e.testBit j then (b ^ (e / 2 ^ (j + 1)) % m) * (b ^ (e / 2 ^ (j + 1)) % m) % m * b % m
+     else (b ^ (e / 2 ^ (j + 1)) % m) * (b ^ (e / 2 ^ (j + 1)) % m) % m) = b ^ (e / 2 ^ j) % m := by
+  have hq : e / 2 ^ (j + 1) = e / 2 ^ j / 2 := by
+    rw [Nat.pow_succ, Nat.div_div_eq_div_mul]
+  rw [hq, Nat.testBit_eq_decide_div_mod_eq]
+  generalize e / 2 ^ j = a
+  have ha : a = a / 2 + a / 2 + a % 2 := by omega
+  rw [← Nat.mul_mod, ← Nat.pow_add]
+  by_cases h : a % 2 = 1
+  · simp only [h, decide_true, ↓reduceIte]
+    rw [Nat.mod_mul_mod, ← Nat.pow_succ]
+    congr 2; omega
+  · simp only [h, decide_false, Bool.false_eq_true, ↓reduceIte]
+    congr 2; omega
+
+private theorem powMod_fold (b e m : Nat) : ∀ j : Nat,
+    (List.range j).reverse.foldl (fun r t =>
+      let r := r * r % m
+      if e.testBit t then r * b % m else r) (b ^ (e / 2 ^ j) % m) = b ^ e % m
+  | 0 => by simp
+  | j + 1 => by
+    rw [List.range_succ, List.reverse_append]
+    simp only [List.reverse_cons, List.reverse_nil, List.nil_append, List.cons_append,
+      List.foldl_cons]
+    rw [powMod_step]
+    exact powMod_fold b e m j
+
+/-- `powMod` is modular exponentiation. -/
+theorem powMod_eq (b e m : Nat) : powMod b e m = b ^ e % m := by
+  unfold powMod
+  have h0 : e / 2 ^ (Nat.log2 e + 1) = 0 := Nat.div_eq_of_lt Nat.lt_log2_self
+  have := powMod_fold b e m (Nat.log2 e + 1)
+  rw [h0, Nat.pow_zero] at this
+  exact this
 
 structure PublicKey where
   n : Nat

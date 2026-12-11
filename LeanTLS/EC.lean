@@ -4,9 +4,25 @@ import LeanTLS.ASN1
 # NIST P-256 / P-384: point arithmetic, ECDSA verification, P-256 ECDH
 
 Short Weierstrass curves `y² = x³ + a·x + b` over `Nat` mod p, Jacobian coordinates.
-**Not constant-time.** Verification only handles public data; the ECDH secret is ephemeral.
-The curve constants are checked by specs (`LeanTLS.Spec.Kernel`): the base point is on the
-curve and `n · G = ∞`.
+
+Two scalar multiplications:
+* `smul`: variable-time double-and-add from the top bit of `k` (`log2 k + 1` iterations, an
+  addition only for 1 bits). Used for verification, where all inputs are public.
+* `smulFixed`: for secret scalars (ECDSA nonces, private keys, ECDH). It runs `c.bits`
+  iterations for every scalar, each one doubling and one addition on a point that is never ∞
+  (a dummy point stands in while the accumulator is still ∞), and selects results with
+  arithmetic, not branches. `smulFixed_eq_smul` proves it returns exactly the same Jacobian
+  point as `smul` for every `k < 2 ^ c.bits`; `smulFixed_schedule` proves its iteration list
+  is one fixed list of length `c.bits` for all `k`.
+
+**Still not constant-time.** Lean cannot state timing. The field arithmetic is GMP-backed
+`Nat`, whose cost depends on operand sizes; `double`/`add` keep their internal branches for
+exceptional cases; and the compiler gives no guarantees. `smulFixed` removes the large,
+scalar-dependent leaks (iteration count, skipped additions, cheap operations on ∞ for leading
+zero bits), not all of them.
+
+The curve constants are checked in `LeanTLS.Spec.Signatures`: the base points are on the
+curves (kernel, `decide +kernel`) and `n · G = ∞` (`native_decide`, which trusts the compiler).
 -/
 namespace LeanTLS.EC
 
@@ -84,6 +100,95 @@ def smul (k : Nat) (pt : Jac) : Jac :=
     let acc := c.double acc
     if k.testBit t then c.add acc pt else acc) infinity
 
+/-! ### Fixed-iteration scalar multiplication (secret scalars) -/
+
+/-- Bit length of the group order `n`: the number of iterations `smulFixed` runs. -/
+def bits : Nat := Nat.log2 c.n + 1
+
+/-- Branch-free select: `x` if `b`, else `y`. Both values are computed by the caller and
+combined arithmetically, so the compiler cannot move either computation into a branch. -/
+@[inline] def selN (b : Bool) (x y : Nat) : Nat := x * b.toNat + y * (1 - b.toNat)
+
+/-- Branch-free select on Jacobian points. -/
+@[inline] def sel (b : Bool) (p q : Jac) : Jac :=
+  (selN b p.1 q.1, selN b p.2.1 q.2.1, selN b p.2.2 q.2.2)
+
+theorem sel_eq (b : Bool) (p q : Jac) : sel b p q = if b then p else q := by
+  obtain ⟨_, _, _⟩ := p; obtain ⟨_, _, _⟩ := q
+  cases b <;> simp [sel, selN]
+
+/-- One iteration of `smul`: double, then add `pt` if the bit is set. -/
+def varStep (pt acc : Jac) (bit : Bool) : Jac :=
+  let a := c.double acc
+  if bit then c.add a pt else a
+
+/-- One iteration of `smulFixed`. Always one doubling and one addition; while `acc` is still ∞
+they run on the dummy point `pt` (so leading zero bits cost the same as the others), and the
+result is selected arithmetically. Equal to `varStep` (`fixedStep_eq`). -/
+def fixedStep (pt acc : Jac) (bit : Bool) : Jac :=
+  let inf := acc.2.2 == 0
+  let x := sel inf pt acc
+  let dx := c.double x
+  let sx := c.add dx pt
+  sel inf (sel bit pt infinity) (sel bit sx dx)
+
+/-- `k · P` in exactly `c.bits` iterations, for secret `k < 2 ^ c.bits`. -/
+def smulFixed (k : Nat) (pt : Jac) : Jac :=
+  (List.range c.bits).reverse.foldl (fun acc t => c.fixedStep pt acc (k.testBit t)) infinity
+
+theorem double_infinity : c.double infinity = infinity := by
+  simp [double, infinity]
+
+theorem fixedStep_eq (pt acc : Jac) (bit : Bool) : c.fixedStep pt acc bit = c.varStep pt acc bit := by
+  obtain ⟨x, y, z⟩ := acc
+  by_cases hz : z = 0
+  · subst hz
+    have hd : c.double (x, y, 0) = infinity := by simp [double, infinity]
+    obtain ⟨px, py, pz⟩ := pt
+    cases bit <;> simp [fixedStep, varStep, sel_eq, hd, add, infinity]
+  · cases bit <;> simp [fixedStep, varStep, sel_eq, hz]
+
+/-- `smul` is a fold of `varStep` over the bits of `k`. -/
+theorem smul_eq_fold (k : Nat) (pt : Jac) : c.smul k pt =
+    (List.range (Nat.log2 k + 1)).reverse.foldl (fun acc t => c.varStep pt acc (k.testBit t)) infinity :=
+  rfl
+
+private theorem fold_zero_bits (pt : Jac) (k : Nat) (l : List Nat) (hl : ∀ t ∈ l, k.testBit t = false) :
+    l.foldl (fun acc t => c.varStep pt acc (k.testBit t)) infinity = infinity := by
+  induction l with
+  | nil => rfl
+  | cons t l ih =>
+    simp only [List.foldl_cons, hl t (List.mem_cons_self ..), varStep, Bool.false_eq_true,
+      ↓reduceIte, double_infinity]
+    exact ih fun t' h => hl t' (List.mem_cons_of_mem _ h)
+
+/-- **Functional equivalence.** For every scalar below `2 ^ c.bits` (every ECDSA nonce and
+private key, which are `< n`), the fixed-iteration multiplication returns exactly the same
+Jacobian triple as the variable-time `smul`. -/
+theorem smulFixed_eq_smul (k : Nat) (pt : Jac) (hk : k < 2 ^ c.bits) :
+    c.smulFixed k pt = c.smul k pt := by
+  have hL : Nat.log2 k + 1 ≤ c.bits := by
+    by_cases h0 : k = 0
+    · subst h0; simp [bits]
+    · have := (Nat.log2_lt h0).2 hk; omega
+  rw [smul_eq_fold]
+  unfold smulFixed
+  simp only [fixedStep_eq]
+  obtain ⟨m, hm⟩ : ∃ m, c.bits = (Nat.log2 k + 1) + m := ⟨_, (Nat.add_sub_cancel' hL).symm⟩
+  rw [hm, List.range_add, List.reverse_append, List.foldl_append, fold_zero_bits]
+  intro t ht
+  simp only [List.mem_reverse, List.mem_map, List.mem_range] at ht
+  obtain ⟨i, _, rfl⟩ := ht
+  exact Nat.testBit_lt_two_pow
+    (Nat.lt_of_lt_of_le Nat.lt_log2_self (Nat.pow_le_pow_right (by decide) (by omega)))
+
+/-- **Fixed iteration count.** One list of bit positions, of length `c.bits` (a constant of the
+curve), drives `smulFixed` for every scalar and point; each element is one `fixedStep`, which
+always performs one doubling and one addition. -/
+theorem smulFixed_schedule : ∃ l : List Nat, l.length = c.bits ∧
+    ∀ k pt, c.smulFixed k pt = l.foldl (fun acc t => c.fixedStep pt acc (k.testBit t)) infinity :=
+  ⟨(List.range c.bits).reverse, by simp, fun _ _ => rfl⟩
+
 def toAffine : Jac → Option (Nat × Nat)
   | (x, y, z) =>
     if z % c.p == 0 then none else
@@ -101,7 +206,8 @@ def decodePoint (b : ByteArray) : Option Jac :=
 
 def encodePoint (x y : Nat) : ByteArray := u8 4 ++ beN c.len x ++ beN c.len y
 
-/-- ECDSA verification (SEC1 §4.1.4) on a message digest. -/
+/-- ECDSA verification (SEC1 §4.1.4) on a message digest. Public inputs only, so it uses the
+variable-time `smul`. Range checks `1 ≤ r, s < n` come first (`ecdsaVerify_range`). -/
 def ecdsaVerify (q : Jac) (digest : ByteArray) (r s : Nat) : Bool :=
   if r == 0 || s == 0 || r ≥ c.n || s ≥ c.n then false else
   let nBits := Nat.log2 c.n + 1
@@ -114,7 +220,36 @@ def ecdsaVerify (q : Jac) (digest : ByteArray) (r s : Nat) : Bool :=
   | none => false
   | some (x, _) => x % c.n == r
 
+/-- `decodePoint` only returns affine points `(x, y, 1)` that satisfy the curve equation. -/
+theorem decodePoint_sound (b : ByteArray) (q : Jac) (h : c.decodePoint b = some q) :
+    ∃ x y, q = (x, y, 1) ∧ c.onCurve x y = true ∧ b.size = 2 * c.len + 1 ∧ byteAt b 0 = 4 := by
+  unfold decodePoint at h
+  split at h
+  · cases h
+  · rename_i hfmt
+    simp only at h
+    split at h
+    · rename_i hon
+      cases h
+      simp only [Bool.or_eq_true, bne_iff_ne, ne_eq, not_or, Decidable.not_not] at hfmt
+      exact ⟨_, _, rfl, hon, hfmt.1, hfmt.2⟩
+    · cases h
+
+/-- ECDSA verification enforces `1 ≤ r < n` and `1 ≤ s < n` (SEC1 §4.1.4 step 1). Without the
+`s < n` check, `(r, s + n)` would verify whenever `(r, s)` does. -/
+theorem ecdsaVerify_range (q : Jac) (digest : ByteArray) (r s : Nat)
+    (h : c.ecdsaVerify q digest r s = true) : 1 ≤ r ∧ r < c.n ∧ 1 ≤ s ∧ s < c.n := by
+  unfold ecdsaVerify at h
+  split at h
+  · cases h
+  · rename_i hc
+    simp only [Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq, not_or, Nat.not_le] at hc
+    omega
+
 end Curve
+
+/-- P-256 scalars take 256 iterations of `smulFixed`. -/
+theorem p256_bits : P256.bits = 256 := by decide +kernel
 
 /-- DER `ECDSA-Sig-Value ::= SEQUENCE { r INTEGER, s INTEGER }`. -/
 def parseSig (b : ByteArray) : Option (Nat × Nat) := do
@@ -134,17 +269,19 @@ def verifyDer (c : Curve) (pub : ByteArray) (h : RSA.Hash) (msg sig : ByteArray)
 
 /-! ## P-256 ECDH (for key_share `secp256r1`) -/
 
-/-- Derive a scalar in `[1, n-1]` from 32 random bytes, and the public point. -/
+/-- Derive a scalar in `[1, n-1]` from 32 random bytes, and the public point (fixed-iteration
+multiplication: the scalar is secret). -/
 def p256Keygen (rnd : ByteArray) : Nat × ByteArray :=
   let d := decodeBE rnd % (P256.n - 1) + 1
-  match P256.toAffine (P256.smul d P256.G) with
+  match P256.toAffine (P256.smulFixed d P256.G) with
   | some (x, y) => (d, P256.encodePoint x y)
   | none => (d, ByteArray.empty)
 
-/-- Shared secret: the x-coordinate of `d · Q` (32 bytes), after validating `Q`. -/
+/-- Shared secret: the x-coordinate of `d · Q` (32 bytes), after validating `Q` (on the curve).
+Uses the fixed-iteration multiplication; `d` comes from `p256Keygen`, so `d < n`. -/
 def p256Shared (d : Nat) (peer : ByteArray) : Option ByteArray := do
   let q ← P256.decodePoint peer
-  let (x, _) ← P256.toAffine (P256.smul d q)
+  let (x, _) ← P256.toAffine (P256.smulFixed d q)
   pure (beN 32 x)
 
 end LeanTLS.EC

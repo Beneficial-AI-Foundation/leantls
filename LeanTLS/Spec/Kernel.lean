@@ -1,6 +1,7 @@
 import LeanTLS.HKDF
 import LeanTLS.AEAD
 import LeanTLS.X25519
+import LeanTLS.SHA512
 /-!
 # Specs checked by the Lean kernel
 
@@ -28,6 +29,37 @@ theorem sha256_abc :
 theorem sha256_two_block :
     SHA256.hash (ofString "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") =
     ofHex "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1" := by
+  decide +kernel
+
+/-! ## SHA-512 / SHA-384 (FIPS 180-4 examples)
+
+Used by `sha384/512WithRSA` and ECDSA-SHA384/512 certificate signatures and RSA-PSS-SHA384/512. -/
+
+theorem sha512_abc :
+    SHA512.hash512 (ofString "abc") =
+    ofHex ("ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a" ++
+           "2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f") := by
+  decide +kernel
+
+/-- 112-byte message: padding spills into a second block. -/
+theorem sha512_two_block :
+    SHA512.hash512 (ofString ("abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmno" ++
+      "ijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu")) =
+    ofHex ("8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb6889018" ++
+           "501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909") := by
+  decide +kernel
+
+theorem sha384_abc :
+    SHA512.hash384 (ofString "abc") =
+    ofHex ("cb00753f45a35e8bb5a03d699ac65007272c32ab0eded163" ++
+           "1a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7") := by
+  decide +kernel
+
+theorem sha384_two_block :
+    SHA512.hash384 (ofString ("abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmno" ++
+      "ijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu")) =
+    ofHex ("09330c33f71147e83d192fc782cd1b4753111b173b3b05d2" ++
+           "2fa08086e3b0f712fcc7c71a557e2db966c3e9fa91746039") := by
   decide +kernel
 
 /-! ## HMAC-SHA256 (RFC 4231) -/

@@ -3,15 +3,22 @@ import LeanTLS.Server
 # Specs for the TLS 1.3 server side
 
 * Signing: the RFC 6979 known-answer vector for ECDSA P-256 / SHA-256 (nonce and signature),
-  checked by the kernel; the DER encoding parses back; a CertificateVerify made by the server
-  passes the client's own verifier.
+  checked by the kernel, through the side-channel-hardened signer; the DER encoding parses back.
+  For all inputs (`Sign.certVerify_verifies`): every CertificateVerify the server makes passes
+  the client's own verifier under the key's public half.
 * Negotiation (all inputs): the server only ever accepts TLS 1.3, ChaCha20-Poly1305, a signature
   scheme the client offered, and a well-formed X25519 or P-256 key share the client sent.
 * Messages: the client's ClientHello builder parses back with the server's parser, and the
   server's ServerHello parses with the client's parser.
-* Identities (all inputs): a loaded certificate/key pair always matches.
+* Identities (all inputs): a loaded identity's private key is a consistent key pair
+  (`Sign.PrivKey.KeyOk`: RSA `n = p·q`, `e·d ≡ 1 mod λ(n)`, `d < n`; EC `1 ≤ d < n`, public
+  point `= d·G` and on the curve), its public half is the leaf certificate's key, its load-time
+  self-test signature verifies, and every CertificateVerify it makes passes the client's
+  verifier with the leaf key. Known-answer: the keys a broken loader used to accept are
+  rejected.
 
-Kernel only (`decide +kernel`), no `native_decide`.
+Kernel only (`decide +kernel`), no `native_decide`. The key-loading vectors that need full
+signing are in `LeanTLS.Spec.KeysProps` (`native_decide`).
 -/
 namespace LeanTLS.Spec
 open LeanTLS TLS13
@@ -114,11 +121,19 @@ theorem serverHello_roundtrip :
 
 /-! ## Identities (all inputs) -/
 
-/-- A certificate/key pair that loads is consistent: the private key belongs to the leaf. -/
+/-- **A loaded certificate/key pair belongs together.** If `ofPem` succeeds, the private key is a
+consistent key pair (`KeyOk`), its public half is exactly the leaf certificate's key, the
+load-time self-test signature was made and passes the client's verifier with the leaf key, and
+every CertificateVerify signature the identity ever produces (any transcript, any salt) passes
+the client's verifier with the leaf key. -/
 theorem identity_ofPem_matches (certPem keyPem : String) (i : Server.Identity)
     (h : Server.Identity.ofPem certPem keyPem = .ok i) :
     ∃ der leaf, i.chain.head? = some der ∧ X509.parse der = .ok leaf ∧
-      i.key.matches leaf.key = true := by
+      i.key.pubKey = leaf.key ∧ i.key.KeyOk ∧
+      (∃ sc sig, Sign.certVerify i.key Sign.selfTestHash Sign.selfTestSalt = some (sc, sig) ∧
+        X509.verifyCertificateVerify leaf.key sc sig Sign.selfTestHash = true) ∧
+      ∀ th salt sc sig, Sign.certVerify i.key th salt = some (sc, sig) →
+        X509.verifyCertificateVerify leaf.key sc sig th = true := by
   unfold Server.Identity.ofPem at h
   simp only at h
   split at h
@@ -132,7 +147,35 @@ theorem identity_ofPem_matches (certPem keyPem : String) (i : Server.Identity)
       · split at h
         · rename_i hm
           cases h
-          exact ⟨der, leaf, hd, hl, hm⟩
+          obtain ⟨hok, hpub, sc, sig, hs, hv⟩ := Sign.matches_sound _ _ hm
+          refine ⟨der, leaf, hd, hl, hpub, hok, ⟨sc, sig, hs, hv⟩, ?_⟩
+          intro th salt sc' sig' hc
+          rw [← hpub]
+          exact Sign.certVerify_verifies _ th salt sc' sig' hc
         · cases h
+
+/-- The review's counterexample: an RSA key with private exponent 1 used to "match" its public
+key `(3233, 17)`. It is rejected now (`17 · 1 ≢ 1 mod lcm(60, 52)`). -/
+theorem matches_rejects_bad_exponent :
+    (Sign.PrivKey.rsa 3233 17 1 61 53).matches (.rsa ⟨3233, 17⟩) = false := by
+  decide +kernel
+
+/-- A modulus that is not `p · q` is rejected. -/
+theorem matches_rejects_bad_primes :
+    (Sign.PrivKey.rsa 3233 17 2753 61 59).matches (.rsa ⟨3233, 17⟩) = false := by
+  decide +kernel
+
+/-- An EC key whose stored public point is not `d · G` is rejected, even when that point is the
+certificate's: the RFC 6979 key with the public point of the scalar 1 (the base point). -/
+theorem matches_rejects_wrong_point :
+    (Sign.PrivKey.ec rfc6979Key (EC.P256.encodePoint EC.P256.gx EC.P256.gy)).matches
+      (.ec X509.OID_P256 (EC.P256.encodePoint EC.P256.gx EC.P256.gy)) = false := by
+  decide +kernel
+
+/-- An EC scalar `≥ n` is rejected. -/
+theorem matches_rejects_big_scalar :
+    (Sign.PrivKey.ec EC.P256.n (EC.P256.encodePoint EC.P256.gx EC.P256.gy)).matches
+      (.ec X509.OID_P256 (EC.P256.encodePoint EC.P256.gx EC.P256.gy)) = false := by
+  decide +kernel
 
 end LeanTLS.Spec
