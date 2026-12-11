@@ -106,7 +106,7 @@ def readClientHello (ms : Nat) (allowCCS : Bool) :
       match rounds with
       | 0 => pure (.error (some 50, "ClientHello too large"))
       | r + 1 => do
-        match ← readRecord ms recvFuel with
+        match ← readRecord ms none recvFuel with
         | .tooLong a => pure (.error (some a, "record too long"))
         | .record 22 _ b =>
           match checkPlainFragment 22 b with
@@ -148,7 +148,7 @@ def finishedLoop (clientHs transcript : ByteArray) (earlyOffered : Bool) (ms : N
       | some a => pure (some (some a, s!"client Finished rejected (alert {a})"))
       | none => pure none
     | none => do
-      match ← readRecord ms recvFuel with
+      match ← readRecord ms none recvFuel with
       | .tooLong a => pure (some (some a, "record too long"))
       | .record 20 _ b =>
         match checkHsCCS (cbuf.size != 0) b with
@@ -182,17 +182,17 @@ def serverFinish (ident : Identity) (ms : Nat) (ch : ClientHello) (pre : ByteArr
   match serverFlight secrets (pre ++ sh) ident.chain ident.key alpn salt with
   | none => sFail (some 80) "signing failed"
   | some (flight, transcript) =>
-    match plainRecord 22 0x0303 sh, Dir.sendStep 22 flight (Dir.ofSecret secrets.serverHs) with
-    | some rec, (some sealed, d') => do
+    match Dir.sendStep 22 flight (Dir.ofSecret secrets.serverHs) with
+    | (some sealed, d') => do
       modifySt fun s => { s with wr := some d', rd := Dir.ofSecret secrets.clientHs }
-      emit (rec ++ (if ccsSent then .empty else ccsRecord) ++ sealed)
+      emit (plainRecords 22 0x0303 sh ++ (if ccsSent then .empty else ccsRecord) ++ sealed)
       match ← finishedLoop secrets.clientHs transcript (ch.extTypes.contains 42) ms 256 .empty 0 with
       | some (a, msg) => sFail a msg
       | none => do
         modifySt fun s => { s with rd := Dir.ofSecret (appSecrets secrets.master transcript).1,
                                    wr := some (Dir.ofSecret (appSecrets secrets.master transcript).2) }
         pure (.tls ch.serverName alpn)
-    | _, _ => sFail (some 80) "sealing failed"
+    | (none, _) => sFail (some 80) "sealing failed"
 
 /-- The ephemeral key exchange for the negotiated group (32 fresh private random bytes,
 `keyShare`), then `serverFinish`. -/
@@ -207,19 +207,16 @@ def serverKeys (ident : Identity) (ms : Nat) (ch : ClientHello) (pre : ByteArray
 compatibility CCS (Appendix D.4), read the second ClientHello and decide with `serverChoice2`;
 §4.4.1: ClientHello1 is replaced by its message_hash in the transcript. -/
 def serverRetry (ident : Identity) (ms : Nat) (chBody1 : ByteArray) (ch1 : ClientHello) (g : Nat) :
-    Prog AcceptResult :=
-  match plainRecord 22 0x0303 (helloRetryRequest ch1.sessionId g) with
-  | none => sFail (some 80) "HelloRetryRequest too long"
-  | some rec => do
-    emit (rec ++ ccsRecord)
-    match ← readFirstHello ms true with
-    | .error (a, msg) => sFail a msg
-    | .ok (chBody2, ch2) =>
-      match serverChoice2 ch2 g ident.key.scheme with
-      | .accept group peer _ alpn =>
-        serverKeys ident ms ch2 (messageHash (hsMsg 1 chBody1) ++ helloRetryRequest ch1.sessionId g ++ hsMsg 1 chBody2) true group peer alpn
-      | .alert code => sFail (some code) s!"second ClientHello refused (alert {code})"
-      | .retry _ => sFail (some 47) "second ClientHello refused"
+    Prog AcceptResult := do
+  emit (plainRecords 22 0x0303 (helloRetryRequest ch1.sessionId g) ++ ccsRecord)
+  match ← readFirstHello ms true with
+  | .error (a, msg) => sFail a msg
+  | .ok (chBody2, ch2) =>
+    match serverChoice2 ch2 g ident.key.scheme with
+    | .accept group peer _ alpn =>
+      serverKeys ident ms ch2 (messageHash (hsMsg 1 chBody1) ++ helloRetryRequest ch1.sessionId g ++ hsMsg 1 chBody2) true group peer alpn
+    | .alert code => sFail (some code) s!"second ClientHello refused (alert {code})"
+    | .retry _ => sFail (some 47) "second ClientHello refused"
 
 /-- **The server handshake.** A fresh state; the first bytes decide TLS (a handshake record,
 0x16) or not; then the ClientHello, the identity for its SNI name (`pick`), the negotiation
@@ -268,7 +265,7 @@ def transportEffects (t : Transport) (st : IO.Ref St) : Effects Async where
   trySend b := try t.send b catch _ => pure ()
   recv := t.recv
   random n := IO.getRandomBytes n.toUSize
-  now := unixNow
+  now := unixMs
   get := st.get
   set := st.set
   fail msg := throw <| IO.userError msg
@@ -299,7 +296,7 @@ close_notify, a too-long record (refused from its header alone), or any other fa
 error it detected itself it first sends the alert, sealed. After a throw, `write` and `close` send
 nothing more. -/
 def read (c : Conn) (ms : Nat) : Async (Option (Option ByteArray)) := do
-  match ← (readOp false ms).interp c.effects with
+  match ← (readOp false ms none).interp c.effects with
   | .data d => return some (some d)
   | .eod => return some none
   | .timeout => return none
