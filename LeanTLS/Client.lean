@@ -883,6 +883,15 @@ def clientHello1 (host : String) (roots : List X509.Cert) (insecure : Bool) (ms 
     clientRetry host roots insecure ms dl random sid (clientHello random sid (GROUP_X25519, share.1) host)
       share sh1 body1 g cookie
 
+/-- The handshake after its start time is known (deadline `dl`): client random, session id and
+the X25519 private key are 32 fresh random bytes each, then `clientHello1`. -/
+def clientStart (host : String) (roots : List X509.Cert) (insecure : Bool) (ms : Nat) (dl : Int) :
+    Prog ClientInfo := do
+  let random ← draw 32
+  let sid ← draw 32
+  let priv ← draw 32
+  clientHello1 host roots insecure ms dl random sid (keyShare GROUP_X25519 priv)
+
 /-- **The client handshake.** A fresh state (nothing is carried over from another connection);
 client random, session id and the X25519 private key are 32 fresh random bytes each; then
 `clientHello1`. The server's chain is checked by `X509.validate roots · host now` unless
@@ -893,10 +902,7 @@ def clientConnect (host : String) (roots : List X509.Cert) (insecure : Bool) (ms
     Prog ClientInfo := do
   setSt {}
   let t0 ← clock
-  let random ← draw 32
-  let sid ← draw 32
-  let priv ← draw 32
-  clientHello1 host roots insecure ms (t0 + total) random sid (keyShare GROUP_X25519 priv)
+  clientStart host roots insecure ms (t0 + total)
 
 /-! ## IO shell
 

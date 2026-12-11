@@ -27,4 +27,5 @@ import LeanTLS.Spec.Server
 import LeanTLS.Spec.X509Props
 import LeanTLS.Spec.KeysProps
 import LeanTLS.Spec.IOModel
+import LeanTLS.Spec.IOPaths
 import LeanTLS.Requirements
