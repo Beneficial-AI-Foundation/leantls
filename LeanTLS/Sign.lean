@@ -1,4 +1,5 @@
 import LeanTLS.X509
+import LeanTLS.Der.PrivKey
 import LeanTLS.HKDF
 /-!
 # Signing: ECDSA P-256 (RFC 6979 nonces), RSA-PSS, and private keys from PEM
@@ -397,72 +398,78 @@ theorem matches_sound (k : PrivKey) (pub : X509.PubKey) (h : k.matches pub = tru
   rw [← hp]
   exact certVerify_verifies k _ _ sc sig hs
 
-/-- All `-----BEGIN <label>-----` blocks of a PEM file, base64-decoded. -/
+/-- All `-----BEGIN <label>-----` blocks of a PEM file, base64-decoded, in file order; `[]` if
+the file is not valid strict PEM (`Pem.parse`, RFC 7468). -/
 def pemBlocks (label pem : String) : List ByteArray :=
-  ((pem.splitOn s!"-----BEGIN {label}-----").drop 1).filterMap fun blk =>
-    match blk.splitOn s!"-----END {label}-----" with
-    | body :: _ => some (X509.base64Decode body.toUTF8)
-    | [] => none
+  (Pem.blocksWith label pem).getD []
 
-def childAt (b : ByteArray) (t : TLV) (i : Nat) : Except String TLV :=
-  match (children b t)[i]? with
-  | some c => .ok c
-  | none => .error "malformed private key"
+/-- A key from the octets of a PKCS#1 `RSAPrivateKey` (RFC 8017 A.1.2), read with the proved DER
+decoder (`Der.decRsaPriv`, exactly one DER value). The CRT values are not used. -/
+def rsaKeyOfDer (s : List Nat) : Except String PrivKey :=
+  match Der.parseWith Der.decRsaPriv s with
+  | none => .error "malformed RSA private key (PKCS#1 RSAPrivateKey, RFC 8017 A.1.2, two-prime)"
+  | some v =>
+    let k : PrivKey := .rsa v.n v.e v.d v.p v.q
+    if k.consistent then .ok k
+    else .error "inconsistent RSA private key (n ≠ p·q or e·d ≢ 1 mod λ(n))"
 
-/-- PKCS#1 `RSAPrivateKey` (version, n, e, d, p, q, …). The CRT values are not used. -/
-def parseRsa (b : ByteArray) : Except String PrivKey := do
-  let some t := tlv b 0 | throw "malformed RSA private key"
-  let n ← childAt b t 1
-  let e ← childAt b t 2
-  let d ← childAt b t 3
-  let p ← childAt b t 4
-  let q ← childAt b t 5
-  let k : PrivKey := .rsa (natOf b n) (natOf b e) (natOf b d) (natOf b p) (natOf b q)
-  unless k.consistent do throw "inconsistent RSA private key (n ≠ p·q or e·d ≢ 1 mod λ(n))"
-  pure k
+/-- A key from the octets of a SEC 1 `ECPrivateKey` (RFC 5915 §3), read with the proved DER
+decoder (`Der.decEcPriv`). The private key is the 32-octet big-endian scalar `d` (P-256); the
+curve, if given, must be P-256; the public point is computed as `d · G` and, if the key embeds
+one, it must be the same (`04 ‖ X ‖ Y`, no unused bits). -/
+def ecKeyOfDer (s : List Nat) : Except String PrivKey :=
+  match Der.parseWith Der.decEcPriv s with
+  | none => .error "malformed EC private key (SEC 1 ECPrivateKey, RFC 5915 §3)"
+  | some v =>
+    if v.curve ≠ none ∧ v.curve ≠ some Der.oidP256 then
+      .error "only P-256 (prime256v1) EC keys are supported"
+    else if v.key.length ≠ 32 then .error "EC private key: privateKey must be 32 octets (P-256)"
+    else
+      let d := Der.valB 256 v.key
+      match ecPub d with
+      | none => .error "EC private key out of range"
+      | some q =>
+        if (PrivKey.ec d q).consistent = false then .error "EC private key out of range"
+        else if v.pub ≠ none ∧ v.pub ≠ some ⟨0, Der.octets q⟩ then
+          .error "EC private key: embedded public key does not match the private scalar"
+        else .ok (.ec d q)
 
-/-- SEC1 `ECPrivateKey` (version 1, private key OCTET STRING, [0] curve, [1] public key). The
-public point is computed from the scalar; if the key embeds one, it must be the same. -/
-def parseSec1 (b : ByteArray) : Except String PrivKey := do
-  let some t := tlv b 0 | throw "malformed EC private key"
-  let d ← childAt b t 1
-  let d := decodeBE (content b d)
-  unless 1 ≤ d && d < EC.P256.n do throw "EC private key out of range"
-  let some q := ecPub d | throw "EC private key out of range"
-  for c in children b t do
-    if c.tag == 0xa0 then
-      if let some oid := tlv b c.start then
-        unless oidString b oid == X509.OID_P256 do
-          throw "only P-256 (prime256v1) EC keys are supported"
-    if c.tag == 0xa1 then
-      if let some bs := tlv b c.start then
-        unless content b bs == u8 0 ++ q do
-          throw "EC private key: embedded public key does not match the private scalar"
-  pure (.ec d q)
+/-- PKCS#1 `RSAPrivateKey` (`RSA PRIVATE KEY`). -/
+def parseRsa (b : ByteArray) : Except String PrivKey := rsaKeyOfDer (Der.octets b)
 
-/-- PKCS#8 `PrivateKeyInfo` wrapping an RSA or EC key. -/
-def parsePkcs8 (b : ByteArray) : Except String PrivKey := do
-  let some t := tlv b 0 | throw "malformed PKCS#8 private key"
-  let alg ← childAt b t 1
-  let key ← childAt b t 2
-  let oid ← childAt b alg 0
-  let inner := content b key
-  let a := oidString b oid
-  if a == X509.OID_RSA then parseRsa inner
-  else if a == X509.OID_EC then
-    let some p := (children b alg)[1]? | throw "EC key without curve parameters"
-    unless oidString b p == X509.OID_P256 do throw "only P-256 (prime256v1) EC keys are supported"
-    parseSec1 inner
-  else throw s!"unsupported private key algorithm {a}"
+/-- SEC 1 `ECPrivateKey` (`EC PRIVATE KEY`). -/
+def parseSec1 (b : ByteArray) : Except String PrivKey := ecKeyOfDer (Der.octets b)
 
-/-- Load a private key from PEM: `PRIVATE KEY` (PKCS#8), `EC PRIVATE KEY` (SEC1) or
-`RSA PRIVATE KEY` (PKCS#1). Encrypted keys are not supported. -/
+/-- PKCS#8 `PrivateKeyInfo` (RFC 5208 / RFC 5958, `PRIVATE KEY`) wrapping an RSA key
+(`rsaEncryption`, NULL parameters) or a P-256 key (`id-ecPublicKey`, `secp256r1`). -/
+def parsePkcs8 (b : ByteArray) : Except String PrivKey :=
+  match Der.parseWith Der.decPkcs8 (Der.octets b) with
+  | none => .error "malformed PKCS#8 private key (RFC 5208 / RFC 5958; attributes and publicKey are not supported)"
+  | some v =>
+    if Der.isRsaAlg v.alg then rsaKeyOfDer v.key
+    else if Der.isEcP256Alg v.alg then ecKeyOfDer v.key
+    else if v.alg.oid = Der.oidEcPublicKey then .error "only P-256 (prime256v1) EC keys are supported"
+    else .error "unsupported private key algorithm"
+
+/-- The key in a PEM block, by label; `none` for a block that is not a private key. -/
+def keyOfBlock (lab : List UInt8) (der : ByteArray) : Option (Except String PrivKey) :=
+  if lab = "PRIVATE KEY".toUTF8.toList then some (parsePkcs8 der)
+  else if lab = "EC PRIVATE KEY".toUTF8.toList then some (parseSec1 der)
+  else if lab = "RSA PRIVATE KEY".toUTF8.toList then some (parseRsa der)
+  else none
+
+/-- Load a private key from PEM: `PRIVATE KEY` (PKCS#8), `EC PRIVATE KEY` (SEC 1) or
+`RSA PRIVATE KEY` (PKCS#1). The file must be valid strict PEM (`Pem.parse`) and hold exactly one
+private-key block (other blocks, e.g. certificates, are ignored). Encrypted keys are not
+supported. -/
 def parsePrivateKeyPem (pem : String) : Except String PrivKey :=
   if pem.contains "ENCRYPTED" then .error "encrypted private keys are not supported"
-  else match pemBlocks "PRIVATE KEY" pem, pemBlocks "EC PRIVATE KEY" pem, pemBlocks "RSA PRIVATE KEY" pem with
-    | b :: _, _, _ => parsePkcs8 b
-    | [], b :: _, _ => parseSec1 b
-    | [], [], b :: _ => parseRsa b
-    | [], [], [] => .error "no private key found in PEM"
+  else match Pem.parse pem.toUTF8.toList with
+    | none => .error "malformed PEM (RFC 7468)"
+    | some bs =>
+      match bs.filterMap (fun p => keyOfBlock p.1 ⟨p.2.toArray⟩) with
+      | [r] => r
+      | [] => .error "no private key found in PEM"
+      | _ => .error "more than one private key in PEM"
 
 end LeanTLS.Sign

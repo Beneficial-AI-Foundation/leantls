@@ -33,4 +33,7 @@ import LeanTLS.ECP521
 import LeanTLS.Curve.Curves
 import LeanTLS.Spec.SHA2Props
 import LeanTLS.Spec.RSAProps
+import LeanTLS.Spec.PemProps
+import LeanTLS.Der.PrivKeyProps
+import LeanTLS.Spec.PrivKeyProps
 import LeanTLS.Requirements
