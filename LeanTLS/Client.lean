@@ -1,5 +1,6 @@
 import Std.Async
 import LeanTLS.Messages
+import LeanTLS.ExtBlock
 import LeanTLS.KeySchedule
 import LeanTLS.X25519
 import LeanTLS.X509
@@ -15,6 +16,8 @@ and `LeanTLS/Requirements.lean` states RFC 8446 requirements as theorems about t
 * `helloStep` — what to do with a ServerHello or HelloRetryRequest (§4.1.3, §4.1.4, §4.2);
 * `flightStep` — the state machine for the server's encrypted flight, including the
   EncryptedExtensions, Certificate, CertificateVerify and Finished checks (§4.3, §4.4, App. A);
+  `authStep` adds the CertificateRequest, and `clientFinalFlight` is what the client sends back
+  (an empty Certificate when asked for one, then Finished; §4.3.2, §4.4.2);
 * `readStep`, `postHandshake` — records and messages after the handshake (§4.6, §5, §6);
 * `readOutcome` — what `Conn.read` does with each record: return data, return end-of-data (only
   for close_notify), or fail, sending which alert (§6, §6.1);
@@ -112,7 +115,8 @@ def alertName : Nat → String
   | 22 => "record_overflow" | 40 => "handshake_failure" | 42 => "bad_certificate" | 47 => "illegal_parameter"
   | 48 => "unknown_ca" | 50 => "decode_error" | 51 => "decrypt_error" | 70 => "protocol_version"
   | 71 => "insufficient_security" | 80 => "internal_error" | 109 => "missing_extension"
-  | 110 => "unsupported_extension" | 112 => "unrecognized_name" | 120 => "no_application_protocol"
+  | 110 => "unsupported_extension" | 112 => "unrecognized_name" | 116 => "certificate_required"
+  | 120 => "no_application_protocol"
   | n => s!"alert {n}"
 
 /-- The error `Conn.read` throws when the transport ends without close_notify (RFC 8446 §6.1):
@@ -153,8 +157,9 @@ def downgradeTLS12 : ByteArray := ofHex "444f574e47524401"
 def downgradeTLS11 : ByteArray := ofHex "444f574e47524400"
 
 /-- Extensions in our ClientHello: server_name, supported_groups, signature_algorithms, ALPN,
-    supported_versions, psk_key_exchange_modes, key_share (and a cookie only to echo one). -/
-def offeredExts : List Nat := [0, 10, 13, 16, 43, 45, 51]
+    supported_versions, psk_key_exchange_modes, signature_algorithms_cert, key_share (and a
+    cookie only to echo one). -/
+def offeredExts : List Nat := [0, 10, 13, 16, 43, 45, 50, 51]
 
 /-- §4.2 extension rules for a received extension block: no type twice (`illegal_parameter`);
     every type must be allowed in this message; a type we never offered is
@@ -229,8 +234,8 @@ inductive CState where
   deriving DecidableEq, Repr, Inhabited
 
 /-- Appendix A.1 transitions: EncryptedExtensions (8), Certificate (11), CertificateVerify (15),
-    Finished (20), in that order; anything else is `unexpected_message`. (A CertificateRequest is
-    not accepted: client certificates are not supported.) -/
+    Finished (20), in that order; anything else is `unexpected_message`. (A CertificateRequest
+    after EncryptedExtensions is handled by `authStep`, which wraps this.) -/
 def clientStep (st : CState) (ty : Nat) : Option CState :=
   match st with
   | .waitEE => if ty = 8 then some .waitCertCR else none
@@ -333,6 +338,64 @@ def flightRun (serverHs : ByteArray) (validate : Option (List ByteArray → Exce
     match flightStep serverHs validate f ty body with
     | .error e => .error e
     | .ok f' => flightRun serverHs validate f' ms
+
+/-! ## Pure core: CertificateRequest and the client's last flight (RFC 8446 §4.3.2, §4.4.2) -/
+
+/-- The server's flight with the CertificateRequest the client received, if any. -/
+structure AuthFlight where
+  f : Flight
+  /-- `certificate_request_context` of the CertificateRequest received (`none`: no request). -/
+  certReq : Option ByteArray := none
+
+/-- One message of the server's flight, with CertificateRequest (Appendix A.1: in WAIT_CERT_CR a
+CertificateRequest moves to WAIT_CERT, where only Certificate may follow). A CertificateRequest
+right after EncryptedExtensions, the first one, is checked (`checkCertificateRequest`, its alert
+on failure) and added to the transcript; every other message is `flightStep`'s (so a second
+CertificateRequest, or one in any other state, is `unexpected_message`). `connect` calls this on
+every message of the flight. -/
+def authStep (serverHs : ByteArray) (validate : Option (List ByteArray → Except String X509.Cert))
+    (a : AuthFlight) (ty : Nat) (body : ByteArray) : Except (Nat × String) AuthFlight :=
+  if ty = 13 ∧ a.f.st = .waitCertCR ∧ a.certReq.isNone then
+    match checkCertificateRequest body with
+    | .error al => .error (al, "bad CertificateRequest")
+    | .ok ctx => .ok { f := { a.f with transcript := a.f.transcript ++ hsMsg 13 body },
+                       certReq := some ctx }
+  else
+    match flightStep serverHs validate a.f ty body with
+    | .ok f' => .ok { a with f := f' }
+    | .error e => .error e
+
+/-- `authStep` over a list of messages (the flight loop in `connect`). -/
+def authRun (serverHs : ByteArray) (validate : Option (List ByteArray → Except String X509.Cert))
+    (a : AuthFlight) : List (Nat × ByteArray) → Except (Nat × String) AuthFlight
+  | [] => .ok a
+  | (ty, body) :: ms =>
+    match authStep serverHs validate a ty body with
+    | .error e => .error e
+    | .ok a' => authRun serverHs validate a' ms
+
+/-- A Certificate message with this `certificate_request_context` and an empty
+`certificate_list` (§4.4.2): `vec8 ctx ‖ 00 00 00`. -/
+def emptyCertificate (ctx : ByteArray) : ByteArray := hsMsg 11 (vec8 ctx ++ be24 0)
+
+/-- The handshake messages the client sends after the server Finished (§4.4.2, §4.4.4): when
+the server sent a CertificateRequest, a Certificate echoing its context with no certificates
+(LeanTLS has no client certificate) and then Finished over the transcript including that
+Certificate; otherwise Finished only. `connect` seals these under the client handshake key. -/
+def clientFinalFlight (clientHs : ByteArray) (a : AuthFlight) : ByteArray :=
+  let cert := match a.certReq with
+    | some ctx => emptyCertificate ctx
+    | none => ByteArray.empty
+  cert ++ hsMsg 20 (finishedVerify clientHs (a.f.transcript ++ cert))
+
+/-- The middlebox-compatibility change_cipher_spec record (Appendix D.4): type 20, version
+0x0303, one byte 0x01. Both sides send exactly this. -/
+def compatCCS : ByteArray := ofHex "140303000101"
+
+/-- The plaintext record carrying a ClientHello: version 0x0301 for the initial one, 0x0303 for
+the one after a HelloRetryRequest (§5.1, Appendix D). -/
+def chRecord (initial : Bool) (ch : ByteArray) : ByteArray :=
+  u8 22 ++ be16 (if initial then 0x0301 else 0x0303) ++ be16 ch.size ++ ch
 
 /-- §5, §5.1: during the handshake an unprotected change_cipher_spec record is dropped only when
     it is the single byte 0x01 and no handshake message is partly received (handshake messages
@@ -555,8 +618,10 @@ def mkShare (group : Nat) : IO (Nat × ByteArray × (ByteArray → Option ByteAr
 /-- Open a TLS 1.3 connection to `host:port`.
     The server must present a certificate chain that `X509.validate` accepts against `trust`
     (system roots by default) and a valid CertificateVerify signature, unless `insecure`.
-    Protocol decisions: `helloStep` on each ServerHello, `flightStep` on each message of the
-    encrypted flight, `Dir.open` on each protected record, `Dir.seal` for our Finished. -/
+    Protocol decisions: `helloStep` on each ServerHello, `authStep` (`flightStep` plus the
+    CertificateRequest) on each message of the
+    encrypted flight, `Dir.open` on each protected record, `clientFinalFlight` sealed with
+    `Dir.sealAll` for our last flight. -/
 def connect (host : String) (port : UInt16 := 443) (trust : Option TrustStore := none)
     (insecure : Bool := false) : IO Conn := do
   let store ← if insecure then pure { roots := [] } else match trust with
@@ -569,7 +634,7 @@ def connect (host : String) (port : UInt16 := 443) (trust : Option TrustStore :=
   -- ClientHello 1 (X25519 share; P-256 also advertised)
   let mut (group, pub, sharedOf) ← mkShare GROUP_X25519
   let mut ch := clientHello random sid (group, pub) host
-  sendRaw sock (u8 22 ++ be16 0x0301 ++ be16 ch.size ++ ch)
+  sendRaw sock (chRecord true ch)
   let mut transcript := ch
   let mut sentCCS := false
   let (sh1, body1) ← readServerHello sock rbuf
@@ -585,9 +650,9 @@ def connect (host : String) (port : UInt16 := 443) (trust : Option TrustStore :=
       group := g'; pub := p; sharedOf := f
     transcript := messageHash ch ++ hsMsg 2 body1
     ch := clientHello random sid (group, pub) host cookie
-    sendRaw sock (ofHex "140303000101")   -- middlebox-compat CCS (Appendix D.4)
+    sendRaw sock compatCCS   -- middlebox-compat CCS (Appendix D.4)
     sentCCS := true
-    sendRaw sock (u8 22 ++ be16 0x0303 ++ be16 ch.size ++ ch)
+    sendRaw sock (chRecord false ch)
     transcript := transcript ++ ch
     let (sh2, body2) ← readServerHello sock rbuf
     match helloStep sid group (some sh1) sh2 with
@@ -605,17 +670,14 @@ def connect (host : String) (port : UInt16 := 443) (trust : Option TrustStore :=
   -- Encrypted server flight: EncryptedExtensions, Certificate, CertificateVerify, Finished
   let mut rd := Dir.ofSecret secrets.serverHs
   let mut buf := ByteArray.empty
-  let mut f : Flight := { transcript }
-  while f.st != .connected do
+  let mut af : AuthFlight := { f := { transcript } }
+  while af.f.st != .connected do
     match parseHs buf with
     | some (ty, body, rest) =>
       buf := rest
-      match flightStep secrets.serverHs validate f ty body with
-      | .ok f' => f := f'
-      | .error (a, msg) =>
-        let hint := if ty == 13 then " (CertificateRequest: client certificates are not supported)"
-          else ""
-        abortWith sock hsWr a s!"{msg}{hint}"
+      match authStep secrets.serverHs validate af ty body with
+      | .ok a' => af := a'
+      | .error (a, msg) => abortWith sock hsWr a msg
     | none =>
       match ← readRecord sock rbuf with
       | .error a => abortWith sock hsWr a "record too long"
@@ -636,10 +698,11 @@ def connect (host : String) (port : UInt16 := 443) (trust : Option TrustStore :=
   -- §5.1: the Finished precedes a key change, so it must end its record
   if buf.size != 0 then
     abortWith sock hsWr 10 "data after the server Finished in the same record (RFC 8446 §5.1)"
-  -- Client: middlebox-compat CCS (unless already sent), then Finished
-  unless sentCCS do sendRaw sock (ofHex "140303000101")
-  let cfin := hsMsg 20 (finishedVerify secrets.clientHs f.transcript)
-  let some (cfinRec, _) := (Dir.ofSecret secrets.clientHs).seal 22 cfin
+  let f := af.f
+  -- Client: middlebox-compat CCS (unless already sent), then [empty Certificate,] Finished
+  unless sentCCS do sendRaw sock compatCCS
+  let some (cfinRec, _) :=
+      (Dir.ofSecret secrets.clientHs).sealAll 22 (clientFinalFlight secrets.clientHs af)
     | abortWith sock hsWr 80 "sealing the Finished failed"
   sendRaw sock cfinRec
   let (cAp, sAp) := appSecrets secrets.master f.transcript

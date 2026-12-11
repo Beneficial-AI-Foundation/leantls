@@ -1451,7 +1451,7 @@ be used"; "Implementations MUST NOT send a ClientHello.legacy_version ... set to
 Proved: `clientHelloBody` (the only ClientHello `connect` sends) is legacy_version 0x0303, the
 random, the session id, the single suite TLS_CHACHA20_POLY1305_SHA256, compression methods
 `[0]`, and extensions server_name (only for a DNS name, `serverNameExt`, T22b),
-supported_groups = [X25519, P-256], signature_algorithms,
+supported_groups = [X25519, P-256], signature_algorithms, signature_algorithms_cert (T44),
 ALPN, supported_versions = [0x0304], psk_key_exchange_modes, one key_share entry, and the cookie
 only when echoing one; the offered signature schemes contain no MD5/SHA-1/SHA-224 hash
 (code points with hash byte ≥ 4) and no DSA (signature byte 2), and the legacy RSASSA-PKCS1-v1_5
@@ -1466,6 +1466,7 @@ theorem T22_client_hello (r sid : ByteArray) (g : Nat) (pub : ByteArray) (host :
         serverNameExt host,
         ext 10 (vec16 (be16 GROUP_X25519 ++ be16 GROUP_SECP256R1)),
         ext 13 (vec16 (concatAll (sigAlgs.map be16))),
+        ext 50 (vec16 (concatAll (sigAlgsCert.map be16))),
         ext 16 (vec16 (vec8 (ofString "http/1.1"))),
         ext 43 (vec8 (be16 0x0304)),
         ext 45 (vec8 (u8 1)),

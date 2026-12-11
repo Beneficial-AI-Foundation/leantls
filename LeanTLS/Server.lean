@@ -1,6 +1,7 @@
 import Std.Async
 import LeanTLS.Client
 import LeanTLS.ServerMessages
+import LeanTLS.ServerIdentity
 /-!
 # TLS 1.3 server connection (IO)
 
@@ -16,6 +17,11 @@ checked. Then application data in both directions, KeyUpdate, close_notify. Aler
 only before the ServerHello is sent; after it, sealed under the server's handshake key, and after
 the handshake under its application key (`alertRecord`, T7). Unsupported: resumption, 0-RTT
 (offered early data is skipped, §4.2.10), client certificates (the server never asks for them).
+
+Certificates: `acceptWith` takes every identity the application offers for the SNI name and
+chooses one with `serverDecide` (`selectIdentity`: key scheme and keyUsage, chain signature
+algorithms against signature_algorithms_cert / signature_algorithms, SHA-1 only as a last
+resort the client permits; §4.2.3, §4.4.2.2). `accept` is `acceptWith` with one identity.
 -/
 namespace LeanTLS.Server
 open Std.Async TLS13 Record
@@ -65,6 +71,22 @@ inductive Accepted where
   | failed (reason : String)
 
 def record (ty : Nat) (body : ByteArray) : ByteArray := u8 ty ++ be16 0x0303 ++ be16 body.size ++ body
+
+/-- The first byte the client sent starts a TLS handshake record (content type 22). Anything
+else, an SSL 2.0 CLIENT-HELLO included (its first byte has the high bit set), is not TLS
+(Appendix D.5) and `acceptWith` returns it as `.plain`. -/
+def isHandshakeStart (first : ByteArray) : Bool := byteAt first 0 == 22
+
+/-- What the server sends when it answers with a HelloRetryRequest: the HelloRetryRequest
+record, then the compatibility change_cipher_spec (Appendix D.4: after its first handshake
+message). -/
+def hrrSend (hrr : ByteArray) : ByteArray := record 22 hrr ++ compatCCS
+
+/-- What the server sends after deciding to accept: the ServerHello record, the compatibility
+change_cipher_spec unless it already followed a HelloRetryRequest (Appendix D.4), then the
+protected flight. -/
+def shSend (ccsSent : Bool) (sh sealed : ByteArray) : ByteArray :=
+  record 22 sh ++ (if ccsSent then ByteArray.empty else compatCCS) ++ sealed
 
 /-- Send alert `a` under `prot` (`alertRecord`: plaintext only when `prot = none`, i.e. before the
     ServerHello was sent), best effort. -/
@@ -142,16 +164,17 @@ partial def readClientHello (t : Transport) (rbuf : IO.Ref ByteArray) (ms : Nat)
     | .ok (some (ty, _, _)) => return .error (some 10, s!"record type {ty} before the ClientHello")
     | .ok none => return .error (none, "connection closed before ClientHello")
 
-/-- Run the server handshake. `pick` chooses the identity for the SNI name (or the default).
-`ms` is the timeout for each read. -/
-def accept (t : Transport) (pick : Option String → Option Identity) (ms : Nat) : Async Accepted := do
+/-- Run the server handshake. `pickAll` lists the identities for the SNI name (or the default);
+`serverDecide` chooses among them. `ms` is the timeout for each read. -/
+def acceptWith (t : Transport) (pickAll : Option String → List Identity) (ms : Nat) :
+    Async Accepted := do
   let rbuf ← IO.mkRef ByteArray.empty
   -- First bytes: a TLS handshake record starts with 0x16.
   let first ← match ← t.recv ms with
     | some (some d) => pure d
     | _ => return .failed "no data"
   if first.size == 0 then return .failed "no data"
-  if byteAt first 0 != 22 then return .plain first
+  if !isHandshakeStart first then return .plain first
   rbuf.set first
   -- Before the ServerHello the server has no keys: its alerts are plaintext (`prot = none`).
   let failPlain (a : Option Nat) (msg : String) : Async Accepted := do
@@ -166,16 +189,20 @@ def accept (t : Transport) (pick : Option String → Option Identity) (ms : Nat)
   let ch1 ← match Parser.run parseClientHello chBody1 with
     | .ok ch => pure ch
     | .error e => return ← failPlain (some 50) s!"bad ClientHello: {e}"
-  let some ident := pick ch1.serverName | return ← failPlain (some 112) "no certificate for this name"
-  let scheme := ident.key.scheme
-  -- Negotiate, with at most one HelloRetryRequest (§4.1.1, §4.1.4)
-  let (ch, pre, ccsSent, group, peer, alpn) ← match serverChoice ch1 scheme with
-    | .alert code => return ← failPlain (some code) s!"negotiation failed (alert {code})"
-    | .accept group peer _ alpn => pure (ch1, hsMsg 1 chBody1, false, group, peer, alpn)
-    | .retry g =>
+  let idents := pickAll ch1.serverName
+  if idents.isEmpty then return ← failPlain (some 112) "no certificate for this name"
+  -- §4.2.3, §4.4.2.2: the identities that could be used, with what the choice needs to know
+  let cands := idents.filterMap fun i => (idInfoOf i.key.scheme i.chain).map (i, ·)
+  -- Choose the identity and negotiate, with at most one HelloRetryRequest (§4.1.1, §4.1.4)
+  let (ident, ch, pre, ccsSent, group, peer, alpn) ← match serverDecide ch1 cands with
+    | (_, .alert code) => return ← failPlain (some code) s!"negotiation failed (alert {code})"
+    | (none, _) => return ← failPlain (some 80) "no identity chosen"
+    | (some (ident, _), .accept group peer _ alpn) =>
+      pure (ident, ch1, hsMsg 1 chBody1, false, group, peer, alpn)
+    | (some (ident, _), .retry g) =>
       let hrr := helloRetryRequest ch1.sessionId g
       -- the compatibility CCS follows the server's first handshake message (Appendix D.4)
-      t.send (record 22 hrr ++ ofHex "140303000101")
+      t.send (hrrSend hrr)
       let (ty2, chBody2, rest2) ← match ← readClientHello t rbuf ms true .empty 64 with
         | .ok m => pure m
         | .error (a, msg) => return ← failPlain a msg
@@ -184,10 +211,13 @@ def accept (t : Transport) (pick : Option String → Option Identity) (ms : Nat)
       let ch2 ← match Parser.run parseClientHello chBody2 with
         | .ok ch => pure ch
         | .error e => return ← failPlain (some 50) s!"bad second ClientHello: {e}"
-      match serverChoice2 ch2 g scheme with
+      if let some a := checkSecondHello ch1 ch2 then
+        return ← failPlain (some a) "second ClientHello changed server_name or signature algorithms"
+      match serverChoice2 ch2 g ident.key.scheme with
       | .accept group peer _ alpn =>
         -- §4.4.1: ClientHello1 is replaced by its message_hash in the transcript
-        pure (ch2, messageHash (hsMsg 1 chBody1) ++ hrr ++ hsMsg 1 chBody2, true, group, peer, alpn)
+        pure (ident, ch2, messageHash (hsMsg 1 chBody1) ++ hrr ++ hsMsg 1 chBody2, true, group,
+          peer, alpn)
       | .alert code => return ← failPlain (some code) s!"second ClientHello refused (alert {code})"
       | .retry _ => return ← failPlain (some 47) "second ClientHello refused"
   -- Ephemeral key exchange
@@ -208,7 +238,7 @@ def accept (t : Transport) (pick : Option String → Option Identity) (ms : Nat)
     | return ← failPlain (some 80) "signing failed"
   let some (sealed, sHs) := (Dir.ofSecret secrets.serverHs).sealAll 22 flight
     | return ← failPlain (some 80) "sealing failed"
-  t.send (record 22 sh ++ (if ccsSent then ByteArray.empty else ofHex "140303000101") ++ sealed)
+  t.send (shSend ccsSent sh sealed)
   -- From here on alerts are sealed under the server handshake key (after the flight's records).
   let fail (a : Option Nat) (msg : String) : Async Accepted := do
     if let some a := a then sendAlert t (some sHs) a
@@ -257,6 +287,11 @@ def accept (t : Transport) (pick : Option String → Option Identity) (ms : Nat)
     failed := ← IO.mkRef false
     serverName := ch.serverName
     alpn }
+
+/-- Run the server handshake with one identity per name: `pick` chooses it for the SNI name (or
+the default); it is still checked (`serverDecide`) before use. -/
+def accept (t : Transport) (pick : Option String → Option Identity) (ms : Nat) : Async Accepted :=
+  acceptWith t (fun n => (pick n).toList) ms
 
 namespace Conn
 

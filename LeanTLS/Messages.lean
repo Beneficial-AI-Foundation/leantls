@@ -107,6 +107,13 @@ def vec16 (b : ByteArray) : ByteArray := be16 b.size ++ b
 def sigAlgs : List Nat :=
   [0x0403, 0x0503, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601]
 
+/-- Signature schemes we accept in certificates, sent as signature_algorithms_cert (RFC 8446
+    §4.2.3): ECDSA P-256/SHA-256 and P-384/SHA-384, RSASSA-PSS with an rsaEncryption key and
+    SHA-256/384/512, RSASSA-PKCS1-v1_5 with SHA-256/384/512 (lowest priority). Every one of them
+    is verified by `X509.verifyWith`. -/
+def sigAlgsCert : List Nat :=
+  [0x0403, 0x0503, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601]
+
 def concatAll (l : List ByteArray) : ByteArray := l.foldl (· ++ ·) ByteArray.empty
 
 /-- The server_name extension for `host`, or nothing when `host` is an IP address literal
@@ -124,7 +131,7 @@ theorem serverNameExt_name (host : String) (h : IP.isIPLiteral host = false) :
   simp [serverNameExt, h]
 
 /-- ClientHello body offering TLS 1.3, `TLS_CHACHA20_POLY1305_SHA256`, groups X25519 and P-256,
-    with one key share `(group, public key)`; `cookie` echoes a HelloRetryRequest cookie.
+    signature_algorithms and signature_algorithms_cert, with one key share `(group, public key)`; `cookie` echoes a HelloRetryRequest cookie.
     server_name is sent only for a DNS name (`serverNameExt`). -/
 def clientHelloBody (random sessionId : ByteArray) (share : Nat × ByteArray) (host : String)
     (cookie : Option ByteArray := none) : ByteArray :=
@@ -132,6 +139,7 @@ def clientHelloBody (random sessionId : ByteArray) (share : Nat × ByteArray) (h
     serverNameExt host,                                    -- server_name (not for IP literals)
     ext 10 (vec16 (be16 GROUP_X25519 ++ be16 GROUP_SECP256R1)), -- supported_groups
     ext 13 (vec16 (concatAll (sigAlgs.map be16))),         -- signature_algorithms
+    ext 50 (vec16 (concatAll (sigAlgsCert.map be16))),     -- signature_algorithms_cert
     ext 16 (vec16 (vec8 (ofString "http/1.1"))),           -- ALPN
     ext 43 (vec8 (be16 0x0304)),                           -- supported_versions
     ext 45 (vec8 (u8 1)),                                  -- psk_key_exchange_modes: psk_dhe_ke
