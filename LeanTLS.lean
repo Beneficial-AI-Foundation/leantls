@@ -25,5 +25,8 @@ import LeanTLS.Spec.Signatures
 import LeanTLS.Spec.X509
 import LeanTLS.Spec.Server
 import LeanTLS.Spec.X509Props
+import LeanTLS.Der.X509Props
+import LeanTLS.Der.Sec1
+import LeanTLS.Spec.X509Parse
 import LeanTLS.Spec.KeysProps
 import LeanTLS.Requirements

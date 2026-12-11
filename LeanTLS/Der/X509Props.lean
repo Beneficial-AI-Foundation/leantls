@@ -502,12 +502,6 @@ theorem decCert_iff (v : Value) (c : Certificate) : decCert v = some c ↔ c.WF 
     simp [certV, seqV, decCert, (decTbs_iff _ _).mpr ⟨w1, rfl⟩, (decAlg_iff _ _).mpr ⟨w2, rfl⟩,
       asBits_bitsV _ w3, heq]
 
-/-- The certificate parser on octets. -/
-def parseCertificate (s : List Nat) : Option Certificate :=
-  match decode s with
-  | some v => decCert v
-  | none => none
-
 /-- **The certificate parser is sound and complete**: it returns `c` exactly when the input is
     the DER encoding of `c` (no trailing octets), `c` meets RFC 5280's structural rules, and the
     whole value is well-formed DER. -/

@@ -126,6 +126,12 @@ def decCert : Value → Option Certificate
     | _, _, _ => none
   | _ => none
 
+/-- The certificate parser on octets: one DER value, decoded as a `Certificate`. -/
+def parseCertificate (s : List Nat) : Option Certificate :=
+  match decode s with
+  | some v => decCert v
+  | none => none
+
 /-! ## Extension values -/
 
 def decBC : Value → Option BCons

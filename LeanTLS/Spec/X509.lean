@@ -710,15 +710,17 @@ theorem leaf_ok_accepted : (validate roots [leafok] "test.example" now).isOk = t
 /-- A leaf whose extendedKeyUsage lacks serverAuth is rejected. -/
 theorem eku_clientAuth_only_rejected :
     (validate roots [leafeku] "test.example" now).isOk = false := by native_decide
-/-- **A CA with a critical nameConstraints extension is rejected** (LeanTLS does not enforce name
-constraints, so it treats the extension as unknown; `parseExts_unknownCritical`). -/
+/-- **Name constraints are enforced**: the CA permits only `other.example`, so its leaf for
+`test.example` is rejected (`ncOk`, `validate_cas`); the extension is read, not "unknown". -/
 theorem nameConstraints_ca_rejected :
     (validate roots [leafnc, ncca] "test.example" now).isOk = false ∧
-    ((parse ncca).toOption.map (·.unknownCritical)) = some ["2.5.29.30"] := by native_decide
-/-- **An explicit cA=FALSE is not a CA** (`bcCA` reads the BOOLEAN's value). -/
+    ((parse ncca).toOption.map (·.ncPermDns)) = some ["other.example"] ∧
+    ((parse ncca).toOption.map (·.unknownCritical)) = some [] := by native_decide
+/-- **An explicit cA=FALSE is not DER** (X.690 §11.5: a DEFAULT value is omitted), so the
+certificate does not parse, and the chain through it is rejected. -/
 theorem explicit_cA_false_rejected :
     (validate roots [leafcf2, cafalse2] "test.example" now).isOk = false ∧
-    ((parse cafalse2).toOption.map (·.isCA)) = some false := by native_decide
+    (parse cafalse2).isOk = false := by native_decide
 /-- **An IP address host is matched against iPAddress entries only** (`nameOk_ip`). -/
 theorem ip_san_accepted :
     (validate roots [leafip] "127.0.0.1" now).isOk = true ∧
@@ -736,17 +738,19 @@ theorem keyUsage_no_digitalSignature_rejected :
     (validate roots [leafku] "test.example" now).isOk = false ∧
     (validate roots [leafkuok] "test.example" now).isOk = true := by native_decide
 /-- **RSASSA-PSS certificate signatures** (RFC 4055) with SHA-256/384/512 and salt = hash
-length, and with the default salt length 20, verify; a flipped signature bit does not. -/
+length verify; a flipped signature bit does not. A salt length other than the hash length
+(here 20 with SHA-256) is refused (RFC 8446 §4.2.3, `decPss`). -/
 theorem pss_chains_accepted :
     (validate rsaRoots [psssha256] "test.example" now).isOk = true ∧
     (validate rsaRoots [psssha384] "test.example" now).isOk = true ∧
-    (validate rsaRoots [psssha512] "test.example" now).isOk = true ∧
-    (validate rsaRoots [psssalt20] "test.example" now).isOk = true := by native_decide
+    (validate rsaRoots [psssha512] "test.example" now).isOk = true := by native_decide
 theorem pss_params_parsed :
     (parse psssha256).toOption.bind (·.pss) = some (.sha256, 32) ∧
     (parse psssha384).toOption.bind (·.pss) = some (.sha384, 48) ∧
-    (parse psssha512).toOption.bind (·.pss) = some (.sha512, 64) ∧
-    (parse psssalt20).toOption.bind (·.pss) = some (.sha256, 20) := by native_decide
+    (parse psssha512).toOption.bind (·.pss) = some (.sha512, 64) := by native_decide
+theorem pss_salt20_rejected :
+    (parse psssalt20).isOk = false ∧
+    (validate rsaRoots [psssalt20] "test.example" now).isOk = false := by native_decide
 theorem pss_tampered_rejected :
     (validate rsaRoots [psstampered] "test.example" now).isOk = false := by native_decide
 /-- A PSS chain does not verify under the wrong root. -/

@@ -195,26 +195,141 @@ theorem hostMatches_iff (pattern host : String) :
 
 /-! ## path validation -/
 
-/-- `c` is a trusted root itself, or a trusted root with `c`'s issuer name signed it. -/
-def Anchored (roots : List Cert) (c : Cert) : Prop :=
-  ∃ r ∈ roots, r.der = c.der ∨ (r.subject = c.issuer ∧ signedBy c r.key = true)
+/-! ### name constraints -/
 
-/-- `ca` legitimately issued `child`, where `depth` intermediates lie below `ca` in the path. -/
-structure IssuerValid (now : Int) (child ca : Cert) (depth : Nat) : Prop where
-  name : ca.subject = child.issuer
-  signature : signedBy child ca.key = true
+/-- RFC 5280 §4.2.1.10 for dNSName, on labels: the empty base covers every name; a base
+    `.d` (first label empty) covers the names with at least one label in front of `d`; any other
+    base `d` covers `d` itself and the names with labels in front of it. -/
+def DnsWithin (b n : List String) : Prop :=
+  b = [""] ∨ (∃ r, r ≠ [] ∧ b = "" :: r ∧ ∃ pre, pre ≠ [] ∧ n = pre ++ r) ∨
+    (b.head? ≠ some "" ∧ ∃ pre, n = pre ++ b)
+
+/-- A wildcard name `*.rest` could stand for a name under the base `b`. -/
+def WildReaches (b n : List String) : Prop := ∃ rest, n = "*" :: rest ∧ ∃ pre, b = pre ++ rest
+
+/-- iPAddress: `base` is address ‖ mask for addresses of `ip`'s length, and `ip` agrees with
+    the address on every bit of the mask. -/
+def IpWithin (base ip : ByteArray) : Prop :=
+  base.size = 2 * ip.size ∧ ∀ k < ip.size,
+    (Der.octets ip).getD k 0 &&& (Der.octets base).getD (ip.size + k) 0 =
+      (Der.octets base).getD k 0 &&& (Der.octets base).getD (ip.size + k) 0
+
+/-- **The leaf's names satisfy `ca`'s name constraints.** Every dNSName / iPAddress entry of
+    the leaf lies in some permitted subtree of its form (when `ca` has any) and in no excluded
+    subtree; a wildcard dNSName also must not be able to stand for an excluded name. -/
+structure NcOk (ca leaf : Cert) : Prop where
+  dnsPermitted : ∀ n ∈ leaf.dnsNames, ca.ncPermDns ≠ [] →
+    ∃ b ∈ ca.ncPermDns, DnsWithin (labels b) (labels n)
+  dnsExcluded : ∀ n ∈ leaf.dnsNames, ∀ b ∈ ca.ncExclDns,
+    ¬ DnsWithin (labels b) (labels n) ∧ ¬ WildReaches (labels b) (labels n)
+  ipPermitted : ∀ a ∈ leaf.ipAddrs, ca.ncPermIp ≠ [] → ∃ b ∈ ca.ncPermIp, IpWithin b a
+  ipExcluded : ∀ a ∈ leaf.ipAddrs, ∀ b ∈ ca.ncExclIp, ¬ IpWithin b a
+
+theorem dnsWithin_iff (b n : List String) : dnsWithin b n = true ↔ DnsWithin b n := by
+  unfold dnsWithin DnsWithin
+  split
+  · simp
+  · rename_i rest hne
+    have hr : rest ≠ [] := by rintro rfl; exact hne rfl
+    simp only [Bool.and_eq_true, List.isSuffixOf_iff_suffix, decide_eq_true_eq]
+    constructor
+    · rintro ⟨⟨pre, rfl⟩, hl⟩
+      refine .inr (.inl ⟨rest, hr, rfl, pre, ?_, rfl⟩)
+      rintro rfl; simp at hl
+    · rintro (h | ⟨r, -, he, pre, hp, rfl⟩ | ⟨h, -⟩)
+      · exact absurd (by simpa using h) hne
+      · simp only [List.cons.injEq, true_and] at he; subst he
+        refine ⟨⟨pre, rfl⟩, ?_⟩
+        cases pre with
+        | nil => exact absurd rfl hp
+        | cons _ _ => simp; omega
+      · simp at h
+  · rename_i h1 h2
+    simp only [List.isSuffixOf_iff_suffix]
+    have hh : b.head? ≠ some "" := by
+      intro h
+      cases b with
+      | nil => simp at h
+      | cons x xs =>
+        simp only [List.head?_cons, Option.some.injEq] at h; subst h
+        exact h2 xs rfl
+    constructor
+    · rintro ⟨pre, rfl⟩; exact .inr (.inr ⟨hh, pre, rfl⟩)
+    · rintro (rfl | ⟨r, _, rfl, _⟩ | ⟨_, pre, rfl⟩)
+      · exact (h1 rfl).elim
+      · exact (h2 r rfl).elim
+      · exact ⟨pre, rfl⟩
+
+theorem wildReaches_iff (b n : List String) : wildReaches b n = true ↔ WildReaches b n := by
+  unfold wildReaches WildReaches
+  split
+  · rename_i rest
+    simp only [List.isSuffixOf_iff_suffix, List.cons.injEq, true_and, exists_eq_left']
+    exact ⟨fun ⟨pre, h⟩ => ⟨pre, h.symm⟩, fun ⟨pre, h⟩ => ⟨pre, h.symm⟩⟩
+  · rename_i h
+    simp only [Bool.false_eq_true, false_iff, not_exists, not_and]
+    intro rest hn; exact fun _ _ => h rest hn
+
+theorem ipWithin_iff (b a : ByteArray) : ipWithin b a = true ↔ IpWithin b a := by
+  simp [ipWithin, IpWithin, List.all_eq_true, List.mem_range]
+
+theorem ncOk_sound (ca leaf : Cert) (h : ncOk ca leaf = true) : NcOk ca leaf := by
+  simp only [ncOk, dnsNameOk, ipNameOk, Bool.and_eq_true, List.all_eq_true, Bool.or_eq_true,
+    List.isEmpty_iff, decide_eq_true_eq, Bool.not_eq_true', List.any_eq_false,
+    List.any_eq_true] at h
+  obtain ⟨hd, hi⟩ := h
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro n hn hne
+    rcases (hd n hn).1 with h | ⟨b, hb, hw⟩
+    · exact absurd h hne
+    · exact ⟨b, hb, (dnsWithin_iff _ _).1 hw⟩
+  · intro n hn b hb
+    have := (hd n hn).2 b hb
+    simp only [Bool.or_eq_true, not_or, Bool.not_eq_true] at this
+    exact ⟨fun h => by rw [(dnsWithin_iff _ _).2 h] at this; simp at this,
+      fun h => by rw [(wildReaches_iff _ _).2 h] at this; simp at this⟩
+  · intro a ha hne
+    rcases (hi a ha).1 with h | ⟨b, hb, hw⟩
+    · exact absurd h hne
+    · exact ⟨b, hb, (ipWithin_iff _ _).1 hw⟩
+  · intro a ha b hb hw
+    have := (hi a ha).2 b hb
+    rw [(ipWithin_iff _ _).2 hw] at this; simp at this
+
+/-! ### issuers and anchors -/
+
+/-- What every certificate that signs another one in the path must satisfy (intermediates and
+    a trust anchor that is not the top certificate itself): a CA (`cA=TRUE`, `keyCertSign` if it
+    has `keyUsage`), inside its validity period, no unknown critical extension, `serverAuth` or
+    `anyExtendedKeyUsage` if it has `extendedKeyUsage`, and the leaf satisfies its name
+    constraints. -/
+structure CaValid (now : Int) (leaf ca : Cert) : Prop where
   isCA : ca.isCA = true
   keyCertSign : ∀ ku, ca.keyUsage = some ku → ku &&& KU_KEY_CERT_SIGN ≠ 0
-  pathLen : ∀ pl, ca.pathLen = some pl → depth ≤ pl
   notBefore : ca.notBefore ≤ now
   notAfter : now ≤ ca.notAfter
   noUnknownCritical : ca.unknownCritical = []
+  serverAuth : ca.ekuServerAuth ≠ some false
+  nameConstraints : NcOk ca leaf
 
-/-- `PathUp roots now c d [i₁, …, iₖ]`: `i₁` issued `c` (with `d` intermediates below `i₁`),
+/-- `c` is a trusted root itself, or a trusted root that is a valid CA (`CaValid`) with `c`'s
+    issuer name signed it. -/
+def Anchored (roots : List Cert) (now : Int) (leaf c : Cert) : Prop :=
+  ∃ r ∈ roots, r.der = c.der ∨ (r.subject = c.issuer ∧ signedBy c r.key = true ∧ CaValid now leaf r)
+
+/-- `ca` legitimately issued `child` in a path for `leaf`, where `depth` intermediates lie below
+    `ca` in the path. -/
+structure IssuerValid (now : Int) (leaf child ca : Cert) (depth : Nat) : Prop where
+  name : ca.subject = child.issuer
+  signature : signedBy child ca.key = true
+  valid : CaValid now leaf ca
+  pathLen : ∀ pl, ca.pathLen = some pl → depth ≤ pl
+
+/-- `PathUp roots now leaf c d [i₁, …, iₖ]`: `i₁` issued `c` (with `d` intermediates below `i₁`),
     `i₂` issued `i₁`, …, and the top certificate is `Anchored`. -/
-def PathUp (roots : List Cert) (now : Int) : Cert → Nat → List Cert → Prop
-  | c, _, [] => Anchored roots c
-  | c, d, i :: is => IssuerValid now c i d ∧ PathUp roots now i (d + 1) is
+def PathUp (roots : List Cert) (now : Int) (leaf : Cert) : Cert → Nat → List Cert → Prop
+  | c, _, [] => Anchored roots now leaf c
+  | c, d, i :: is => IssuerValid now leaf c i d ∧ PathUp roots now leaf i (d + 1) is
 
 /-- The leaf names the host: an IP address host (`IP.hostIP host = some ip`) by an iPAddress
     entry with exactly those bytes; any other host is not an IP literal and matches a dNSName
@@ -249,12 +364,12 @@ def ValidPath (roots : List Cert) (now : Int) (host : String) (chain : List Byte
     (leaf : Cert) : Prop :=
   ∃ leafDer, chain.head? = some leafDer ∧ parse leafDer = .ok leaf ∧ LeafValid now host leaf ∧
     ∃ ints : List Cert, ints.length ≤ maxPool ∧
-      (∀ x ∈ ints, ∃ d ∈ chain.drop 1, parse d = .ok x) ∧ PathUp roots now leaf 0 ints
+      (∀ x ∈ ints, ∃ d ∈ chain.drop 1, parse d = .ok x) ∧ PathUp roots now leaf leaf 0 ints
 
 /-- **pathLenConstraint, RFC 5280 §4.2.1.9**: the CA at position `k` of a path (with `d + k`
     intermediates below it) has `pathLen ≥ d + k` if it has one. -/
-theorem pathLen_at (roots : List Cert) (now : Int) :
-    ∀ (ints : List Cert) (c : Cert) (d : Nat), PathUp roots now c d ints →
+theorem pathLen_at (roots : List Cert) (now : Int) (leaf : Cert) :
+    ∀ (ints : List Cert) (c : Cert) (d : Nat), PathUp roots now leaf c d ints →
       ∀ (k : Nat) (hk : k < ints.length) (pl : Nat), ints[k].pathLen = some pl → d + k ≤ pl := by
   intro ints
   induction ints with
@@ -267,23 +382,30 @@ theorem pathLen_at (roots : List Cert) (now : Int) :
       have := ih i (d + 1) h.2 k (by simpa using hk) pl hpl
       omega
 
-theorem issues_sound (now : Int) (i c : Cert) (d : Nat) (h : issues now i c = true)
-    (hp : pathLenOk i.pathLen d = true) : IssuerValid now c i d := by
-  simp only [issues, issuerOk, timeOk, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq,
-    List.isEmpty_iff] at h
-  obtain ⟨⟨h1, ⟨⟨⟨⟨h2, h3⟩, h4⟩, h5⟩, h6⟩⟩, h7⟩ := h
-  refine ⟨h1, h7, h5, ?_, ?_, h2, h3, h4⟩
-  · intro ku hku; rw [hku] at h6; simpa using h6
-  · intro pl hpl; rw [pathLenOk, hpl] at hp; simpa using hp
+theorem caValid_of (now : Int) (leaf i : Cert) (h1 : issuerOk now i = true)
+    (h2 : ncOk i leaf = true) : CaValid now leaf i := by
+  simp only [issuerOk, timeOk, Bool.and_eq_true, decide_eq_true_eq, List.isEmpty_iff] at h1
+  obtain ⟨⟨⟨⟨⟨hb, ha⟩, hu⟩, hc⟩, hk⟩, he⟩ := h1
+  refine ⟨hc, ?_, hb, ha, hu, ?_, ncOk_sound i leaf h2⟩
+  · intro ku hku; rw [hku] at hk; simpa using hk
+  · intro hf; rw [hf] at he; simp at he
 
-theorem anchored_sound (roots : List Cert) (c : Cert) (h : anchored roots c = true) :
-    Anchored roots c := by
+theorem issues_sound (now : Int) (leaf i c : Cert) (d : Nat) (h : issues now leaf i c = true)
+    (hp : pathLenOk i.pathLen d = true) : IssuerValid now leaf c i d := by
+  simp only [issues, Bool.and_eq_true, beq_iff_eq] at h
+  obtain ⟨⟨⟨h1, h2⟩, h3⟩, h4⟩ := h
+  refine ⟨h1, h4, caValid_of now leaf i h2 h3, ?_⟩
+  intro pl hpl; rw [pathLenOk, hpl] at hp; simpa using hp
+
+theorem anchored_sound (roots : List Cert) (now : Int) (leaf c : Cert)
+    (h : anchored now leaf roots c = true) : Anchored roots now leaf c := by
   simp only [anchored, rootRow, Bool.or_eq_true, List.any_eq_true, beq_iff_eq, List.mem_map,
     id_eq] at h
   rcases h with ⟨r, hr, he⟩ | ⟨b, ⟨r, hr, hb⟩, rfl⟩
   · exact ⟨r, hr, .inl he⟩
-  · simp only [Bool.and_eq_true, beq_iff_eq] at hb
-    exact ⟨r, hr, .inr hb⟩
+  · simp only [issues, Bool.and_eq_true, beq_iff_eq] at hb
+    obtain ⟨⟨⟨h1, h2⟩, h3⟩, h4⟩ := hb
+    exact ⟨r, hr, .inr ⟨h1, h4, caValid_of now leaf r h2 h3⟩⟩
 
 section search
 variable (roots pool : List Cert) (now : Int) (leaf : Cert)
@@ -292,16 +414,16 @@ variable (roots pool : List Cert) (now : Int) (leaf : Cert)
     valid continuation above it gives a full path. -/
 def Reach (c depth : Nat) : Prop :=
   ∀ cert, (leaf :: pool)[c]? = some cert →
-    ∀ tail : List Cert, (∀ x ∈ tail, x ∈ pool) → PathUp roots now cert depth tail →
+    ∀ tail : List Cert, (∀ x ∈ tail, x ∈ pool) → PathUp roots now leaf cert depth tail →
       ∃ full : List Cert, full.length = depth + tail.length ∧ (∀ x ∈ full, x ∈ pool) ∧
-        PathUp roots now leaf 0 full
+        PathUp roots now leaf leaf 0 full
 
 theorem search_sound (fuel : Nat) : ∀ (frontier seen : List Nat) (depth : Nat),
     (∀ c ∈ frontier, Reach roots pool now leaf c depth) → depth + fuel ≤ pool.length + 1 →
-    search (pool.map (·.pathLen)) (edgeMatrix now leaf pool) ((leaf :: pool).map (anchored roots))
-      fuel frontier seen depth = true →
+    search (pool.map (·.pathLen)) (edgeMatrix now leaf pool)
+      ((leaf :: pool).map (anchored now leaf roots)) fuel frontier seen depth = true →
     ∃ full : List Cert, full.length ≤ pool.length ∧ (∀ x ∈ full, x ∈ pool) ∧
-      PathUp roots now leaf 0 full := by
+      PathUp roots now leaf leaf 0 full := by
   induction fuel with
   | zero => intro _ _ _ _ _ h; simp [search] at h
   | succ fuel ih =>
@@ -313,7 +435,7 @@ theorem search_sound (fuel : Nat) : ∀ (frontier seen : List Nat) (depth : Nat)
       | none => simp [hcert] at ha
       | some cert =>
         simp only [hcert, Option.map_some, Option.getD_some] at ha
-        obtain ⟨full, hl, hm, hp⟩ := hR c hc cert hcert [] (by simp) (anchored_sound roots cert ha)
+        obtain ⟨full, hl, hm, hp⟩ := hR c hc cert hcert [] (by simp) (anchored_sound roots now leaf cert ha)
         exact ⟨full, by simp at hl; omega, hm, hp⟩
     · refine ih _ _ _ ?_ (by omega) h
       intro c' hc'
@@ -323,7 +445,7 @@ theorem search_sound (fuel : Nat) : ∀ (frontier seen : List Nat) (depth : Nat)
       rw [List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_eq_getElem hj] at hpl
       simp only [Option.map_some, Option.getD_some] at hpl
       obtain ⟨cert, hcert, he⟩ : ∃ cert, (leaf :: pool)[c]? = some cert ∧
-          issues now pool[j] cert = true := by
+          issues now leaf pool[j] cert = true := by
         simp only [edgeMatrix, List.getD_eq_getElem?_getD, List.getElem?_map] at he
         cases hcert : (leaf :: pool)[c]? with
         | none => simp [hcert] at he
@@ -333,7 +455,7 @@ theorem search_sound (fuel : Nat) : ∀ (frontier seen : List Nat) (depth : Nat)
       · intro cert' hcert' tail htail hpath
         simp only [List.getElem?_cons_succ, List.getElem?_eq_getElem hj, Option.some.injEq] at hcert'
         subst hcert'
-        have hiv := issues_sound now pool[j] cert depth he hpl
+        have hiv := issues_sound now leaf pool[j] cert depth he hpl
         obtain ⟨full, hl, hm, hp⟩ := hR c hc cert hcert (pool[j] :: tail)
           (by intro x hx; simp only [List.mem_cons] at hx
               rcases hx with rfl | hx
@@ -344,7 +466,7 @@ theorem search_sound (fuel : Nat) : ∀ (frontier seen : List Nat) (depth : Nat)
 
 theorem chainOk_sound (h : chainOk roots pool now leaf = true) :
     ∃ full : List Cert, full.length ≤ pool.length ∧ (∀ x ∈ full, x ∈ pool) ∧
-      PathUp roots now leaf 0 full := by
+      PathUp roots now leaf leaf 0 full := by
   refine search_sound roots pool now leaf _ [0] [0] 0 ?_ (by omega) h
   intro c hc cert hcert tail _ hp
   simp only [List.mem_singleton] at hc
@@ -412,10 +534,46 @@ theorem validate_sound (roots : List Cert) (chain : List ByteArray) (host : Stri
     position `k` (k intermediates below it) has `pathLen ≥ k` whenever it has a pathLen. -/
 theorem validate_pathLen (roots : List Cert) (chain : List ByteArray) (host : String) (now : Int)
     (leaf : Cert) (h : validate roots chain host now = .ok leaf) :
-    ∃ ints : List Cert, PathUp roots now leaf 0 ints ∧
+    ∃ ints : List Cert, PathUp roots now leaf leaf 0 ints ∧
       ∀ (k : Nat) (hk : k < ints.length) (pl : Nat), ints[k].pathLen = some pl → k ≤ pl := by
   obtain ⟨_, _, _, _, ints, _, _, hp⟩ := validate_sound roots chain host now leaf h
-  exact ⟨ints, hp, fun k hk pl hpl => by simpa using pathLen_at roots now ints leaf 0 hp k hk pl hpl⟩
+  exact ⟨ints, hp, fun k hk pl hpl => by
+    simpa using pathLen_at roots now leaf ints leaf 0 hp k hk pl hpl⟩
+
+/-- Every certificate above the start of a path is a valid CA for the leaf. -/
+theorem pathUp_cas (roots : List Cert) (now : Int) (leaf : Cert) :
+    ∀ (ints : List Cert) (c : Cert) (d : Nat), PathUp roots now leaf c d ints →
+      (∀ i ∈ ints, CaValid now leaf i) ∧ Anchored roots now leaf (ints.getLast?.getD c) := by
+  intro ints
+  induction ints with
+  | nil => intro c d h; exact ⟨by simp, by simpa [PathUp] using h⟩
+  | cons i is ih =>
+    intro c d h
+    obtain ⟨h1, h2⟩ := ih i (d + 1) h.2
+    refine ⟨?_, ?_⟩
+    · intro x hx
+      simp only [List.mem_cons] at hx
+      rcases hx with rfl | hx
+      · exact h.1.valid
+      · exact h1 x hx
+    · cases is with
+      | nil => simpa using h2
+      | cons j js => simpa [List.getLast?_cons] using h2
+
+/-- **Name constraints, trust anchors and intermediates in accepted chains.** If `validate`
+    accepts, there is a path `leaf ← i₁ ← … ← iₖ` from the certificates the server sent such that
+    every `iⱼ` is a CA in its validity period, with `keyCertSign` (if it has keyUsage),
+    `serverAuth` or `anyExtendedKeyUsage` (if it has extendedKeyUsage), and the leaf's names
+    satisfy its name constraints (`NcOk`); and the top certificate either is a trusted root or
+    was signed by a trusted root that satisfies all of the same (`CaValid`). -/
+theorem validate_cas (roots : List Cert) (chain : List ByteArray) (host : String) (now : Int)
+    (leaf : Cert) (h : validate roots chain host now = .ok leaf) :
+    ∃ ints : List Cert, (∀ i ∈ ints, CaValid now leaf i) ∧
+      ∃ r ∈ roots, r.der = (ints.getLast?.getD leaf).der ∨
+        (r.subject = (ints.getLast?.getD leaf).issuer ∧
+          signedBy (ints.getLast?.getD leaf) r.key = true ∧ CaValid now leaf r) := by
+  obtain ⟨_, _, _, _, ints, _, _, hp⟩ := validate_sound roots chain host now leaf h
+  exact ⟨ints, (pathUp_cas roots now leaf ints leaf 0 hp)⟩
 
 /-- **pathLenOk is the RFC 5280 rule** (`depth ≤ pathLen`, not `depth ≤ pathLen + 1`). -/
 theorem pathLenOk_iff (pl : Option Nat) (depth : Nat) :
@@ -429,7 +587,7 @@ theorem pathLenOk_iff (pl : Option Nat) (depth : Nat) :
     called during path building; `search` takes only Booleans. -/
 def sigChecks (roots pool : List Cert) (now : Int) (leaf : Cert) : Nat :=
   ((edgeMatrix now leaf pool).map List.length).sum +
-    ((leaf :: pool).map fun c => (rootRow roots c).length).sum
+    ((leaf :: pool).map fun c => (rootRow now leaf roots c).length).sum
 
 theorem sum_map_const {α : Type} (l : List α) (f : α → Nat) (k : Nat) (h : ∀ a, f a = k) :
     (l.map f).sum = l.length * k := by
