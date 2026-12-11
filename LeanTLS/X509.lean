@@ -7,13 +7,26 @@ calls `validate` with the current time.
 
 Policy (deliberately conservative):
 * signatures: RSA PKCS#1 v1.5 with SHA-256/384/512, ECDSA P-256/P-384 with SHA-256/384/512;
-* every certificate in the path must be inside its validity period;
-* intermediates must assert `basicConstraints cA=TRUE`, have `keyCertSign` if `keyUsage` is
-  present, and respect `pathLenConstraint`;
+* every certificate in the path must be inside its validity period (a trust anchor's own dates
+  are not checked);
+* every issuing certificate in the path must assert `basicConstraints cA=TRUE`, have
+  `keyCertSign` if `keyUsage` is present, and, if it has a `pathLenConstraint` `n`, have at most
+  `n` intermediate certificates below it (RFC 5280 §4.2.1.9; self-issued intermediates are
+  counted too, which is stricter than the RFC);
 * an unknown **critical** extension rejects the certificate (e.g. name constraints);
 * the leaf must list the host in `subjectAltName` (CN is ignored, as browsers do) and, if it has
   `extendedKeyUsage`, include `serverAuth`;
-* revocation (CRL/OCSP) is not checked.
+* at most `maxPool` (8) certificates after the leaf are looked at, and the path search does at
+  most `(n+1)·(n+R)` signature checks for `n` of them and `R` roots;
+* revocation (CRL/OCSP) and certificate policies are not checked; name constraints are not
+  supported (they are critical, so such a CA is rejected); iPAddress names are not supported
+  (an IP host is compared like a DNS name).
+
+What is proved (in `LeanTLS.Spec.X509Props`, kernel-checked, no `native_decide`):
+* `validate_sound`: every chain `validate` accepts is a `ValidPath` (the conditions above, the
+  top certificate signed by a trusted root's key), with `pathLen_at` giving the depth rule;
+* `hostMatches_iff`: the exact hostname rule; `validate_sigChecks`: the work bound.
+Signature verification itself (`signedBy`) is trusted here, not proved.
 -/
 namespace LeanTLS.X509
 open ASN1
@@ -169,26 +182,47 @@ def signedBy (child : Cert) (issuerKey : PubKey) : Bool :=
 
 def lowerAscii (s : String) : String := s.map Char.toLower
 
-def labels (s : String) : List String :=
-  let s := lowerAscii s
-  let s := if s.endsWith "." then (s.dropEnd 1).toString else s
-  s.splitOn "."
+/-- A name compared for matching: ASCII-lowercased, one trailing `.` removed. -/
+def normName (s : String) : List Char :=
+  let cs := s.toList.map Char.toLower
+  if cs.getLast? = some '.' then cs.dropLast else cs
+
+/-- The labels of a name: `normName` split at every `.`. -/
+def labels (s : String) : List String := ((normName s).splitOn '.').map String.ofList
+
+/-- Labels without wildcard: no `*` label, no empty label, and equal. -/
+def plainMatch (ps hs : List String) : Bool := !ps.contains "*" && !ps.contains "" && ps == hs
 
 /-- Match reference labels against a presented identifier's labels. A wildcard is allowed only
-    as the complete left-most label, with at least two labels after it. -/
+    as the complete left-most label, with at least two non-empty, non-wildcard labels after it;
+    it stands for exactly one non-empty host label and the remaining labels must be equal. -/
 def matchLabels : List String → List String → Bool
-  | "*" :: ps, h :: hs => h != "" && ps.length ≥ 2 && ps == hs && !ps.contains "*"
-  | ps, hs => !ps.contains "*" && !ps.contains "" && ps == hs
+  | p :: rest, hs =>
+    if p = "*" then
+      match hs with
+      | h :: hrest => h != "" && 2 ≤ rest.length && !rest.contains "*" && !rest.contains "" &&
+          rest == hrest
+      | [] => false
+    else plainMatch (p :: rest) hs
+  | [], hs => plainMatch [] hs
 
-/-- **A wildcard covers exactly one label.** -/
+/-- A wildcard covers exactly one label (see `matchLabels_wild_suffix` for which one). -/
 theorem matchLabels_wild_one (ps hs : List String) (h : matchLabels ("*" :: ps) hs = true) :
     hs.length = ps.length + 1 := by
   cases hs with
   | nil => simp [matchLabels] at h
   | cons x xs =>
-    simp [matchLabels] at h
-    obtain ⟨⟨_, rfl⟩, _⟩ := h
-    simp
+    simp only [matchLabels, ↓reduceIte, Bool.and_eq_true, beq_iff_eq] at h
+    simp [h.2]
+
+/-- **A wildcard is one non-empty label and the rest must be the pattern's labels.** -/
+theorem matchLabels_wild_suffix (ps hs : List String) (h : matchLabels ("*" :: ps) hs = true) :
+    ∃ x, x ≠ "" ∧ hs = x :: ps := by
+  cases hs with
+  | nil => simp [matchLabels] at h
+  | cons x xs =>
+    simp only [matchLabels, ↓reduceIte, Bool.and_eq_true, beq_iff_eq, bne_iff_ne] at h
+    exact ⟨x, h.1.1.1.1, by rw [h.2]⟩
 
 /-- **A wildcard never matches the bare parent domain** (`*.example.com` ≠ `example.com`). -/
 theorem matchLabels_wild_not_parent (ps : List String) : matchLabels ("*" :: ps) ps = false := by
@@ -205,26 +239,72 @@ theorem matchLabels_wild_tld (tld : String) (hs : List String) :
 
 def hostMatches (pattern host : String) : Bool := matchLabels (labels pattern) (labels host)
 
-/-! ## path validation -/
+/-! ## path validation (RFC 5280 §6.1, as implemented)
+
+The server's certificates after the leaf (at most `maxPool` of them) form the *pool*. Nodes are
+indices into `leaf :: pool` (0 = leaf). All signature checks are done up front, once per
+(child, issuer) pair, into `edgeMatrix` and `rootRow`; `search` then only reads Booleans: a
+breadth-first search from the leaf that visits every certificate at most once, so a server
+cannot make the client loop or search exponentially many paths. Breadth-first order reaches
+every certificate at its smallest depth, which is the one most likely to satisfy
+`pathLenConstraint`. -/
 
 def KU_DIGITAL_SIGNATURE : Nat := 0x8000
 def KU_KEY_CERT_SIGN : Nat := 0x0400
 
 def timeOk (c : Cert) (now : Int) : Bool := c.notBefore ≤ now && now ≤ c.notAfter
 
-def caOk (c : Cert) (depth : Nat) : Bool :=
-  c.isCA && (c.keyUsage.all (fun ku => ku &&& KU_KEY_CERT_SIGN != 0)) &&
-    (c.pathLen.all (fun pl => depth ≤ pl + 1))
+/-- Depth-independent checks on an issuing certificate: inside its validity period, no unknown
+    critical extension, `cA=TRUE`, and `keyCertSign` if it has a `keyUsage` extension. -/
+def issuerOk (now : Int) (i : Cert) : Bool :=
+  timeOk i now && i.unknownCritical.isEmpty && i.isCA &&
+    i.keyUsage.all (fun ku => ku &&& KU_KEY_CERT_SIGN != 0)
 
-/-- Find a path from `cur` to a trust anchor. `depth` counts intermediates below `cur`. -/
-def chainTo (roots pool : List Cert) (now : Int) : Nat → Cert → Nat → Bool
-  | 0, _, _ => false
-  | fuel + 1, cur, depth =>
-    roots.any (fun r => r.der == cur.der) ||
-    roots.any (fun r => r.subject == cur.issuer && signedBy cur r.key) ||
-    pool.any (fun i =>
-      i.subject == cur.issuer && i.der != cur.der && timeOk i now && caOk i depth &&
-      i.unknownCritical.isEmpty && signedBy cur i.key && chainTo roots pool now fuel i (depth + 1))
+/-- RFC 5280 §4.2.1.9: a CA with `pathLenConstraint` `pl` may have at most `pl` intermediate
+    certificates below it in the path; `depth` is that number. -/
+def pathLenOk (pathLen : Option Nat) (depth : Nat) : Bool := pathLen.all (depth ≤ ·)
+
+/-- `i` may have issued `c`: names chain, `i` passes `issuerOk`, and `c`'s signature verifies
+    under `i`'s key (checked last, so at most one signature check). -/
+def issues (now : Int) (i c : Cert) : Bool :=
+  i.subject == c.issuer && issuerOk now i && signedBy c i.key
+
+/-- The most certificates after the leaf that are considered; later ones are ignored. -/
+def maxPool : Nat := 8
+
+/-- The certificates after the leaf that path building may use. -/
+def poolOf (chain : List ByteArray) : List Cert :=
+  ((chain.drop 1).take maxPool).filterMap fun d => (parse d).toOption
+
+/-- Row `c` (for `(leaf :: pool)[c]`), column `j` (for `pool[j]`): `pool[j]` issued it. -/
+def edgeMatrix (now : Int) (leaf : Cert) (pool : List Cert) : List (List Bool) :=
+  (leaf :: pool).map fun c => pool.map fun i => issues now i c
+
+/-- Which trusted roots signed `c` (subject = `c`'s issuer and the signature verifies). -/
+def rootRow (roots : List Cert) (c : Cert) : List Bool :=
+  roots.map fun r => r.subject == c.issuer && signedBy c r.key
+
+/-- `c` is a trusted root itself, or is signed by one. -/
+def anchored (roots : List Cert) (c : Cert) : Bool :=
+  roots.any (fun r => r.der == c.der) || (rootRow roots c).any id
+
+/-- Breadth-first search over node indices. `frontier` holds the nodes first reached at
+    `depth` (the number of intermediates from the leaf up to and including them), `seen` every
+    node reached so far. Takes only Booleans: no signature checks happen here. -/
+def search (pathLens : List (Option Nat)) (edges : List (List Bool)) (anchors : List Bool) :
+    Nat → List Nat → List Nat → Nat → Bool
+  | 0, _, _, _ => false
+  | fuel + 1, frontier, seen, depth =>
+    frontier.any (fun c => anchors.getD c false) ||
+      let next := (List.range pathLens.length).filterMap fun j =>
+        if !seen.contains (j + 1) && pathLenOk (pathLens.getD j none) depth &&
+            frontier.any (fun c => (edges.getD c []).getD j false) then some (j + 1) else none
+      !next.isEmpty && search pathLens edges anchors fuel next (seen ++ next) (depth + 1)
+
+/-- A path from `leaf` through `pool` to a trust anchor exists. -/
+def chainOk (roots pool : List Cert) (now : Int) (leaf : Cert) : Bool :=
+  search (pool.map (·.pathLen)) (edgeMatrix now leaf pool) ((leaf :: pool).map (anchored roots))
+    (pool.length + 1) [0] [0] 0
 
 /-- Validate the server's chain (`chain[0]` = leaf) for `host` at Unix time `now`.
     Returns the leaf certificate. -/
@@ -232,13 +312,13 @@ def validate (roots : List Cert) (chain : List ByteArray) (host : String) (now :
     Except String Cert := do
   let some leafDer := chain.head? | throw "server sent no certificate"
   let leaf ← parse leafDer
-  let pool := (chain.drop 1).filterMap fun d => (parse d).toOption
+  let pool := poolOf chain
   unless timeOk leaf now do throw "certificate expired or not yet valid"
   unless leaf.unknownCritical.isEmpty do throw s!"unsupported critical extension {leaf.unknownCritical}"
   unless leaf.dnsNames.any (hostMatches · host) do
     throw s!"certificate is not valid for {host} (names: {leaf.dnsNames.take 6})"
   unless leaf.ekuServerAuth.getD true do throw "certificate not valid for TLS server authentication"
-  unless chainTo roots pool now 8 leaf 0 do throw "no trusted path to a root certificate"
+  unless chainOk roots pool now leaf do throw "no trusted path to a root certificate"
   return leaf
 
 /-! ## TLS 1.3 CertificateVerify (RFC 8446 §4.4.3) -/
