@@ -126,6 +126,34 @@ def emsaPssEncode (h : HashAlg) (M : Octets) (emBits : Nat) (salt : Octets) : Op
   let maskedDB := clearLeftmost (8 * emLen - emBits) (xorOctets DB dbMask)
   some (maskedDB ++ H ++ [0xbc])
 
+/-- §9.1.2 EMSA-PSS-VERIFY(M, EM, emBits) with salt length `sLen`, step by step; `true` is
+"consistent". `EM` must have `emLen = ⌈emBits/8⌉` octets (it is `I2OSP(m, emLen)`). -/
+def emsaPssVerify (h : HashAlg) (sLen : Nat) (M EM : Octets) (emBits : Nat) : Bool :=
+  let emLen := EM.length
+  let hLen := h.hLen
+  if emLen ≠ (emBits + 7) / 8 then false else
+  -- step 2
+  let mHash := h.hash M
+  -- step 3
+  if emLen < hLen + sLen + 2 then false else
+  -- step 4
+  if EM.getLast? ≠ some 0xbc then false else
+  -- step 5
+  let maskedDB := EM.take (emLen - hLen - 1)
+  let H := (EM.drop (emLen - hLen - 1)).take hLen
+  -- step 6
+  if clearLeftmost (8 * emLen - emBits) maskedDB ≠ maskedDB then false else
+  -- steps 7–9
+  let dbMask := MGF1 h H (emLen - hLen - 1)
+  let DB := clearLeftmost (8 * emLen - emBits) (xorOctets maskedDB dbMask)
+  -- step 10
+  let psLen := emLen - hLen - sLen - 2
+  if DB.take psLen ≠ List.replicate psLen 0 ∨ DB.getD psLen 0 ≠ 0x01 then false else
+  -- steps 11–14
+  let salt := DB.drop (DB.length - sLen)
+  let M' := List.replicate 8 0 ++ mHash ++ salt
+  decide (H = h.hash M')
+
 /-- §8.1.2 RSASSA-PSS-VERIFY outputs "valid signature" for public key `(n, e)`, message `M`,
 signature `S` and salt length `sLen`: `S` has `k` octets (step 1); `m = RSAVP1((n, e), OS2IP(S))`
 exists and `EM = I2OSP(m, emLen)` with `emLen = ⌈(modBits − 1)/8⌉` (step 2); and EM is a

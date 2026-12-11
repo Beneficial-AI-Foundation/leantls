@@ -263,6 +263,11 @@ theorem verifyPssSalt_sound (pk : RSA.PublicKey) (h : RSA.Hash) (sLen : Nat) (ms
     simp only at hv ⊢
     split at hv
     · cases hv
+    rename_i c0
+    unfold RSA.emsaPssVerify at hv
+    simp only [beN_size] at hv
+    split at hv
+    · cases hv
     rename_i c1
     split at hv
     · cases hv
@@ -276,8 +281,8 @@ theorem verifyPssSalt_sound (pk : RSA.PublicKey) (h : RSA.Hash) (sLen : Nat) (ms
     have c5 := ctEq_true_eq _ _ hv
     simp only [Bool.or_eq_true, decide_eq_true_eq, not_or, Nat.not_le, Nat.not_lt, bne_iff_ne,
       ne_eq, Decidable.not_not, Bool.and_eq_true, not_and, List.any_eq_true, List.mem_range,
-      not_exists] at c1 c2 c3 c4
-    refine ⟨h1, h2, c1.1, c1.2, c2, c3, fun i hi => c4.1 i hi, c4.2, c5⟩
+      not_exists] at c0 c1 c2 c3 c4
+    refine ⟨h1, h2, c0, c1, c2, c3, fun i hi => c4.1 i hi, c4.2, c5⟩
 
 /-- `verifyPss` (CertificateVerify, `sLen = hLen`) is `verifyPssSalt` with the hash length. -/
 theorem verifyPss_sound (pk : RSA.PublicKey) (h : RSA.Hash) (msg sig : ByteArray)
