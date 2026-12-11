@@ -1,5 +1,6 @@
 import LeanTLS.Client
 import LeanTLS.Server
+import LeanTLS.Spec.IOHandshake
 /-!
 # RFC 8446 requirements as theorems
 
@@ -13,8 +14,12 @@ What this is and is not:
 * It is our reading of the RFC sentences, stated in Lean and proved. It is not a proof against an
   independent formalisation of TLS 1.3, and it says nothing about the cryptographic strength of
   the primitives.
-* The IO loops themselves (sockets, refs, `while`) are not verified; the theorems cover the pure
-  decisions they call. "Called by" notes were checked by reading the code.
+* The connection logic is one program per operation (`clientConnect`, `serverAccept`, `writeOp`,
+  `readOp`, `keyUpdateOp`, `closeOp`, Client.lean) over an effect interface; the binaries run it
+  with socket effects through the one interpreter `Prog.interp`, and the pure model `Model.run`
+  (Spec/IOModel.lean) is the same interpreter with pure effects (`Model.run_eq_interp`). T28–T34
+  are about whole connections in that model. Trusted: the socket and transport effects, the
+  clock, `IO.Ref`, and `IO.getRandomBytes` (README).
 * `docs/rfc8446-musts.csv` maps every MUST/SHALL/REQUIRED sentence of the RFC to a requirement
   here, or says why it is not applicable, or that it is implemented but not proved, or missing.
 
@@ -45,7 +50,7 @@ changed; the first record transmitted under a particular traffic key MUST use se
 
 Proved: a direction made from a traffic secret (`Dir.ofSecret`, used for the handshake keys, the
 application keys and after every KeyUpdate, in `connect`, `Server.accept` and both
-`handlePostHandshake`s) has sequence number 0 and a 12-byte IV. -/
+`handlePost`) has sequence number 0 and a 12-byte IV. -/
 theorem T2_ofSecret (sec : ByteArray) :
     (Dir.ofSecret sec).seq = 0 ∧ (Dir.ofSecret sec).keys.iv.size = 12 := by
   refine ⟨rfl, ?_⟩
@@ -202,8 +207,8 @@ theorem sealAll_spec (d : Dir) (ty : UInt8) (data out : ByteArray) (d' : Dir)
   exact ⟨cs, rs, h1, h2, fun c hc => by have := h3 c hc; simpa using this⟩
 
 /-- Successive writes on one connection, each through `Dir.sendStep` with the direction the
-previous one returned (what both `Conn`s do: every `sendRecord`/`sendRecords`/`write` stores the
-direction `Dir.sendStep` returns, with `IO.Ref.modifyGet`). The result is the bytes each write
+previous one returned (what the engine does: `sendSealed` and `closeOp` store the direction
+`Dir.sendStep` returns before sending; `T31_seal_inv` proves it for whole connections). The result is the bytes each write
 sends. -/
 def writeRun (d : Dir) : List (UInt8 × ByteArray) → Option (List ByteArray × Dir)
   | [] => some ([], d)
@@ -299,8 +304,8 @@ length MUST terminate the connection with a "record_overflow" alert." (TLSPlaint
 "An endpoint that receives a record from its peer with TLSCiphertext.length larger than
 2^14 + 256 octets MUST terminate the connection with a "record_overflow" alert."
 
-Proved: `checkRecordLen` (called on every received record header by `LeanTLS.readRecord` and
-`Server.readRecord`, which then fail the connection) accepts exactly the lengths up to 2^14 + 256
+Proved: `checkRecordLen` (called on every received record header by `takeRecord` in the engine's `readRecord`, which both
+sides use; the callers then fail the connection) accepts exactly the lengths up to 2^14 + 256
 for protected records (outer type 23) and up to 2^14 for all other records, and otherwise answers
 `record_overflow` (22). -/
 theorem T3_record_length (ty len : Nat) :
@@ -1369,7 +1374,7 @@ server has negotiated TLS 1.3 and receives a ClientHello at any other time, it M
 connection with an "unexpected_message" alert."
 
 Proved for `postHandshake` (called on every post-handshake message by both
-`handlePostHandshake`s; on `keyUpdate` they switch the receiving key, and on a request send a
+`handlePost`; on `keyUpdate` they switch the receiving key, and on a request send a
 KeyUpdate under the old sending key before switching it): a KeyUpdate is acted on only if it is
 the last message of its record and its body is the single byte 0 or 1; any other byte is
 `illegal_parameter` (47); every message type other than KeyUpdate (and, for the client,
@@ -1968,9 +1973,9 @@ but close_notify (warning, 1), then `a`; `alertRecord none a` (used only before 
 keys) is the plaintext record `21 ‖ 0x0303 ‖ 2 ‖ body`; `alertRecord (some d) a` is sealed
 (T7b); the read path sends an alert exactly for the errors it detects (`readOutcome_alert`); and
 a post-handshake CertificateRequest (13) is `unexpected_message` for the client (T20), which
-`handlePostHandshake` sends sealed under the application key before failing. Which alert each
+`handlePost` sends sealed under the application key before failing (`markFailed_alert`, T33). Which alert each
 handshake error sends is the code the pure step returns (`helloStep`: T12–T14, `flightStep`:
-T15–T18, `checkHsCCS`: T8); the IO sends it with `abortWith`/`failWith` (checked by reading). -/
+T15–T18, `checkHsCCS`: T8); the engine sends it with `clientAbort`/`sFail` → `markFailed` (T33: one sealed record once keys are installed). -/
 theorem T27_alerts (a : Nat) (ha : a < 256) (body rest : ByteArray) :
     ((alertBody a).size = 2 ∧ rd8 (alertBody a) 0 = (if a = 0 then 1 else 2) ∧
       rd8 (alertBody a) 1 = a) ∧
@@ -1978,5 +1983,171 @@ theorem T27_alerts (a : Nat) (ha : a < 256) (body rest : ByteArray) :
     postHandshake true 13 body rest = .fatal 10 ∧
     readOutcome (.fatal a) = .fail s!"TLS: {alertName a}" (some a) :=
   ⟨alertBody_fields a ha, rfl, by simp [postHandshake], rfl⟩
+
+
+/-! ## T28–T34: whole connections in the model (Spec/IOModel, IOPaths, IOHandshake) -/
+
+open Model in
+/-- **T28 — one engine; the binaries run it; nothing persists between connections.**
+The client and server IO operations are the engine programs interpreted with socket effects;
+`Model.run` is the same interpreter with pure effects. Each handshake starts from the empty state
+(`setSt {}`), so whatever state a world holds before, the run is the same (§4: a connection's
+keys and state are its own). -/
+theorem T28_engine (c : Conn) (sc : Server.Conn) (data : ByteArray) (req : Bool) (p : Prog α) (w : World)
+    (host : String) (roots : List X509.Cert) (ins : Bool) (ms total : Nat) (s : St)
+    (pick : Option String → Option Server.Identity) :
+    c.write data = (writeOp data).interp c.effects ∧ c.keyUpdate req = (keyUpdateOp req).interp c.effects ∧
+    sc.write data = (writeOp data).interp sc.effects ∧ sc.keyUpdate req = (keyUpdateOp req).interp sc.effects ∧
+    sc.close = closeOp.interp sc.effects ∧
+    run p w = ((p.interp modelEffects).run w).run ∧
+    run (clientConnect host roots ins ms total) { w with st := s } = run (clientConnect host roots ins ms total) w ∧
+    run (Server.serverAccept pick ms) { w with st := s } = run (Server.serverAccept pick ms) w :=
+  ⟨rfl, rfl, rfl, rfl, rfl, run_eq_interp p w,
+   by rw [clientConnect_eq, run_setSt_bind, run_setSt_bind],
+   by rw [show Server.serverAccept pick ms = (Eng.setSt {} >>= fun _ => _) from rfl, run_setSt_bind, run_setSt_bind]⟩
+
+open Model in
+/-- **T29 — the client's flights** (§4.1.2, §4.1.4, §4.2.2, §4.2.8). "the client MUST send a
+ClientHello when it first connects"; after a HelloRetryRequest "the client MUST send the same
+ClientHello without modification, except as follows: If a "key_share" extension was supplied in
+the HelloRetryRequest, replacing the list of shares with a list containing a single KeyShareEntry
+from the indicated group ... Including a "cookie" extension if one was provided".
+Proved for every input stream and tape: the first output is the ClientHello (random, session id,
+key from the tape); `clientHello1` passes the same random and session id on after an HRR; the
+second ClientHello is preceded by the compatibility CCS and carries the same random and session id,
+the cookie and one share for the HRR group. -/
+theorem T29_flights (host : String) (roots : List X509.Cert) (ins : Bool) (ms total : Nat) (w : World)
+    (dl : Int) (random sid ch : ByteArray) (share : ByteArray × (ByteArray → Option ByteArray))
+    (sh1 : ServerHello) (body1 : ByteArray) (g : Nat) (cookie : Option ByteArray) :
+    (∃ rest ds, (run (clientConnect host roots ins ms total) w).2.out =
+      w.out ++ plainRecords 22 0x0301 (clientHello (seg w.tape w.pos 32) (seg w.tape (w.pos + 32) 32)
+        (GROUP_X25519, (keyShare GROUP_X25519 (seg w.tape (w.pos + 32 + 32) 32)).1) host) :: rest ∧
+      (run (clientConnect host roots ins ms total) w).2.draws =
+        w.draws ++ [(w.pos, 32), (w.pos + 32, 32), (w.pos + 32 + 32, 32)] ++ ds) ∧
+    (∃ rest, (run (clientRetry host roots ins ms dl random sid ch share sh1 body1 g cookie) w).2.out =
+      w.out ++ ccsRecord :: plainRecords 22 0x0303 (clientHello random sid
+        (if g = GROUP_X25519 then (GROUP_X25519, share.1) else (g, (keyShare g (seg w.tape w.pos 32)).1))
+        host cookie) :: rest) :=
+  ⟨clientConnect_first host roots ins ms total w, clientRetry_sends host roots ins ms dl random sid ch share sh1 body1 g cookie w⟩
+
+open Model in
+/-- **T30 — fresh randomness** (§4.1.2 "32 bytes generated by a secure random number generator",
+§4.1.3, §4.2.8, Appendix C.1). The random tape is an input of the model: every run draws
+consecutive segments of it, exactly the lengths asked for, pairwise disjoint and never reused, and
+a run's result does not depend on tape bytes before the current position (`run_tape_local`). That
+the tape is uniformly random is the trusted `IO.getRandomBytes` (README). -/
+theorem T30_random (p : Prog α) (w : World) (t : Nat → UInt8) (ht : ∀ i, w.pos ≤ i → t i = w.tape i) :
+    (∃ ds, (run p w).2.draws = w.draws ++ ds ∧ (∀ x ∈ ds, w.pos ≤ x.1 ∧ x.1 + x.2 ≤ (run p w).2.pos) ∧
+      ds.Pairwise (fun x y => x.1 + x.2 ≤ y.1)) ∧
+    (run p { w with tape := t }).1 = (run p w).1 :=
+  ⟨run_draws_fresh p w, (run_tape_local p w t ht).1⟩
+
+open Model in
+/-- **T31 — keys and sequence numbers over whole connections** (§5.3: "a separate 64-bit
+sequence number ... incremented after reading or writing each record ... The first record
+transmitted under a particular traffic key MUST use sequence number 0"; §4.4.4, §7.2; mutation
+M7). `SealInv pre`: everything sent after `pre` is, epoch by epoch, the records of successive
+traffic secrets numbered 0, 1, 2, … without gap or repeat, and the stored sending direction is the
+next number of the current epoch. Every post-handshake operation (write, read with its KeyUpdate
+answers and alerts, KeyUpdate, close) preserves it. The client handshake ends by sending its
+Finished as record 0 under the client handshake secret and then installs the application secrets
+at sequence number 0 (`clientKeys_ok`), so nothing is sent under application keys before the
+Finished. -/
+theorem T31_seal_inv (pre data : ByteArray) (req t : Bool) (ms : Nat) (total : Option Nat)
+    (host roots ins dl g so tr sc sh shb) (w w' : World) (info : ClientInfo) (hf : w.st.failed = false)
+    (h : run (clientKeys host roots ins ms dl g so tr sc sh shb) w = (.ok info, w')) :
+    (Pres (SealInv pre) (writeOp data) ∧ Pres (SealInv pre) (keyUpdateOp req) ∧
+      Pres (SealInv pre) closeOp ∧ Pres (SealInv pre) (readOp t ms total)) ∧
+    ∃ shared ftr, so sh.keyShare = some shared ∧
+      w'.out = w.out ++ (if sc then [] else [ccsRecord]) ++
+        [sealedRun (handshakeSecrets shared (tr ++ hsMsg 2 shb)).clientHs 0
+          [(22, hsMsg 20 (finishedVerify (handshakeSecrets shared (tr ++ hsMsg 2 shb)).clientHs ftr))]] ∧
+      w'.st.wr = some (Dir.ofSecret (appSecrets (handshakeSecrets shared (tr ++ hsMsg 2 shb)).master ftr).1) ∧
+      w'.st.rd = Dir.ofSecret (appSecrets (handshakeSecrets shared (tr ++ hsMsg 2 shb)).master ftr).2 :=
+  ⟨⟨writeOp_pres pre data, keyUpdateOp_pres pre req, closeOp_pres pre, readOp_pres pre t ms total⟩,
+   clientKeys_ok host roots ins ms dl g so tr sc sh shb w w' info hf h⟩
+
+open Model in
+/-- **T32 — KeyUpdate** (§4.6.3: "If the request_update field is set to "update_requested", then
+the receiver MUST send a KeyUpdate of its own with request_update set to "update_not_requested"
+prior to sending its next Application Data record"; §7.2). Sending: one KeyUpdate record under the
+old key, then the next generation from sequence number 0. Receiving: the receive direction moves
+to the next generation; if asked, one KeyUpdate (not requested) under the old sending key, then the
+sending direction moves; otherwise nothing is sent. `handlePost` runs exactly this for a KeyUpdate. -/
+theorem T32_key_update (req : Bool) (sec : ByteArray) (n : Nat) (w : World) (hf : w.st.failed = false)
+    (hwr : w.st.wr = some (dirAt sec n)) (hn : n < 2 ^ 64) (t : Bool) (k : Nat) (body rest : ByteArray)
+    (hp : parseHs w.st.hsbuf = some (24, body, rest)) (hk : postHandshake t 24 body rest = .keyUpdate req) :
+    run (keyUpdateOp req) w = (.ok (), { w with
+      out := w.out ++ [sealedRun sec n [(22, hsMsg 24 (u8 (if req then 1 else 0)))]]
+      st := { w.st with wr := some (dirAt (nextTrafficSecret sec) 0) } }) ∧
+    run (onKeyUpdate req) w = (.ok (), { w with
+      out := w.out ++ (if req then [sealedRun sec n [(22, hsMsg 24 (u8 0))]] else [])
+      st := { w.st with
+        rd := w.st.rd.next
+        wr := some (if req then dirAt (nextTrafficSecret sec) 0 else dirAt sec n) } }) ∧
+    run (handlePost t (k + 1)) w =
+      run (onKeyUpdate req >>= fun _ => handlePost t k) { w with st := { w.st with hsbuf := rest } } :=
+  ⟨keyUpdateOp_sends req sec n w hf hwr hn, onKeyUpdate_spec req sec n w hf hwr hn,
+   handlePost_keyUpdate t k w body rest req hp hk⟩
+
+open Model in
+/-- **T33 — alerts, close, failure, end of data, deadlines** (§6: alerts "are encrypted as
+specified by the current connection state"; §6.1 "Each party MUST send a "close_notify" alert
+before closing its write side of the connection, unless it has already sent some error alert";
+§6.2 "Upon transmission or receipt of a fatal alert message, both parties MUST immediately close
+the connection"; §6.1 "Any data received after a closure alert has been received MUST be ignored").
+An alert is exactly one 2-byte record sealed under the current key; close sends exactly
+close_notify unless the connection failed; after a failure nothing is sent; `read` reports
+end-of-data only after close_notify (then returns it at once without receiving). The client's
+handshake and reads have deadlines: every receive is right after a clock reading before the
+deadline and waits at most until it; past the deadline nothing is received and the handshake fails. -/
+theorem T33_deadline (a : Nat) (sec : ByteArray) (n : Nat) (w : World) (hf : w.st.failed = false)
+    (hwr : w.st.wr = some (dirAt sec n)) (hn : n < 2 ^ 64) (data : ByteArray) (req t : Bool) (ms : Nat)
+    (total : Option Nat) (dl : Option Int) (host : String) (roots : List X509.Cert) (ins : Bool) (d : Int)
+    (p : Prog α) (hg : Good (some d) none p) (hc : ∀ i, w.ticks ≤ i → d ≤ w.clock i) :
+    run (markFailed (some a)) w = (.ok (), { w with
+      out := w.out ++ [sealedRun sec n [(21, alertBody a)]]
+      st := { w.st with failed := true, wr := some (dirAt sec (n + 1)) } }) ∧
+    run closeOp w = (.ok (), { w with
+      out := w.out ++ [sealedRun sec n [(21, alertBody 0)]]
+      st := { w.st with wr := some (dirAt sec (n + 1)) } }) ∧
+    (∀ w : World, w.st.failed = true →
+      (run (writeOp data) w).2.out = w.out ∧ (run (keyUpdateOp req) w).2.out = w.out ∧
+      (run closeOp w).2.out = w.out ∧ (run (readOp t ms total) w).2.out = w.out) ∧
+    (∀ k (w w' : World), run (readLoop t ms dl k) w = (.ok .eod, w') →
+      w'.st.closed = true ∧ (w.st.closed = true ∨
+        ∃ d p ty hdr body, readStep d p (some (ty, hdr, body)) = .closeNotify)) ∧
+    (∀ k (w : World), w.st.failed = false → w.st.closed = true → run (readLoop t ms dl (k + 1)) w = (.ok .eod, w)) ∧
+    Good (some d) none (clientStart host roots ins ms d) ∧
+    (run p w).2.recvs = w.recvs := by
+  refine ⟨markFailed_alert a sec n w hf hwr hn, closeOp_sends sec n w hf hwr hn, fun w hw => ?_,
+    readLoop_eod t ms dl, fun k w h1 h2 => readLoop_after_close t ms dl k w h1 h2,
+    clientStart_good host roots ins ms none, hg.run_no_recv w hc (by simp)⟩
+  have := failed_silent w hw data req t ms total
+  exact ⟨this.1, this.2.1, this.2.2.1, this.2.2.2.1⟩
+
+open Model in
+/-- **T34 — every record sent is well-formed** (§5.1: "The length MUST NOT exceed 2^14 bytes",
+content types 20–23, legacy_record_version 0x0303 except possibly the first ClientHello; §5.2:
+TLSCiphertext length at most 2^14 + 256; "Handshake messages MUST NOT ... zero-length fragments";
+§5.1 legacy_record_version "MUST be ignored"). Every byte string the client handshake, the server
+handshake and every connection operation sends, on every path, is a sequence of such records
+(including the second ClientHello with any cookie: `plainRecords` fragments it). The record reader
+gives the same result whatever the version bytes are. -/
+theorem T34_records (host : String) (roots : List X509.Cert) (ins : Bool) (ms total : Nat)
+    (pick : Option String → Option Server.Identity) (data : ByteArray) (req t : Bool) (tot : Option Nat)
+    (p : Prog α) (dl : Option Int) (l : Option Int) (hp : Good dl l p) (w : World)
+    (ty n : Nat) (v v' frag rest : ByteArray) (hty : ty < 256) (hv : v.size = 2)
+    (hv' : v'.size = 2) (hf : frag.size = n) (hn : n < 65536) :
+    Good none none (clientConnect host roots ins ms total) ∧ Good none none (Server.serverAccept pick ms) ∧
+    Good none none (writeOp data) ∧ Good none none (readOp t ms tot) ∧
+    Good none none (keyUpdateOp req) ∧ Good none none closeOp ∧
+    (∃ new, (run p w).2.out = w.out ++ new ∧ ∀ b ∈ new, Wire b) ∧
+    (takeRecord (u8 ty ++ v ++ be16 n ++ frag ++ rest)).map
+        (fun p => (p.1.map fun r => (r.1, r.2.2), p.1.toBool, if p.1.toBool then p.2 else .empty)) =
+      (takeRecord (u8 ty ++ v' ++ be16 n ++ frag ++ rest)).map
+        (fun p => (p.1.map fun r => (r.1, r.2.2), p.1.toBool, if p.1.toBool then p.2 else .empty)) :=
+  ⟨clientConnect_good _ _ _ _ _ _, serverAccept_good _ _ _, writeOp_good _ _, readOp_good _ _ _ _,
+   keyUpdateOp_good _ _, closeOp_good _, hp.run_out w, takeRecord_version ty n v v' frag rest hty hv hv' hf hn⟩
 
 end LeanTLS.Requirements
