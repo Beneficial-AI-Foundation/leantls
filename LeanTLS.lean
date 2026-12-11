@@ -4,6 +4,8 @@ import LeanTLS.SHA256
 import LeanTLS.HKDF
 import LeanTLS.ChaCha20
 import LeanTLS.Poly1305
+import LeanTLS.AES
+import LeanTLS.GCM
 import LeanTLS.AEAD
 import LeanTLS.X25519
 import LeanTLS.Record
@@ -26,4 +28,5 @@ import LeanTLS.Spec.X509
 import LeanTLS.Spec.Server
 import LeanTLS.Spec.X509Props
 import LeanTLS.Spec.KeysProps
+import LeanTLS.Spec.AESGCM
 import LeanTLS.Requirements

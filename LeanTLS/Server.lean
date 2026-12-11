@@ -57,6 +57,8 @@ structure Conn where
   /-- SNI host name the client asked for. -/
   serverName : Option String
   alpn : Bool
+  /-- Negotiated cipher suite (`pickSuite`). -/
+  cipherSuite : Nat
 
 inductive Accepted where
   | tls (c : Conn)
@@ -169,11 +171,15 @@ def accept (t : Transport) (pick : Option String → Option Identity) (ms : Nat)
   let some ident := pick ch1.serverName | return ← failPlain (some 112) "no certificate for this name"
   let scheme := ident.key.scheme
   -- Negotiate, with at most one HelloRetryRequest (§4.1.1, §4.1.4)
-  let (ch, pre, ccsSent, group, peer, alpn) ← match serverChoice ch1 scheme with
+  let (ch, pre, ccsSent, group, peer, alpn, suite) ← match serverChoice ch1 scheme with
     | .alert code => return ← failPlain (some code) s!"negotiation failed (alert {code})"
-    | .accept group peer _ alpn => pure (ch1, hsMsg 1 chBody1, false, group, peer, alpn)
+    | .accept group peer _ alpn =>
+      -- `negotiate` accepts only when `pickSuite` finds a suite (`negotiate_accept`)
+      let some suite := pickSuite ch1 | return ← failPlain (some 40) "no common cipher suite"
+      pure (ch1, hsMsg 1 chBody1, false, group, peer, alpn, suite)
     | .retry g =>
-      let hrr := helloRetryRequest ch1.sessionId g
+      let some suite := pickSuite ch1 | return ← failPlain (some 40) "no common cipher suite"
+      let hrr := helloRetryRequest ch1.sessionId g suite
       -- the compatibility CCS follows the server's first handshake message (Appendix D.4)
       t.send (record 22 hrr ++ ofHex "140303000101")
       let (ty2, chBody2, rest2) ← match ← readClientHello t rbuf ms true .empty 64 with
@@ -186,8 +192,12 @@ def accept (t : Transport) (pick : Option String → Option Identity) (ms : Nat)
         | .error e => return ← failPlain (some 50) s!"bad second ClientHello: {e}"
       match serverChoice2 ch2 g scheme with
       | .accept group peer _ alpn =>
+        -- §4.1.4: the same cipher suite as in the HelloRetryRequest
+        if let some a := checkRetrySuite suite ch2 then
+          return ← failPlain (some a) "second ClientHello leads to another cipher suite"
         -- §4.4.1: ClientHello1 is replaced by its message_hash in the transcript
-        pure (ch2, messageHash (hsMsg 1 chBody1) ++ hrr ++ hsMsg 1 chBody2, true, group, peer, alpn)
+        pure (ch2, messageHash (hsMsg 1 chBody1) ++ hrr ++ hsMsg 1 chBody2, true, group, peer, alpn,
+          suite)
       | .alert code => return ← failPlain (some code) s!"second ClientHello refused (alert {code})"
       | .retry _ => return ← failPlain (some 47) "second ClientHello refused"
   -- Ephemeral key exchange
@@ -200,13 +210,14 @@ def accept (t : Transport) (pick : Option String → Option Identity) (ms : Nat)
       (p, EC.p256Shared d peer)
   let some shared := shared? | return ← failPlain (some 47) "invalid key share"
   let srvRandom ← IO.getRandomBytes 32
-  let sh := serverHello srvRandom ch.sessionId group pub
+  let sh := serverHello srvRandom ch.sessionId group pub suite
+  let keyLen := suiteKeyLen suite
   let transcript := pre ++ sh
   let secrets := handshakeSecrets shared transcript
   let salt ← IO.getRandomBytes 32
   let some (flight, transcript) := serverFlight secrets transcript ident.chain ident.key alpn salt
     | return ← failPlain (some 80) "signing failed"
-  let some (sealed, sHs) := (Dir.ofSecret secrets.serverHs).sealAll 22 flight
+  let some (sealed, sHs) := (Dir.ofSecret secrets.serverHs keyLen).sealAll 22 flight
     | return ← failPlain (some 80) "sealing failed"
   t.send (record 22 sh ++ (if ccsSent then ByteArray.empty else ofHex "140303000101") ++ sealed)
   -- From here on alerts are sealed under the server handshake key (after the flight's records).
@@ -216,7 +227,7 @@ def accept (t : Transport) (pick : Option String → Option Identity) (ms : Nat)
   -- Client Finished (`checkFinished`); it must end its record (§5.1)
   let earlyOffered := ch.extTypes.contains 42
   let mut cbuf := ByteArray.empty
-  let mut rd := Dir.ofSecret secrets.clientHs
+  let mut rd := Dir.ofSecret secrets.clientHs keyLen
   let mut finished := false
   let mut skipped := 0
   for _ in [0:256] do
@@ -251,12 +262,13 @@ def accept (t : Transport) (pick : Option String → Option Identity) (ms : Nat)
   return .tls {
     t, rbuf
     hsbuf := ← IO.mkRef ByteArray.empty
-    rd := ← IO.mkRef (Dir.ofSecret cAp)
-    wr := ← IO.mkRef (Dir.ofSecret sAp)
+    rd := ← IO.mkRef (Dir.ofSecret cAp keyLen)
+    wr := ← IO.mkRef (Dir.ofSecret sAp keyLen)
     closed := ← IO.mkRef false
     failed := ← IO.mkRef false
     serverName := ch.serverName
-    alpn }
+    alpn
+    cipherSuite := suite }
 
 namespace Conn
 
@@ -295,10 +307,10 @@ partial def handlePostHandshake (c : Conn) : Async Unit := do
     c.hsbuf.set rest
     match postHandshake false ty body rest with
     | .keyUpdate requested =>
-      c.rd.modify fun d => Dir.ofSecret (nextTrafficSecret d.secret)
+      c.rd.modify Dir.next
       if requested then
         c.sendRecords 22 (hsMsg 24 (u8 0))   -- under the old key (§4.6.3), then switch
-        c.wr.modify fun d => Dir.ofSecret (nextTrafficSecret d.secret)
+        c.wr.modify Dir.next
     | .ignore => pure ()
     | .fatal a => c.failWith s!"TLS: unexpected post-handshake message {ty}" (some a)
     handlePostHandshake c

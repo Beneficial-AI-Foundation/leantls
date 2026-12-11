@@ -484,6 +484,8 @@ structure Transport where
   certCount : Nat := 0
   verified : Bool := false
   group : String := ""
+  /-- Cipher suite name (`TLS13.suiteName`). -/
+  cipher : String := ""
   /-- Leaf certificate subject names, when verified. -/
   names : List String := []
 
@@ -541,7 +543,8 @@ def fetchOnce (cfg : TlsConfig) (u : Url) : IO (Response × Transport) := do
     c.close
     match finishRead raw e with
     | .ok r => return (r, { tls := true, certCount := c.peerCerts.length, verified := c.verified,
-                            group := c.group, names := (c.leaf.map (·.dnsNames)).getD [] })
+                            group := c.group, cipher := LeanTLS.TLS13.suiteName c.cipherSuite,
+                            names := (c.leaf.map (·.dnsNames)).getD [] })
     | .error e => throw <| IO.userError e
   else
     let sock ← LeanTLS.tcpConnect u.host port

@@ -59,8 +59,15 @@ structure Dir where
   secret : ByteArray
   seq : Nat
 
-/-- A fresh direction for a traffic secret: sequence number 0 (§5.3). -/
-def Dir.ofSecret (s : ByteArray) : Dir := { keys := trafficKeys s, secret := s, seq := 0 }
+/-- A fresh direction for a traffic secret: sequence number 0 (§5.3), AEAD key of `keyLen`
+    bytes (`suiteKeyLen` of the negotiated suite: 16 selects AES-128-GCM, 32 ChaCha20-Poly1305,
+    `AEAD.sealMsg_gcm`). -/
+def Dir.ofSecret (s : ByteArray) (keyLen : Nat) : Dir :=
+  { keys := trafficKeys s keyLen, secret := s, seq := 0 }
+
+/-- The direction after a KeyUpdate (§4.6.3, §7.2): the next traffic secret, a fresh key of the
+    same length (so the same AEAD), sequence number 0. -/
+def Dir.next (d : Dir) : Dir := Dir.ofSecret (nextTrafficSecret d.secret) d.keys.key.size
 
 /-- Sequence numbers are 64-bit and MUST NOT wrap (§5.3): `seq` must stay below this. -/
 def seqLimit : Nat := 2 ^ 64
@@ -171,14 +178,15 @@ def extCheck (offered allowed types : List Nat) : Option Nat :=
     TLS ≤ 1.2: the §4.1.3 downgrade sentinel → `illegal_parameter`, otherwise `protocol_version`;
     a selected version other than 0x0304 → `illegal_parameter`); §4.1.3 (session id echo, cipher
     suite offered, compression 0 → `illegal_parameter`); §4.2 (`extCheck`). -/
-def checkHelloCommon (sid : ByteArray) (allowed : List Nat) (sh : ServerHello) : Option Nat :=
+def checkHelloCommon (sid : ByteArray) (allowed : List Nat) (sh : ServerHello)
+    (suites : List Nat := supportedSuites) : Option Nat :=
   if sh.legacyVersion ≤ 0x0300 then some 70
   else if !sh.extTypes.contains 43 then
     let tail := sh.random.extract 24 32
     if tail = downgradeTLS12 ∨ tail = downgradeTLS11 then some 47 else some 70
   else if sh.version ≠ 0x0304 then some 47
   else if sh.sessionIdEcho ≠ sid then some 47
-  else if sh.cipherSuite ≠ TLS_CHACHA20_POLY1305_SHA256 then some 47
+  else if !suites.contains sh.cipherSuite then some 47
   else if sh.compression ≠ 0 then some 47
   else extCheck offeredExts allowed sh.extTypes
 
@@ -195,12 +203,13 @@ inductive HelloStep where
 
 /-- The client's decision on a ServerHello or HelloRetryRequest `sh`. `sid` is the session id we
     sent, `group` the group of the key share in our latest ClientHello, `hrr` the
-    HelloRetryRequest already received (if any). `connect` calls this on every ServerHello. -/
-def helloStep (sid : ByteArray) (group : Nat) (hrr : Option ServerHello) (sh : ServerHello) :
-    HelloStep :=
+    HelloRetryRequest already received (if any), `suites` the cipher suites we offered.
+    `connect` calls this on every ServerHello. -/
+def helloStep (sid : ByteArray) (group : Nat) (hrr : Option ServerHello) (sh : ServerHello)
+    (suites : List Nat := supportedSuites) : HelloStep :=
   if sh.isHRR then
     if hrr.isSome then .abort 10                          -- §4.1.4: second HelloRetryRequest
-    else match checkHelloCommon sid [43, 51, 44] sh with
+    else match checkHelloCommon sid [43, 51, 44] sh suites with
       | some a => .abort a
       | none =>
         if sh.extTypes.contains 51 then
@@ -211,7 +220,7 @@ def helloStep (sid : ByteArray) (group : Nat) (hrr : Option ServerHello) (sh : S
         else if sh.cookie.isSome then .retry group sh.cookie
         else .abort 47                                      -- §4.1.4: would not change the ClientHello
   else
-    match checkHelloCommon sid [43, 51] sh with
+    match checkHelloCommon sid [43, 51] sh suites with
     | some a => .abort a
     | none =>
       if !sh.extTypes.contains 51 then .abort 109           -- (EC)DHE needs key_share
@@ -450,6 +459,8 @@ structure Conn where
   leaf : Option X509.Cert
   /-- Key-exchange group used. -/
   group : String
+  /-- Negotiated cipher suite (TLS_CHACHA20_POLY1305_SHA256 or TLS_AES_128_GCM_SHA256). -/
+  cipherSuite : Nat
 
 def tlsError (msg : String) : IO α := throw <| IO.userError s!"TLS: {msg}"
 
@@ -556,9 +567,12 @@ def mkShare (group : Nat) : IO (Nat × ByteArray × (ByteArray → Option ByteAr
     The server must present a certificate chain that `X509.validate` accepts against `trust`
     (system roots by default) and a valid CertificateVerify signature, unless `insecure`.
     Protocol decisions: `helloStep` on each ServerHello, `flightStep` on each message of the
-    encrypted flight, `Dir.open` on each protected record, `Dir.seal` for our Finished. -/
+    encrypted flight, `Dir.open` on each protected record, `Dir.seal` for our Finished.
+    `suites`: the cipher suites to offer, in order (`offeredSuites`: unsupported ones are
+    dropped; by default ChaCha20-Poly1305, then AES-128-GCM). -/
 def connect (host : String) (port : UInt16 := 443) (trust : Option TrustStore := none)
-    (insecure : Bool := false) : IO Conn := do
+    (insecure : Bool := false) (suites : List Nat := supportedSuites) : IO Conn := do
+  let suites := offeredSuites suites
   let store ← if insecure then pure { roots := [] } else match trust with
     | some t => pure t
     | none => TrustStore.load
@@ -568,14 +582,14 @@ def connect (host : String) (port : UInt16 := 443) (trust : Option TrustStore :=
   let sid ← IO.getRandomBytes 32
   -- ClientHello 1 (X25519 share; P-256 also advertised)
   let mut (group, pub, sharedOf) ← mkShare GROUP_X25519
-  let mut ch := clientHello random sid (group, pub) host
+  let mut ch := clientHello random sid (group, pub) host none suites
   sendRaw sock (u8 22 ++ be16 0x0301 ++ be16 ch.size ++ ch)
   let mut transcript := ch
   let mut sentCCS := false
   let (sh1, body1) ← readServerHello sock rbuf
   let mut sh := sh1
   let mut shBody := body1
-  match helloStep sid group none sh1 with
+  match helloStep sid group none sh1 suites with
   | .abort a => abortWith sock none a "ServerHello rejected"
   | .proceed => pure ()
   | .retry g cookie =>
@@ -584,26 +598,28 @@ def connect (host : String) (port : UInt16 := 443) (trust : Option TrustStore :=
       let (g', p, f) ← mkShare g
       group := g'; pub := p; sharedOf := f
     transcript := messageHash ch ++ hsMsg 2 body1
-    ch := clientHello random sid (group, pub) host cookie
+    ch := clientHello random sid (group, pub) host cookie suites
     sendRaw sock (ofHex "140303000101")   -- middlebox-compat CCS (Appendix D.4)
     sentCCS := true
     sendRaw sock (u8 22 ++ be16 0x0303 ++ be16 ch.size ++ ch)
     transcript := transcript ++ ch
     let (sh2, body2) ← readServerHello sock rbuf
-    match helloStep sid group (some sh1) sh2 with
+    match helloStep sid group (some sh1) sh2 suites with
     | .proceed => sh := sh2; shBody := body2
     | .abort a => abortWith sock none a "ServerHello after HelloRetryRequest rejected"
     | .retry .. => abortWith sock none 10 "second HelloRetryRequest"
   let some shared := sharedOf sh.keyShare | abortWith sock none 47 "invalid server key share"
   transcript := transcript ++ hsMsg 2 shBody
   let secrets := handshakeSecrets shared transcript
+  -- the suite `helloStep` accepted (one we offered) fixes the AEAD key length
+  let keyLen := suiteKeyLen sh.cipherSuite
   -- From here on the client has handshake keys: its alerts are protected (`alertRecord`).
-  let hsWr := some (Dir.ofSecret secrets.clientHs)
+  let hsWr := some (Dir.ofSecret secrets.clientHs keyLen)
   let now ← unixNow
   let validate : Option (List ByteArray → Except String X509.Cert) :=
     if insecure then none else some (fun certs => X509.validate store.roots certs host now)
   -- Encrypted server flight: EncryptedExtensions, Certificate, CertificateVerify, Finished
-  let mut rd := Dir.ofSecret secrets.serverHs
+  let mut rd := Dir.ofSecret secrets.serverHs keyLen
   let mut buf := ByteArray.empty
   let mut f : Flight := { transcript }
   while f.st != .connected do
@@ -639,21 +655,22 @@ def connect (host : String) (port : UInt16 := 443) (trust : Option TrustStore :=
   -- Client: middlebox-compat CCS (unless already sent), then Finished
   unless sentCCS do sendRaw sock (ofHex "140303000101")
   let cfin := hsMsg 20 (finishedVerify secrets.clientHs f.transcript)
-  let some (cfinRec, _) := (Dir.ofSecret secrets.clientHs).seal 22 cfin
+  let some (cfinRec, _) := (Dir.ofSecret secrets.clientHs keyLen).seal 22 cfin
     | abortWith sock hsWr 80 "sealing the Finished failed"
   sendRaw sock cfinRec
   let (cAp, sAp) := appSecrets secrets.master f.transcript
   return {
     host, sock, rbuf
     hsbuf := ← IO.mkRef ByteArray.empty
-    rd := ← IO.mkRef (Dir.ofSecret sAp)
-    wr := ← IO.mkRef (Dir.ofSecret cAp)
+    rd := ← IO.mkRef (Dir.ofSecret sAp keyLen)
+    wr := ← IO.mkRef (Dir.ofSecret cAp keyLen)
     closed := ← IO.mkRef false
     failed := ← IO.mkRef false
     peerCerts := f.certs
     verified := !insecure
     leaf := f.leaf
-    group := if group == GROUP_X25519 then "X25519" else "P-256" }
+    group := if group == GROUP_X25519 then "X25519" else "P-256"
+    cipherSuite := sh.cipherSuite }
 
 namespace Conn
 
@@ -695,10 +712,10 @@ partial def handlePostHandshake (c : Conn) : IO Unit := do
     match postHandshake true ty body rest with
     | .ignore => pure ()  -- NewSessionTicket: no resumption support, ignore
     | .keyUpdate requested =>
-      c.rd.modify fun d => Dir.ofSecret (nextTrafficSecret d.secret)
+      c.rd.modify Dir.next
       if requested then
         c.sendRecord 22 (hsMsg 24 (u8 0))   -- sent under the old key, then switch (§4.6.3)
-        c.wr.modify fun d => Dir.ofSecret (nextTrafficSecret d.secret)
+        c.wr.modify Dir.next
     | .fatal a => c.failWith s!"TLS: {alertName a}: post-handshake message {ty}" (some a)
     handlePostHandshake c
 
