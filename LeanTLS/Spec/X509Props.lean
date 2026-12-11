@@ -15,10 +15,10 @@ import LeanTLS.X509
   certificate sent, parses, is in its validity period, has no unknown critical extension,
   names the host (`NameOk`), allows serverAuth and, if it has keyUsage, digitalSignature; and there are intermediates `i₁ … iₖ` (k ≤ 8), each one
   of the certificates the server sent, such that every certificate is signed by the next one's
-  key with matching names, every `iⱼ` is a CA (`cA=TRUE`, `keyCertSign` if `keyUsage` is present)
+  key with matching names (`Der.NameMatch`, RFC 5280 §7.1 as a strict subset), every `iⱼ` is a CA (`cA=TRUE`, `keyCertSign` if `keyUsage` is present)
   in its validity period without unknown critical extensions, with serverAuth or
   anyExtendedKeyUsage if it has extendedKeyUsage, whose name constraints the leaf's names
-  satisfy (`CaValid`, `NcOk`), and with `pathLenConstraint ≥ j - 1` (the number of
+  satisfy (`CaValid`, `NcOk`), as do the names of every certificate below it, and with `pathLenConstraint ≥ j - 1` (the number of
   intermediates below it), and the top certificate is a trusted root or is signed by a trusted
   root that is itself `CaValid`.
 * `validate_cas`: the same for every CA of the path, stated on its own.
@@ -26,11 +26,14 @@ import LeanTLS.X509
 * `pathLen_at`: in such a path the CA at position `k` (k intermediates below it) has
   `pathLen ≥ k` if it has one.
 * `validate_sigChecks`: path building does at most `9 · (8 + roots.length)` signature checks,
-  whatever the server sends; `search` gets no certificates or keys (only Booleans and
-  pathLen values) and recurses on a fuel of at most 9.
+  whatever the server sends; `dfs` checks no signatures (only Booleans, pathLen values and name
+  constraints) and recurses on a fuel of at most 9.
+* `validate_nc`: every CA's name constraints hold for every certificate below it in the path
+  (RFC 5280 §6.1.3 (b),(c)), and the signing trust anchor's for the whole path.
 
-Signature verification (`signedBy`) is used as a black box: these theorems say *which*
-signatures were checked, not that RSA/ECDSA verification is correct.
+These theorems say *which* signatures were checked (`signedBy`); what `signedBy` accepts is
+proved in `LeanTLS.Spec.SigSound` (`signedBy_sound`: RSASSA-PSS, RSASSA-PKCS1-v1_5 or ECDSA
+on P-256/P-384/P-521 against their specifications).
 -/
 namespace LeanTLS.X509
 
@@ -315,24 +318,31 @@ structure CaValid (now : Int) (leaf ca : Cert) : Prop where
   serverAuth : ca.ekuServerAuth ≠ some false
   nameConstraints : NcOk ca leaf
 
-/-- `c` is a trusted root itself, or a trusted root that is a valid CA (`CaValid`) with `c`'s
-    issuer name signed it. -/
-def Anchored (roots : List Cert) (now : Int) (leaf c : Cert) : Prop :=
-  ∃ r ∈ roots, r.der = c.der ∨ (r.subject = c.issuer ∧ signedBy c r.key = true ∧ CaValid now leaf r)
+/-- `c`, the top of the path `path` (`c` and every certificate below it), is a trusted root
+    itself, or a trusted root that is a valid CA (`CaValid`), whose subject name matches `c`'s
+    issuer name (`Der.NameMatch`) and whose name constraints every certificate of the path
+    satisfies, signed it. -/
+def Anchored (roots : List Cert) (now : Int) (leaf c : Cert) (path : List Cert) : Prop :=
+  ∃ r ∈ roots, r.der = c.der ∨ (Der.NameMatch r.subjectName c.issuerName ∧
+    signedBy c r.key = true ∧ CaValid now leaf r ∧ ∀ x ∈ path, NcOk r x)
 
 /-- `ca` legitimately issued `child` in a path for `leaf`, where `depth` intermediates lie below
     `ca` in the path. -/
 structure IssuerValid (now : Int) (leaf child ca : Cert) (depth : Nat) : Prop where
-  name : ca.subject = child.issuer
+  name : Der.NameMatch ca.subjectName child.issuerName
   signature : signedBy child ca.key = true
   valid : CaValid now leaf ca
   pathLen : ∀ pl, ca.pathLen = some pl → depth ≤ pl
 
-/-- `PathUp roots now leaf c d [i₁, …, iₖ]`: `i₁` issued `c` (with `d` intermediates below `i₁`),
-    `i₂` issued `i₁`, …, and the top certificate is `Anchored`. -/
-def PathUp (roots : List Cert) (now : Int) (leaf : Cert) : Cert → Nat → List Cert → Prop
-  | c, _, [] => Anchored roots now leaf c
-  | c, d, i :: is => IssuerValid now leaf c i d ∧ PathUp roots now leaf i (d + 1) is
+/-- `PathUp roots now leaf below c d [i₁, …, iₖ]`: `i₁` issued `c` (with `d` intermediates below
+    `i₁`) and `c` and every certificate in `below` (those under `c` in the path) satisfy `i₁`'s
+    name constraints (RFC 5280 §6.1.3 (b),(c)), `i₂` issued `i₁` likewise, …, and the top
+    certificate is `Anchored` for the whole path. -/
+def PathUp (roots : List Cert) (now : Int) (leaf : Cert) :
+    List Cert → Cert → Nat → List Cert → Prop
+  | below, c, _, [] => Anchored roots now leaf c (c :: below)
+  | below, c, d, i :: is => IssuerValid now leaf c i d ∧ (∀ x ∈ c :: below, NcOk i x) ∧
+      PathUp roots now leaf (c :: below) i (d + 1) is
 
 /-- The leaf names the host: an IP address host (`IP.hostIP host = some ip`) by an iPAddress
     entry with exactly those bytes; any other host is not an IP literal and matches a dNSName
@@ -367,23 +377,41 @@ def ValidPath (roots : List Cert) (now : Int) (host : String) (chain : List Byte
     (leaf : Cert) : Prop :=
   ∃ leafDer, chain.head? = some leafDer ∧ parse leafDer = .ok leaf ∧ LeafValid now host leaf ∧
     ∃ ints : List Cert, ints.length ≤ maxPool ∧
-      (∀ x ∈ ints, ∃ d ∈ chain.drop 1, parse d = .ok x) ∧ PathUp roots now leaf leaf 0 ints
+      (∀ x ∈ ints, ∃ d ∈ chain.drop 1, parse d = .ok x) ∧ PathUp roots now leaf [] leaf 0 ints
 
 /-- **pathLenConstraint, RFC 5280 §4.2.1.9**: the CA at position `k` of a path (with `d + k`
     intermediates below it) has `pathLen ≥ d + k` if it has one. -/
 theorem pathLen_at (roots : List Cert) (now : Int) (leaf : Cert) :
-    ∀ (ints : List Cert) (c : Cert) (d : Nat), PathUp roots now leaf c d ints →
+    ∀ (ints below : List Cert) (c : Cert) (d : Nat), PathUp roots now leaf below c d ints →
       ∀ (k : Nat) (hk : k < ints.length) (pl : Nat), ints[k].pathLen = some pl → d + k ≤ pl := by
   intro ints
   induction ints with
-  | nil => intro _ _ _ k hk; simp at hk
+  | nil => intro _ _ _ _ k hk; simp at hk
   | cons i is ih =>
-    intro c d h k hk pl hpl
+    intro below c d h k hk pl hpl
     cases k with
     | zero => simpa using h.1.pathLen pl hpl
     | succ k =>
-      have := ih i (d + 1) h.2 k (by simpa using hk) pl hpl
+      have := ih (c :: below) i (d + 1) h.2.2 k (by simpa using hk) pl hpl
       omega
+
+/-- **Name constraints apply to every certificate below a CA** (RFC 5280 §6.1.3 (b),(c)): in a
+    path, the CA at position `k` has the certificates below it (`(ints.take k).reverse`, then
+    `c` and `below`) inside its name constraints. -/
+theorem pathUp_nc (roots : List Cert) (now : Int) (leaf : Cert) :
+    ∀ (ints below : List Cert) (c : Cert) (d : Nat), PathUp roots now leaf below c d ints →
+      ∀ (k : Nat) (hk : k < ints.length), ∀ x ∈ (ints.take k).reverse ++ c :: below,
+        NcOk ints[k] x := by
+  intro ints
+  induction ints with
+  | nil => intro _ _ _ _ k hk; simp at hk
+  | cons i is ih =>
+    intro below c d h k hk x hx
+    cases k with
+    | zero => simpa using h.2.1 x (by simpa using hx)
+    | succ k =>
+      refine ih (c :: below) i (d + 1) h.2.2 k (by simpa using hk) x ?_
+      simpa [List.take_succ_cons, List.reverse_cons, List.append_assoc] using hx
 
 theorem caValid_of (now : Int) (leaf i : Cert) (h1 : issuerOk now i = true)
     (h2 : ncOk i leaf = true) : CaValid now leaf i := by
@@ -393,90 +421,83 @@ theorem caValid_of (now : Int) (leaf i : Cert) (h1 : issuerOk now i = true)
   · intro ku hku; rw [hku] at hk; simpa using hk
   · intro hf; rw [hf] at he; simp at he
 
+theorem issues_sound' (now : Int) (leaf i c : Cert) (h : issues now leaf i c = true) :
+    Der.NameMatch i.subjectName c.issuerName ∧ signedBy c i.key = true ∧ CaValid now leaf i := by
+  simp only [issues, Bool.and_eq_true] at h
+  obtain ⟨⟨⟨h1, h2⟩, h3⟩, h4⟩ := h
+  exact ⟨(Der.nameMatch_iff _ _).1 h1, h4, caValid_of now leaf i h2 h3⟩
+
 theorem issues_sound (now : Int) (leaf i c : Cert) (d : Nat) (h : issues now leaf i c = true)
     (hp : pathLenOk i.pathLen d = true) : IssuerValid now leaf c i d := by
-  simp only [issues, Bool.and_eq_true, beq_iff_eq] at h
-  obtain ⟨⟨⟨h1, h2⟩, h3⟩, h4⟩ := h
-  refine ⟨h1, h4, caValid_of now leaf i h2 h3, ?_⟩
+  obtain ⟨h1, h2, h3⟩ := issues_sound' now leaf i c h
+  refine ⟨h1, h2, h3, ?_⟩
   intro pl hpl; rw [pathLenOk, hpl] at hp; simpa using hp
 
-theorem anchored_sound (roots : List Cert) (now : Int) (leaf c : Cert)
-    (h : anchored now leaf roots c = true) : Anchored roots now leaf c := by
-  simp only [anchored, rootRow, Bool.or_eq_true, List.any_eq_true, beq_iff_eq, List.mem_map,
-    id_eq] at h
-  rcases h with ⟨r, hr, he⟩ | ⟨b, ⟨r, hr, hb⟩, rfl⟩
-  · exact ⟨r, hr, .inl he⟩
-  · simp only [issues, Bool.and_eq_true, beq_iff_eq] at hb
-    obtain ⟨⟨⟨h1, h2⟩, h3⟩, h4⟩ := hb
-    exact ⟨r, hr, .inr ⟨h1, h4, caValid_of now leaf r h2 h3⟩⟩
+theorem all_ncOk {i : Cert} {path : List Cert} (h : path.all (ncOk i ·) = true) :
+    ∀ x ∈ path, NcOk i x := by
+  simp only [List.all_eq_true] at h
+  exact fun x hx => ncOk_sound i x (h x hx)
 
 section search
 variable (roots pool : List Cert) (now : Int) (leaf : Cert)
 
-/-- Search invariant: node `c` reached at `depth` has a path from the leaf below it, so any
-    valid continuation above it gives a full path. -/
-def Reach (c depth : Nat) : Prop :=
-  ∀ cert, (leaf :: pool)[c]? = some cert →
-    ∀ tail : List Cert, (∀ x ∈ tail, x ∈ pool) → PathUp roots now leaf cert depth tail →
-      ∃ full : List Cert, full.length = depth + tail.length ∧ (∀ x ∈ full, x ∈ pool) ∧
-        PathUp roots now leaf leaf 0 full
+/-- The search's bookkeeping vectors (see `chainOk`). -/
+abbrev topV : List Bool := (leaf :: pool).map fun c => roots.any (fun r => r.der == c.der)
+abbrev rootV : List (List Bool) := (leaf :: pool).map (rootRow now leaf roots)
 
-theorem search_sound (fuel : Nat) : ∀ (frontier seen : List Nat) (depth : Nat),
-    (∀ c ∈ frontier, Reach roots pool now leaf c depth) → depth + fuel ≤ pool.length + 1 →
-    search (pool.map (·.pathLen)) (edgeMatrix now leaf pool)
-      ((leaf :: pool).map (anchored now leaf roots)) fuel frontier seen depth = true →
+/-- **Soundness of the depth-first search.** At a node `c` holding `cert` with the certificates
+    `below` under it, if every valid continuation above `cert` extends to a full path from the
+    leaf, an accepting search yields a full path. -/
+theorem dfs_sound (fuel : Nat) : ∀ (c : Nat) (onPath : List Nat) (cert : Cert) (below : List Cert),
+    (leaf :: pool)[c]? = some cert →
+    (∀ tail : List Cert, (∀ x ∈ tail, x ∈ pool) → PathUp roots now leaf below cert below.length tail →
+      ∃ full : List Cert, full.length = below.length + tail.length ∧ (∀ x ∈ full, x ∈ pool) ∧
+        PathUp roots now leaf [] leaf 0 full) →
+    below.length + fuel ≤ pool.length + 1 →
+    dfs roots pool (edgeMatrix now leaf pool) (topV roots pool leaf) (rootV roots pool now leaf)
+      fuel c onPath (cert :: below) = true →
     ∃ full : List Cert, full.length ≤ pool.length ∧ (∀ x ∈ full, x ∈ pool) ∧
-      PathUp roots now leaf leaf 0 full := by
+      PathUp roots now leaf [] leaf 0 full := by
   induction fuel with
-  | zero => intro _ _ _ _ _ h; simp [search] at h
+  | zero => intro _ _ _ _ _ _ _ h; simp [dfs] at h
   | succ fuel ih =>
-    intro frontier seen depth hR hd h
-    simp only [search, Bool.or_eq_true, List.any_eq_true, Bool.and_eq_true] at h
-    rcases h with ⟨c, hc, ha⟩ | ⟨_, h⟩
-    · rw [List.getD_eq_getElem?_getD, List.getElem?_map] at ha
-      cases hcert : (leaf :: pool)[c]? with
-      | none => simp [hcert] at ha
-      | some cert =>
-        simp only [hcert, Option.map_some, Option.getD_some] at ha
-        obtain ⟨full, hl, hm, hp⟩ := hR c hc cert hcert [] (by simp) (anchored_sound roots now leaf cert ha)
-        exact ⟨full, by simp at hl; omega, hm, hp⟩
-    · refine ih _ _ _ ?_ (by omega) h
-      intro c' hc'
-      simp only [List.mem_filterMap, List.mem_range, List.length_map, Option.ite_none_right_eq_some,
-        Option.some.injEq, Bool.not_eq_true'] at hc'
-      obtain ⟨j, hj, ⟨⟨_, hpl⟩, c, hc, he⟩, rfl⟩ := hc'
-      rw [List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_eq_getElem hj] at hpl
-      simp only [Option.map_some, Option.getD_some] at hpl
-      obtain ⟨cert, hcert, he⟩ : ∃ cert, (leaf :: pool)[c]? = some cert ∧
-          issues now leaf pool[j] cert = true := by
-        simp only [edgeMatrix, List.getD_eq_getElem?_getD, List.getElem?_map] at he
-        cases hcert : (leaf :: pool)[c]? with
-        | none => simp [hcert] at he
-        | some cert =>
-          refine ⟨cert, rfl, ?_⟩
-          simpa [hcert, List.getElem?_eq_getElem hj] using he
-      · intro cert' hcert' tail htail hpath
-        simp only [List.getElem?_cons_succ, List.getElem?_eq_getElem hj, Option.some.injEq] at hcert'
-        subst hcert'
-        have hiv := issues_sound now leaf pool[j] cert depth he hpl
-        obtain ⟨full, hl, hm, hp⟩ := hR c hc cert hcert (pool[j] :: tail)
-          (by intro x hx; simp only [List.mem_cons] at hx
-              rcases hx with rfl | hx
-              · exact List.getElem_mem hj
-              · exact htail x hx)
-          ⟨hiv, hpath⟩
-        exact ⟨full, by simp at hl; omega, hm, hp⟩
+    intro c onPath cert below hcert K hd h
+    simp only [dfs, Bool.or_eq_true, List.any_eq_true, List.mem_range, Bool.and_eq_true] at h
+    rcases h with (ha | ⟨k, hk, he, hn⟩) | ⟨j, hj, ⟨⟨⟨_, hpl⟩, he⟩, hn⟩, hrec⟩
+    · simp only [topV, List.getD_eq_getElem?_getD, List.getElem?_map, hcert, Option.map_some,
+        Option.getD_some, List.any_eq_true, beq_iff_eq] at ha
+      obtain ⟨r, hr, he⟩ := ha
+      obtain ⟨full, hl, hm, hp⟩ := K [] (by simp) ⟨r, hr, .inl he⟩
+      exact ⟨full, by simp at hl; omega, hm, hp⟩
+    · simp only [rootV, rootRow, List.getD_eq_getElem?_getD, List.getElem?_map, hcert,
+        Option.map_some, Option.getD_some, List.getElem?_eq_getElem hk] at he
+      rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hk, Option.getD_some] at hn
+      obtain ⟨h1, h2, h3⟩ := issues_sound' now leaf roots[k] cert he
+      obtain ⟨full, hl, hm, hp⟩ :=
+        K [] (by simp) ⟨roots[k], List.getElem_mem hk, .inr ⟨h1, h2, h3, all_ncOk hn⟩⟩
+      exact ⟨full, by simp at hl; omega, hm, hp⟩
+    · rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hj, Option.getD_some] at hpl hn hrec
+      simp only [List.length_cons, Nat.add_sub_cancel] at hpl
+      have he' : issues now leaf pool[j] cert = true := by
+        simpa only [edgeMatrix, List.getD_eq_getElem?_getD, List.getElem?_map, hcert,
+          Option.map_some, Option.getD_some, List.getElem?_eq_getElem hj] using he
+      have hiv := issues_sound now leaf pool[j] cert below.length he' hpl
+      refine ih (j + 1) _ pool[j] (cert :: below) (by simp [List.getElem?_eq_getElem hj]) ?_
+        (by simp; omega) hrec
+      intro tail htail hpath
+      obtain ⟨full, hl, hm, hp⟩ := K (pool[j] :: tail)
+        (by intro x hx; simp only [List.mem_cons] at hx
+            rcases hx with rfl | hx
+            · exact List.getElem_mem hj
+            · exact htail x hx)
+        ⟨hiv, all_ncOk hn, by simpa using hpath⟩
+      exact ⟨full, by simp at hl ⊢; omega, hm, hp⟩
 
 theorem chainOk_sound (h : chainOk roots pool now leaf = true) :
     ∃ full : List Cert, full.length ≤ pool.length ∧ (∀ x ∈ full, x ∈ pool) ∧
-      PathUp roots now leaf leaf 0 full := by
-  refine search_sound roots pool now leaf _ [0] [0] 0 ?_ (by omega) h
-  intro c hc cert hcert tail _ hp
-  simp only [List.mem_singleton] at hc
-  subst hc
-  simp only [List.getElem?_cons_zero, Option.some.injEq] at hcert
-  subst hcert
-  exact ⟨tail, by simp, by assumption, hp⟩
+      PathUp roots now leaf [] leaf 0 full :=
+  dfs_sound roots pool now leaf _ 0 [0] leaf [] rfl
+    (fun tail _ hp => ⟨tail, by simp, by assumption, hp⟩) (by simp) h
 
 end search
 
@@ -537,29 +558,32 @@ theorem validate_sound (roots : List Cert) (chain : List ByteArray) (host : Stri
     position `k` (k intermediates below it) has `pathLen ≥ k` whenever it has a pathLen. -/
 theorem validate_pathLen (roots : List Cert) (chain : List ByteArray) (host : String) (now : Int)
     (leaf : Cert) (h : validate roots chain host now = .ok leaf) :
-    ∃ ints : List Cert, PathUp roots now leaf leaf 0 ints ∧
+    ∃ ints : List Cert, PathUp roots now leaf [] leaf 0 ints ∧
       ∀ (k : Nat) (hk : k < ints.length) (pl : Nat), ints[k].pathLen = some pl → k ≤ pl := by
   obtain ⟨_, _, _, _, ints, _, _, hp⟩ := validate_sound roots chain host now leaf h
   exact ⟨ints, hp, fun k hk pl hpl => by
-    simpa using pathLen_at roots now leaf ints leaf 0 hp k hk pl hpl⟩
+    simpa using pathLen_at roots now leaf ints [] leaf 0 hp k hk pl hpl⟩
 
 /-- Every certificate above the start of a path is a valid CA for the leaf. -/
 theorem pathUp_cas (roots : List Cert) (now : Int) (leaf : Cert) :
-    ∀ (ints : List Cert) (c : Cert) (d : Nat), PathUp roots now leaf c d ints →
-      (∀ i ∈ ints, CaValid now leaf i) ∧ Anchored roots now leaf (ints.getLast?.getD c) := by
+    ∀ (ints below : List Cert) (c : Cert) (d : Nat), PathUp roots now leaf below c d ints →
+      (∀ i ∈ ints, CaValid now leaf i) ∧
+        Anchored roots now leaf (ints.getLast?.getD c) (ints.reverse ++ c :: below) := by
   intro ints
   induction ints with
-  | nil => intro c d h; exact ⟨by simp, by simpa [PathUp] using h⟩
+  | nil => intro below c d h; exact ⟨by simp, by simpa [PathUp] using h⟩
   | cons i is ih =>
-    intro c d h
-    obtain ⟨h1, h2⟩ := ih i (d + 1) h.2
+    intro below c d h
+    obtain ⟨h1, h2⟩ := ih (c :: below) i (d + 1) h.2.2
     refine ⟨?_, ?_⟩
     · intro x hx
       simp only [List.mem_cons] at hx
       rcases hx with rfl | hx
       · exact h.1.valid
       · exact h1 x hx
-    · cases is with
+    · have e : (i :: is).reverse ++ c :: below = is.reverse ++ i :: c :: below := by simp
+      rw [e]
+      cases is with
       | nil => simpa using h2
       | cons j js => simpa [List.getLast?_cons] using h2
 
@@ -573,10 +597,24 @@ theorem validate_cas (roots : List Cert) (chain : List ByteArray) (host : String
     (leaf : Cert) (h : validate roots chain host now = .ok leaf) :
     ∃ ints : List Cert, (∀ i ∈ ints, CaValid now leaf i) ∧
       ∃ r ∈ roots, r.der = (ints.getLast?.getD leaf).der ∨
-        (r.subject = (ints.getLast?.getD leaf).issuer ∧
-          signedBy (ints.getLast?.getD leaf) r.key = true ∧ CaValid now leaf r) := by
+        (Der.NameMatch r.subjectName (ints.getLast?.getD leaf).issuerName ∧
+          signedBy (ints.getLast?.getD leaf) r.key = true ∧ CaValid now leaf r ∧
+          ∀ x ∈ ints.reverse ++ [leaf], NcOk r x) := by
   obtain ⟨_, _, _, _, ints, _, _, hp⟩ := validate_sound roots chain host now leaf h
-  exact ⟨ints, (pathUp_cas roots now leaf ints leaf 0 hp)⟩
+  exact ⟨ints, (pathUp_cas roots now leaf ints [] leaf 0 hp)⟩
+
+/-- **Name constraints on intermediates' own names (RFC 5280 §6.1.3 (b),(c)).** If `validate`
+    accepts, there is a path `leaf ← i₁ ← … ← iₖ` (each `iⱼ` issued the one below it with a
+    matching name, `PathUp`) in which every certificate below `iⱼ` (the leaf and
+    `i₁ … iⱼ₋₁`) satisfies `iⱼ`'s name constraints, and every certificate of the path satisfies
+    those of the trust anchor that signed the top one (`Anchored`). -/
+theorem validate_nc (roots : List Cert) (chain : List ByteArray) (host : String) (now : Int)
+    (leaf : Cert) (h : validate roots chain host now = .ok leaf) :
+    ∃ ints : List Cert, PathUp roots now leaf [] leaf 0 ints ∧
+      ∀ (k : Nat) (hk : k < ints.length), ∀ x ∈ (ints.take k).reverse ++ [leaf],
+        NcOk ints[k] x := by
+  obtain ⟨_, _, _, _, ints, _, _, hp⟩ := validate_sound roots chain host now leaf h
+  exact ⟨ints, hp, pathUp_nc roots now leaf ints [] leaf 0 hp⟩
 
 /-- **pathLenOk is the RFC 5280 rule** (`depth ≤ pathLen`, not `depth ≤ pathLen + 1`). -/
 theorem pathLenOk_iff (pl : Option Nat) (depth : Nat) :
@@ -587,7 +625,7 @@ theorem pathLenOk_iff (pl : Option Nat) (depth : Nat) :
 
 /-- The number of signature verifications path building can do: one per entry of
     `edgeMatrix` and one per entry of each `rootRow`. These are the only places `signedBy` is
-    called during path building; `search` takes only Booleans. -/
+    called during path building; `dfs` checks no signatures. -/
 def sigChecks (roots pool : List Cert) (now : Int) (leaf : Cert) : Nat :=
   ((edgeMatrix now leaf pool).map List.length).sum +
     ((leaf :: pool).map fun c => (rootRow now leaf roots c).length).sum

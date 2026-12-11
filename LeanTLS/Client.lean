@@ -1027,14 +1027,20 @@ def tcpConnect (host : String) (port : UInt16) : IO TCP.Socket.Client := do
 structure TrustStore where
   roots : List X509.Cert
 
-/-- Load roots from `$SSL_CERT_FILE` or the usual system bundle locations. -/
+/-- Load roots from `$SSL_CERT_FILE` or the usual system bundle locations: the first file that
+exists and holds at least one usable certificate. A file that is not valid strict PEM
+(`X509.pemCertsE`) is an error, not skipped; certificates that `X509.parse` refuses are left
+out (they could not be used as anchors). -/
 def TrustStore.load : IO TrustStore := do
   let candidates := ((← IO.getEnv "SSL_CERT_FILE").toList) ++
     ["/etc/ssl/cert.pem", "/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt",
      "/etc/ssl/ca-bundle.pem", "/usr/local/etc/openssl/cert.pem", "/opt/homebrew/etc/openssl@3/cert.pem"]
   for f in candidates do
     if ← System.FilePath.pathExists f then
-      let roots := (X509.pemCerts (← IO.FS.readFile f)).filterMap (fun d => (X509.parse d).toOption)
+      let ders ← match X509.pemCertsE (← IO.FS.readFile f) with
+        | .ok ds => pure ds
+        | .error e => throw <| IO.userError s!"TLS: {f}: {e}"
+      let roots := ders.filterMap (fun d => (X509.parse d).toOption)
       unless roots.isEmpty do return { roots }
   throw <| IO.userError "TLS: no system root certificates found (set SSL_CERT_FILE)"
 

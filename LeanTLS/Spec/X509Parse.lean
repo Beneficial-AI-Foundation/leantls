@@ -265,18 +265,24 @@ theorem spkiKey_rsa {s : Spki} {pk : RSA.PublicKey} (h : spkiKey s = .ok (.rsa p
           · split at h
             · cases h
             · cases h
-          · cases h
+          · split at h
+            · split at h
+              · cases h
+              · cases h
+            · cases h
       · cases h
     · cases h
 
 /-- What an EC key of an accepted certificate is: a valid point (on the curve, coordinates
-    below `p`, uncompressed SEC1 encoding) of P-256 or P-384, named by its curve OID. -/
+    below `p`, uncompressed SEC1 encoding) of P-256, P-384 or P-521, named by its curve OID. -/
 def EcKeyOk (s : Spki) (cv : String) (pt : ByteArray) : Prop :=
   s.alg.oid = ecArcs ∧ s.key.unused = 0 ∧
     ((cv = OID_P256 ∧ s.alg.params = some (oidV p256Arcs) ∧
         ∃ x y, OnCurve EC.P256 x y ∧ pt = EC.P256.encodePoint x y) ∨
       (cv = OID_P384 ∧ s.alg.params = some (oidV p384Arcs) ∧
-        ∃ x y, OnCurve EC.P384 x y ∧ pt = EC.P384.encodePoint x y))
+        ∃ x y, OnCurve EC.P384 x y ∧ pt = EC.P384.encodePoint x y) ∨
+      (cv = OID_P521 ∧ s.alg.params = some (oidV p521Arcs) ∧
+        ∃ x y, OnCurve EC.P521 x y ∧ pt = EC.P521.encodePoint x y))
 
 theorem bind_asOid {p : Option Value} {c : List Nat} (h : p.bind asOid = some c) :
     p = some (oidV c) := by
@@ -289,6 +295,8 @@ theorem point_of {cv : EC.Curve} (hp : cv.p ≤ 256 ^ cv.len) {b : ByteArray}
   obtain ⟨q, hq⟩ := Option.isSome_iff_exists.1 h
   obtain ⟨x, y, -, ho, he⟩ := (decodePoint_iff cv hp b q).1 hq
   exact ⟨x, y, ho, he⟩
+
+theorem fits521 : EC.P521.p ≤ 256 ^ EC.P521.len := by decide +kernel
 
 theorem spkiKey_ec {s : Spki} {cv : String} {pt : ByteArray} (h : spkiKey s = .ok (.ec cv pt)) :
     EcKeyOk s cv pt := by
@@ -325,9 +333,17 @@ theorem spkiKey_ec {s : Spki} {cv : String} {pt : ByteArray} (h : spkiKey s = .o
             · rename_i hd
               cases h
               subst h384
-              exact ⟨ho, hu', .inr ⟨rfl, hp, point_of fits384 hd⟩⟩
+              exact ⟨ho, hu', .inr (.inl ⟨rfl, hp, point_of fits384 hd⟩)⟩
             · cases h
-          · cases h
+          · split at h
+            · rename_i h521
+              split at h
+              · rename_i hd
+                cases h
+                subst h521
+                exact ⟨ho, hu', .inr (.inr ⟨rfl, hp, point_of fits521 hd⟩)⟩
+              · cases h
+            · cases h
       · cases h
     · cases h
 
@@ -389,12 +405,13 @@ theorem verifyWith_alg {k : PubKey} {a : String} {p : Option (RSA.Hash × Nat)} 
   unfold verifyWith at h
   split at h
   · rename_i ha; simp only [beq_iff_eq] at ha; subst ha; simp [sigAlgNames, OID_RSA_PSS]
-  · simp only at h
-    simp only [sigAlgNames, List.map_cons, List.map_nil, List.mem_cons, List.not_mem_nil, or_false]
+  · simp only [sigAlgNames, List.map_cons, List.map_nil, List.mem_cons, List.not_mem_nil, or_false]
     split at h
     · rename_i heq
+      unfold rsaSigHash at heq
       split at heq <;> simp_all
     · rename_i heq
+      unfold ecSigHash at heq
       split at heq <;> simp_all
     · simp at h
 

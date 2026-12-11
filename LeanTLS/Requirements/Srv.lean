@@ -421,7 +421,7 @@ theorem T44_client_verifies (pk : RSA.PublicKey) (pt m sg : ByteArray) (h : RSA.
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   all_goals try (simp [X509.verifyWith, OID_RSA_SHA256, OID_RSA_SHA384, OID_RSA_SHA512,
     OID_ECDSA_SHA256, OID_ECDSA_SHA384, X509.OID_RSA_PSS, X509.OID_P256, X509.OID_P384,
-    X509.curveOf]; done)
+    X509.curveOf, X509.rsaSigHash, X509.ecSigHash]; done)
   intro s hs
   simp only [sigAlgsCert, List.mem_cons, List.not_mem_nil, or_false] at hs
   rcases hs with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl

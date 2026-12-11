@@ -1,6 +1,9 @@
 import LeanTLS.EC
+import LeanTLS.ECP521
 import LeanTLS.IP
 import LeanTLS.Der.X509Decode
+import LeanTLS.Der.NameMatch
+import LeanTLS.Pem
 /-!
 # X.509 certificates (RFC 5280): parsing, signatures, hostname matching, path validation
 
@@ -14,17 +17,17 @@ signature parameters and the extensions, failing closed (`LeanTLS.Spec.X509Parse
 
 Policy (deliberately conservative):
 * keys: RSA (rsaEncryption, NULL parameters, modulus 1024–8192 bits, odd exponent `3 ≤ e < 2^32`),
-  EC P-256/P-384 named curves with a valid uncompressed point (SEC1 §2.3.4);
+  EC P-256/P-384/P-521 named curves with a valid uncompressed point (SEC1 §2.3.4);
 * signatures: RSA PKCS#1 v1.5 with SHA-256/384/512, RSASSA-PSS (RFC 4055 parameters: SHA-256/
   384/512, MGF1 with the same hash, salt length = hash length, trailer 1; keys with the
-  rsaEncryption OID), ECDSA P-256/P-384 with SHA-256/384/512; nothing with MD5 or SHA-1;
+  rsaEncryption OID), ECDSA P-256/P-384/P-521 with SHA-256/384/512; nothing with MD5 or SHA-1;
 * every certificate in the path must be inside its validity period, including a trust anchor
   that signs the next certificate;
 * every certificate that signs another one (intermediates and trust anchors alike) must assert
   `basicConstraints cA=TRUE`, have `keyCertSign` if `keyUsage` is present, `serverAuth` or
   `anyExtendedKeyUsage` if `extendedKeyUsage` is present, and the leaf's names must satisfy its
   `nameConstraints` (dNSName and iPAddress forms, critical or not; a constraint of another form
-  rejects the CA); an intermediate with a `pathLenConstraint` `n` may have at most `n`
+  rejects the CA), as must the names of every certificate between it and the leaf; an intermediate with a `pathLenConstraint` `n` may have at most `n`
   intermediate certificates below it (RFC 5280 §4.2.1.9; self-issued intermediates are counted
   too, which is stricter than the RFC);
 * malformed basicConstraints, keyUsage, subjectAltName, extendedKeyUsage or nameConstraints
@@ -36,8 +39,17 @@ Policy (deliberately conservative):
   must include `digitalSignature` (its key signs the CertificateVerify);
 * at most `maxPool` (8) certificates after the leaf are looked at, and the path search does at
   most `(n+1)·(n+R)` signature checks for `n` of them and `R` roots;
-* revocation (CRL/OCSP) and certificate policies are not checked; name constraints are not
-  applied to the intermediates' own names.
+* an issuer's subject name must match the issuer name of the certificate it signs by
+  `Der.nameMatch` (RFC 5280 §7.1 as a documented strict subset, `Der.NameMatch`: same number
+  of RDNs in the same order, SET OF order inside an RDN ignored, PrintableString/UTF8String
+  values compared after ASCII case folding and space folding, anything else octet for octet);
+* every CA's name constraints (an intermediate's, and a signing trust anchor's) apply to the
+  dNSName/iPAddress subjectAltName entries of every certificate below it in the path, the
+  intermediates' own included (RFC 5280 §6.1.3 (b),(c); self-issued intermediates are checked
+  too, which is stricter than the RFC). Subject distinguished names are never outside a
+  constraint, because a constraint of any other form (directoryName, rfc822Name, …) rejects
+  the CA;
+* revocation (CRL/OCSP) and certificate policies are not checked.
 
 What is proved (in `LeanTLS.Spec.X509Props`, kernel-checked, no `native_decide`):
 * `validate_sound`: every chain `validate` accepts is a `ValidPath` (the conditions above, the
@@ -45,7 +57,8 @@ What is proved (in `LeanTLS.Spec.X509Props`, kernel-checked, no `native_decide`)
   `validate_cas`: every CA in the path, the signing trust anchor included, is `CaValid`
   (name constraints `NcOk` among it);
 * `hostMatches_iff`: the exact hostname rule; `validate_sigChecks`: the work bound.
-Signature verification itself (`signedBy`) is trusted here, not proved.
+Signature verification itself (`signedBy`) is proved against RFC 8017 / SEC 1 / FIPS 180-4 in
+`LeanTLS.Spec.SigSound` (`signedBy_sound`, T68).
 -/
 namespace LeanTLS.X509
 open Der
@@ -63,6 +76,9 @@ structure Cert where
   signature : ByteArray
   issuer : ByteArray
   subject : ByteArray
+  /-- The decoded issuer and subject names (`Der.Name`), compared with `Der.nameMatch`. -/
+  issuerName : Der.Name := []
+  subjectName : Der.Name := []
   notBefore : Int
   notAfter : Int
   key : PubKey
@@ -86,6 +102,7 @@ def OID_RSA := "1.2.840.113549.1.1.1"
 def OID_EC := "1.2.840.10045.2.1"
 def OID_P256 := "1.2.840.10045.3.1.7"
 def OID_P384 := "1.3.132.0.34"
+def OID_P521 := "1.3.132.0.35"
 def OID_RSA_PSS := "1.2.840.113549.1.1.10"
 def OID_MGF1 := "1.2.840.113549.1.1.8"
 
@@ -160,6 +177,7 @@ def rsaArcs : List Nat := [1, 2, 840, 113549, 1, 1, 1]
 def ecArcs : List Nat := [1, 2, 840, 10045, 2, 1]
 def p256Arcs : List Nat := [1, 2, 840, 10045, 3, 1, 7]
 def p384Arcs : List Nat := [1, 3, 132, 0, 34]
+def p521Arcs : List Nat := [1, 3, 132, 0, 35]
 
 /-- `RSAPublicKey ::= SEQUENCE { modulus INTEGER, publicExponent INTEGER }` (RFC 8017 A.1.1). -/
 def rsaPubV (n e : Nat) : Value := seqV [intV n, intV e]
@@ -182,7 +200,7 @@ def isNullParams : Option Value → Bool
 
 /-- The key of a SubjectPublicKeyInfo: rsaEncryption with NULL parameters (RFC 3279 §2.3.1) and
     an `RSAPublicKey` inside policy, or id-ecPublicKey with a named curve (RFC 5480 §2.1.1:
-    no implicit or specified curves) P-256 or P-384 and a valid uncompressed point (SEC1 §2.3.4,
+    no implicit or specified curves) P-256, P-384 or P-521 and a valid uncompressed point (SEC1 §2.3.4,
     `Der.decodePoint_iff`). The BIT STRING has no unused bits. -/
 def spkiKey (s : Spki) : Except String PubKey :=
   if s.key.unused ≠ 0 then .error "public key BIT STRING with unused bits"
@@ -201,6 +219,9 @@ def spkiKey (s : Spki) : Except String PubKey :=
       else if c = p384Arcs then
         if (EC.P384.decodePoint (toBytes s.key.bytes)).isSome then .ok (.ec OID_P384 (toBytes s.key.bytes))
         else .error "EC public key is not a P-384 point"
+      else if c = p521Arcs then
+        if (EC.P521.decodePoint (toBytes s.key.bytes)).isSome then .ok (.ec OID_P521 (toBytes s.key.bytes))
+        else .error "EC public key is not a P-521 point"
       else .error s!"unsupported curve {oidStr c}"
     | none => .error "EC public key without a named curve"
   else .error s!"unsupported public key algorithm {oidStr s.alg.oid}"
@@ -284,6 +305,7 @@ def toCert (der : ByteArray) (C : Certificate) : Except String Cert :=
       applyExts {
         der, tbs := toBytes (tbsV C.tbs).encode, sigAlg, signature := toBytes C.sig.bytes,
         issuer := toBytes (nameV C.tbs.issuer).encode, subject := toBytes (nameV C.tbs.subject).encode,
+        issuerName := C.tbs.issuer, subjectName := C.tbs.subject,
         notBefore := unixTime C.tbs.validity.notBefore, notAfter := unixTime C.tbs.validity.notAfter,
         key, pss } (C.tbs.exts.getD [])
 
@@ -299,6 +321,21 @@ def parse (der : ByteArray) : Except String Cert :=
 def curveOf : String → Option EC.Curve
   | "1.2.840.10045.3.1.7" => some EC.P256
   | "1.3.132.0.34" => some EC.P384
+  | "1.3.132.0.35" => some EC.P521
+  | _ => none
+
+/-- The hash of a PKCS#1 v1.5 signature algorithm OID (RFC 4055 §5). -/
+def rsaSigHash : String → Option RSA.Hash
+  | "1.2.840.113549.1.1.11" => some .sha256
+  | "1.2.840.113549.1.1.12" => some .sha384
+  | "1.2.840.113549.1.1.13" => some .sha512
+  | _ => none
+
+/-- The hash of an ECDSA signature algorithm OID (RFC 5758 §3.2). -/
+def ecSigHash : String → Option RSA.Hash
+  | "1.2.840.10045.4.3.2" => some .sha256
+  | "1.2.840.10045.4.3.3" => some .sha384
+  | "1.2.840.10045.4.3.4" => some .sha512
   | _ => none
 
 /-- Verify `sig` over `msg` with `key` for an X.509 signature algorithm OID; `pss` are the
@@ -310,17 +347,7 @@ def verifyWith (key : PubKey) (sigAlg : String) (pss : Option (RSA.Hash × Nat))
     | .rsa pk, some (h, sLen) => RSA.verifyPssSalt pk h sLen msg sig
     | _, _ => false
   else
-  let rsaHash : Option RSA.Hash := match sigAlg with
-    | "1.2.840.113549.1.1.11" => some .sha256
-    | "1.2.840.113549.1.1.12" => some .sha384
-    | "1.2.840.113549.1.1.13" => some .sha512
-    | _ => none
-  let ecHash : Option RSA.Hash := match sigAlg with
-    | "1.2.840.10045.4.3.2" => some .sha256
-    | "1.2.840.10045.4.3.3" => some .sha384
-    | "1.2.840.10045.4.3.4" => some .sha512
-    | _ => none
-  match key, rsaHash, ecHash with
+  match key, rsaSigHash sigAlg, ecSigHash sigAlg with
   | .rsa pk, some h, _ => RSA.verifyPkcs1 pk h msg sig
   | .ec curve pt, _, some h =>
     match curveOf curve with
@@ -397,11 +424,12 @@ def hostMatches (pattern host : String) : Bool := matchLabels (labels pattern) (
 
 The server's certificates after the leaf (at most `maxPool` of them) form the *pool*. Nodes are
 indices into `leaf :: pool` (0 = leaf). All signature checks are done up front, once per
-(child, issuer) pair, into `edgeMatrix` and `rootRow`; `search` then only reads Booleans: a
-breadth-first search from the leaf that visits every certificate at most once, so a server
-cannot make the client loop or search exponentially many paths. Breadth-first order reaches
-every certificate at its smallest depth, which is the one most likely to satisfy
-`pathLenConstraint`. -/
+(child, issuer) pair, into `edgeMatrix` and `rootRow`; `dfs` then reads those Booleans and
+compares names (`ncOk`, no signature checks): a depth-first search over the simple paths from
+the leaf (no certificate twice on a path, at most `maxPool + 1` levels), so a server cannot make
+the client loop or verify more than `(n+1)·(n+R)` signatures. Following whole paths (rather
+than visiting each certificate once) lets every CA's name constraints be checked against all
+the certificates below it on that path, and finds a path whenever one passes all checks. -/
 
 def KU_DIGITAL_SIGNATURE : Nat := 0x8000
 def KU_KEY_CERT_SIGN : Nat := 0x0400
@@ -465,11 +493,11 @@ def ncOk (ca leaf : Cert) : Bool :=
     certificates below it in the path; `depth` is that number. -/
 def pathLenOk (pathLen : Option Nat) (depth : Nat) : Bool := pathLen.all (depth ≤ ·)
 
-/-- `i` may have issued `c` in a path for `leaf`: names chain, `i` passes `issuerOk`, the leaf's
+/-- `i` may have issued `c` in a path for `leaf`: names chain (`Der.nameMatch`), `i` passes `issuerOk`, the leaf's
     names satisfy `i`'s name constraints, and `c`'s signature verifies under `i`'s key (checked
     last, so at most one signature check). -/
 def issues (now : Int) (leaf i c : Cert) : Bool :=
-  i.subject == c.issuer && issuerOk now i && ncOk i leaf && signedBy c i.key
+  nameMatch i.subjectName c.issuerName && issuerOk now i && ncOk i leaf && signedBy c i.key
 
 /-- The most certificates after the leaf that are considered; later ones are ignored. -/
 def maxPool : Nat := 8
@@ -488,28 +516,34 @@ def edgeMatrix (now : Int) (leaf : Cert) (pool : List Cert) : List (List Bool) :
 def rootRow (now : Int) (leaf : Cert) (roots : List Cert) (c : Cert) : List Bool :=
   roots.map fun r => issues now leaf r c
 
-/-- `c` is a trusted root itself, or is issued by one. -/
-def anchored (now : Int) (leaf : Cert) (roots : List Cert) (c : Cert) : Bool :=
-  roots.any (fun r => r.der == c.der) || (rootRow now leaf roots c).any id
-
-/-- Breadth-first search over node indices. `frontier` holds the nodes first reached at
-    `depth` (the number of intermediates from the leaf up to and including them), `seen` every
-    node reached so far. Takes only Booleans: no signature checks happen here. -/
-def search (pathLens : List (Option Nat)) (edges : List (List Bool)) (anchors : List Bool) :
-    Nat → List Nat → List Nat → Nat → Bool
+/-- Depth-first search over the paths from the leaf. `c` is the index of the current top
+    certificate in `leaf :: pool`, `path` the certificates from it down to the leaf (head = the
+    certificate at `c`), `onPath` their indices. A path ends when its top certificate is a
+    trusted root (`top`) or a trusted root issued it (`rootEdges`) and that root's name
+    constraints hold for every certificate of the path; it grows by `pool[j]` when `pool[j]`
+    issued the top certificate (`edges`), is not on the path yet, its pathLen allows the
+    `path.length - 1` intermediates below it, and its name constraints hold for every
+    certificate of the path. `edges`, `top` and `rootEdges` are computed once, before the
+    search: no signature checks happen here (`ncOk` compares names only). -/
+def dfs (roots pool : List Cert) (edges : List (List Bool)) (top : List Bool)
+    (rootEdges : List (List Bool)) : Nat → Nat → List Nat → List Cert → Bool
   | 0, _, _, _ => false
-  | fuel + 1, frontier, seen, depth =>
-    frontier.any (fun c => anchors.getD c false) ||
-      let next := (List.range pathLens.length).filterMap fun j =>
-        if !seen.contains (j + 1) && pathLenOk (pathLens.getD j none) depth &&
-            frontier.any (fun c => (edges.getD c []).getD j false) then some (j + 1) else none
-      !next.isEmpty && search pathLens edges anchors fuel next (seen ++ next) (depth + 1)
+  | fuel + 1, c, onPath, path =>
+    top.getD c false ||
+      (List.range roots.length).any (fun k =>
+        (rootEdges.getD c []).getD k false && path.all (ncOk (roots.getD k default) ·)) ||
+      (List.range pool.length).any fun j =>
+        !onPath.contains (j + 1) && pathLenOk (pool.getD j default).pathLen (path.length - 1) &&
+          (edges.getD c []).getD j false && path.all (ncOk (pool.getD j default) ·) &&
+          dfs roots pool edges top rootEdges fuel (j + 1) ((j + 1) :: onPath)
+            (pool.getD j default :: path)
 
 /-- A path from `leaf` through `pool` to a trust anchor exists. -/
 def chainOk (roots pool : List Cert) (now : Int) (leaf : Cert) : Bool :=
-  search (pool.map (·.pathLen)) (edgeMatrix now leaf pool)
-    ((leaf :: pool).map (anchored now leaf roots))
-    (pool.length + 1) [0] [0] 0
+  dfs roots pool (edgeMatrix now leaf pool)
+    ((leaf :: pool).map fun c => roots.any (fun r => r.der == c.der))
+    ((leaf :: pool).map (rootRow now leaf roots))
+    (pool.length + 1) 0 [0] [leaf]
 
 /-- The leaf names `host` (RFC 6125 §6.4, RFC 5280 §4.2.1.6): an IP address host (`IP.hostIP`)
     only by an iPAddress entry with the same bytes; any other host only if it is not an IP
@@ -599,34 +633,18 @@ def verifyCertificateVerify (key : PubKey) (scheme : Nat) (sig transcriptHash : 
 
 /-! ## PEM -/
 
-def b64val (c : UInt8) : Option Nat :=
-  if 65 ≤ c ∧ c ≤ 90 then some (c.toNat - 65)
-  else if 97 ≤ c ∧ c ≤ 122 then some (c.toNat - 71)
-  else if 48 ≤ c ∧ c ≤ 57 then some (c.toNat + 4)
-  else if c == 43 then some 62 else if c == 47 then some 63 else none
+/-- All `CERTIFICATE` blocks of a PEM bundle, DER bytes, in file order; an error if the file is
+not valid strict PEM (`Pem.parse`, RFC 7468: a damaged block or a stray boundary line fails the
+whole file instead of being skipped). Blocks with other labels are checked and ignored. -/
+def pemCertsE (pem : String) : Except String (List ByteArray) :=
+  match Pem.blocksWith "CERTIFICATE" pem with
+  | some ds => .ok ds
+  | none => .error "malformed PEM (RFC 7468): every block must be -----BEGIN L----- / base64 in 64-character lines / -----END L-----, and no other line may contain -----"
 
-/-- Base64 decode (whitespace ignored, stops at `=`). -/
-def base64Decode (s : ByteArray) : ByteArray := Id.run do
-  let mut out := ByteArray.empty
-  let mut acc := 0
-  let mut nbits := 0
-  for c in s.toList do
-    if c == 61 then break
-    match b64val c with
-    | some v =>
-      acc := (acc * 64 + v) % 2 ^ 24
-      nbits := nbits + 6
-      if nbits ≥ 8 then
-        nbits := nbits - 8
-        out := out.push ((acc / 2 ^ nbits) % 256).toUInt8
-    | none => pure ()
-  return out
-
-/-- All `CERTIFICATE` blocks of a PEM bundle, DER-decoded. -/
+/-- `pemCertsE`, with `[]` for an invalid file. -/
 def pemCerts (pem : String) : List ByteArray :=
-  ((pem.splitOn "-----BEGIN CERTIFICATE-----").drop 1).filterMap fun blk =>
-    match blk.splitOn "-----END CERTIFICATE-----" with
-    | body :: _ => some (base64Decode body.toUTF8)
-    | [] => none
+  match pemCertsE pem with
+  | .ok ds => ds
+  | .error _ => []
 
 end LeanTLS.X509
