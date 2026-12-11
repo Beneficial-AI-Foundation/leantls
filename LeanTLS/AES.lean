@@ -1,4 +1,5 @@
 import LeanTLS.Bytes
+import LeanTLS.Leak
 /-!
 # AES-128 block cipher (FIPS 197)
 
@@ -12,13 +13,18 @@ Written from FIPS 197 (and its 2023 update, FIPS 197-upd1), with the standard's 
   byte `r + 4c` being `s[r,c]` (§3.4);
 * `keyExpansion` (§5.2) and `cipher` (§5.1) for Nk = 4, Nr = 10.
 
-**Speed.** The compiled code reads the S-box from the 256-entry table `sboxTable`:
-`sbox_eq_sboxFast_at` proves (kernel `decide`, all 256 bytes) that the table is `sbox`, and the
-`@[csimp]` lemma `sbox_eq_sboxFast` makes the compiler call `sboxFast` wherever `sbox` is used.
-Every definition and theorem keeps talking about `sbox`.
+**What runs.** The compiled code computes the S-box with a Boolean circuit, `sboxCT` (no
+table, no branch), and `xtime` as `xtimeCT` (no branch): `sbox_eq_sboxCT_at` and
+`xtime_eq_xtimeCT_at` prove (kernel `decide`, all 256 bytes) that they are `sbox` and `xtime`,
+and the `@[csimp]` lemmas make the compiler call them wherever `sbox`/`xtime` are used. Every
+definition and theorem keeps talking about `sbox` and `xtime`. A table-based S-box would read
+memory at secret indices (cache timing); this one does not.
 
-**Not constant-time.** The table lookups are indexed by secret bytes (cache timing), and the
-compiled code is whatever Lean's compiler produces.
+**Constant trace.** `cipherM` reports one event per round transformation (`cipher_trace`, in
+the model of `LeanTLS.Leak`): the same for every key and block. Every index into the state and
+the key schedule is a constant. Outside the model: the compiled code is whatever Lean's
+compiler (and the C compiler) produce; the byte operations are assumed to take the same time
+for all values. Slow: AES-128-GCM records run at about 1.5 MB/s (README).
 -/
 namespace LeanTLS.AES
 
@@ -71,32 +77,151 @@ def affine (b : UInt8) : UInt8 :=
 /-- The S-box: inverse in GF(2^8), then the affine transformation. -/
 def sbox (b : UInt8) : UInt8 := affine (ginv b)
 
-/-- The S-box as a table (FIPS 197 Figure 7), row by row. -/
-def sboxTable : Array UInt8 := #[
-  0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
-  0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
-  0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15,
-  0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75,
-  0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0, 0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3, 0x2f, 0x84,
-  0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf,
-  0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8,
-  0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5, 0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2,
-  0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73,
-  0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88, 0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb,
-  0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c, 0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79,
-  0xe7, 0xc8, 0x37, 0x6d, 0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08,
-  0xba, 0x78, 0x25, 0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a,
-  0x70, 0x3e, 0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e,
-  0xe1, 0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
-  0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16]
+/-- The S-box as a Boolean circuit (Boyar–Peralta, "A new combinational logic minimization
+    technique with applications to cryptology", 2009, gate list as in BearSSL's `aes_ct.c`):
+    XOR, AND and XNOR gates on the bits of `b`, each bit held in the low bit of a byte. No
+    table and no branch. Equal to `sbox` at every byte (`sbox_eq_sboxCT_at`, kernel). -/
+def sboxCT (b : UInt8) : UInt8 :=
+  let x0 := (b >>> 7) &&& 1
+  let x1 := (b >>> 6) &&& 1
+  let x2 := (b >>> 5) &&& 1
+  let x3 := (b >>> 4) &&& 1
+  let x4 := (b >>> 3) &&& 1
+  let x5 := (b >>> 2) &&& 1
+  let x6 := (b >>> 1) &&& 1
+  let x7 := (b >>> 0) &&& 1
+  let y14 := x3 ^^^ x5
+  let y13 := x0 ^^^ x6
+  let y9 := x0 ^^^ x3
+  let y8 := x0 ^^^ x5
+  let t0 := x1 ^^^ x2
+  let y1 := t0 ^^^ x7
+  let y4 := y1 ^^^ x3
+  let y12 := y13 ^^^ y14
+  let y2 := y1 ^^^ x0
+  let y5 := y1 ^^^ x6
+  let y3 := y5 ^^^ y8
+  let t1 := x4 ^^^ y12
+  let y15 := t1 ^^^ x5
+  let y20 := t1 ^^^ x1
+  let y6 := y15 ^^^ x7
+  let y10 := y15 ^^^ t0
+  let y11 := y20 ^^^ y9
+  let y7 := x7 ^^^ y11
+  let y17 := y10 ^^^ y11
+  let y19 := y10 ^^^ y8
+  let y16 := t0 ^^^ y11
+  let y21 := y13 ^^^ y16
+  let y18 := x0 ^^^ y16
+  let t2 := y12 &&& y15
+  let t3 := y3 &&& y6
+  let t4 := t3 ^^^ t2
+  let t5 := y4 &&& x7
+  let t6 := t5 ^^^ t2
+  let t7 := y13 &&& y16
+  let t8 := y5 &&& y1
+  let t9 := t8 ^^^ t7
+  let t10 := y2 &&& y7
+  let t11 := t10 ^^^ t7
+  let t12 := y9 &&& y11
+  let t13 := y14 &&& y17
+  let t14 := t13 ^^^ t12
+  let t15 := y8 &&& y10
+  let t16 := t15 ^^^ t12
+  let t17 := t4 ^^^ t14
+  let t18 := t6 ^^^ t16
+  let t19 := t9 ^^^ t14
+  let t20 := t11 ^^^ t16
+  let t21 := t17 ^^^ y20
+  let t22 := t18 ^^^ y19
+  let t23 := t19 ^^^ y21
+  let t24 := t20 ^^^ y18
+  let t25 := t21 ^^^ t22
+  let t26 := t21 &&& t23
+  let t27 := t24 ^^^ t26
+  let t28 := t25 &&& t27
+  let t29 := t28 ^^^ t22
+  let t30 := t23 ^^^ t24
+  let t31 := t22 ^^^ t26
+  let t32 := t31 &&& t30
+  let t33 := t32 ^^^ t24
+  let t34 := t23 ^^^ t33
+  let t35 := t27 ^^^ t33
+  let t36 := t24 &&& t35
+  let t37 := t36 ^^^ t34
+  let t38 := t27 ^^^ t36
+  let t39 := t29 &&& t38
+  let t40 := t25 ^^^ t39
+  let t41 := t40 ^^^ t37
+  let t42 := t29 ^^^ t33
+  let t43 := t29 ^^^ t40
+  let t44 := t33 ^^^ t37
+  let t45 := t42 ^^^ t41
+  let z0 := t44 &&& y15
+  let z1 := t37 &&& y6
+  let z2 := t33 &&& x7
+  let z3 := t43 &&& y16
+  let z4 := t40 &&& y1
+  let z5 := t29 &&& y7
+  let z6 := t42 &&& y11
+  let z7 := t45 &&& y17
+  let z8 := t41 &&& y10
+  let z9 := t44 &&& y12
+  let z10 := t37 &&& y3
+  let z11 := t33 &&& y4
+  let z12 := t43 &&& y13
+  let z13 := t40 &&& y5
+  let z14 := t29 &&& y2
+  let z15 := t42 &&& y9
+  let z16 := t45 &&& y14
+  let z17 := t41 &&& y8
+  let t46 := z15 ^^^ z16
+  let t47 := z10 ^^^ z11
+  let t48 := z5 ^^^ z13
+  let t49 := z9 ^^^ z10
+  let t50 := z2 ^^^ z12
+  let t51 := z2 ^^^ z5
+  let t52 := z7 ^^^ z8
+  let t53 := z0 ^^^ z3
+  let t54 := z6 ^^^ z7
+  let t55 := z16 ^^^ z17
+  let t56 := z12 ^^^ t48
+  let t57 := t50 ^^^ t53
+  let t58 := z4 ^^^ t46
+  let t59 := z3 ^^^ t54
+  let t60 := t46 ^^^ t57
+  let t61 := z14 ^^^ t57
+  let t62 := t52 ^^^ t58
+  let t63 := t49 ^^^ t58
+  let t64 := z4 ^^^ t59
+  let t65 := t61 ^^^ t62
+  let t66 := z1 ^^^ t63
+  let s0 := t59 ^^^ t63
+  let s6 := t56 ^^^ t62 ^^^ 1
+  let s7 := t48 ^^^ t60 ^^^ 1
+  let t67 := t64 ^^^ t65
+  let s3 := t53 ^^^ t66
+  let s4 := t51 ^^^ t66
+  let s5 := t47 ^^^ t65
+  let s1 := t64 ^^^ s3 ^^^ 1
+  let s2 := t55 ^^^ t67 ^^^ 1
+  (s0 <<< 7) ||| (s1 <<< 6) ||| (s2 <<< 5) ||| (s3 <<< 4) ||| (s4 <<< 3) ||| (s5 <<< 2) |||
+    (s6 <<< 1) ||| s7
 
-def sboxFast (b : UInt8) : UInt8 := sboxTable.getD b.toNat 0
+/-- **The circuit is the S-box**, at every byte (checked by the kernel against `sbox`, which is
+    computed from `ginv` and `affine`). -/
+theorem sbox_eq_sboxCT_at : ∀ b : UInt8, sbox b = sboxCT b := by decide +kernel
 
-/-- **The table is the S-box**, at every byte (checked by the kernel). -/
-theorem sbox_eq_sboxFast_at : ∀ b : UInt8, sbox b = sboxFast b := by decide +kernel
+/-- Compile `sbox` as the circuit (justified by `sbox_eq_sboxCT_at`). -/
+@[csimp] theorem sbox_eq_sboxCT : @sbox = @sboxCT := funext sbox_eq_sboxCT_at
 
-/-- Compile `sbox` as the table lookup (justified by `sbox_eq_sboxFast_at`). -/
-@[csimp] theorem sbox_eq_sboxFast : @sbox = @sboxFast := funext sbox_eq_sboxFast_at
+/-- `xtime` without a branch: the reduction constant is multiplied by bit 7. -/
+def xtimeCT (b : UInt8) : UInt8 := (b <<< 1) ^^^ ((b >>> 7) * 0x1b)
+
+theorem xtime_eq_xtimeCT_at : ∀ b : UInt8, xtime b = xtimeCT b := by decide +kernel
+
+/-- Compile `xtime` (MixColumns) without the branch on bit 7. -/
+@[csimp] theorem xtime_eq_xtimeCT : @xtime = @xtimeCT := funext xtime_eq_xtimeCT_at
 
 /-! ## The round transformations (§5.1) on the 16-byte state; byte `r + 4c` is `s[r,c]` -/
 
@@ -137,25 +262,49 @@ def xpow : Nat → UInt8
 /-- `Rcon[j] = [x^(j-1), {00}, {00}, {00}]`. -/
 def rcon (j : Nat) : ByteArray := ⟨#[xpow (j - 1), 0, 0, 0]⟩
 
-/-- The key schedule: words `w[0] … w[43]` as 176 bytes. `w[i] = key word i` for `i < 4`; then
-    `temp = w[i-1]`, replaced by `SubWord(RotWord(temp)) ⊕ Rcon[i/4]` when `i mod 4 = 0`, and
-    `w[i] = w[i-4] ⊕ temp`. (For a 16-byte key.) -/
-def keyExpansion (key : ByteArray) : ByteArray :=
-  (List.range 40).foldl (fun w j =>
-    let i := j + 4
-    let temp := w.extract (4 * (i - 1)) (4 * i)
-    let temp := if i % 4 = 0 then xorWith (subWord (rotWord temp)) (rcon (i / 4)) else temp
-    w ++ xorWith (w.extract (4 * (i - 4)) (4 * (i - 3))) temp) (key.extract 0 16)
+/-- One word of the key schedule: word `i = j + 4` from the words before it: `temp = w[i-1]`,
+    replaced by `SubWord(RotWord(temp)) ⊕ Rcon[i/4]` when `i mod 4 = 0`, and
+    `w[i] = w[i-4] ⊕ temp`. -/
+def keyStep (w : ByteArray) (j : Nat) : ByteArray :=
+  let i := j + 4
+  let temp := w.extract (4 * (i - 1)) (4 * i)
+  let temp := if i % 4 = 0 then xorWith (subWord (rotWord temp)) (rcon (i / 4)) else temp
+  w ++ xorWith (w.extract (4 * (i - 4)) (4 * (i - 3))) temp
+
+/-- The operations of `keyStep` for word `j + 4`: they depend on the word's position only. -/
+def keyStepEvs (j : Nat) : List Leak.Ev :=
+  if (j + 4) % 4 = 0 then [.op "rotWord", .op "subWord", .op "rcon", .op "xorWord"]
+  else [.op "xorWord"]
+
+/-- Key expansion over a `Tick` monad (`LeanTLS.Leak`). -/
+def keyExpansionM {m : Type → Type} [Monad m] [Leak.Tick m] (key : ByteArray) : m ByteArray :=
+  Leak.loopE keyStepEvs (List.range 40) keyStep (key.extract 0 16)
+
+/-- The key schedule: words `w[0] … w[43]` as 176 bytes. `w[i] = key word i` for `i < 4`, then
+    `keyStep` (for a 16-byte key). `keyExpansionM` in `Id`. -/
+def keyExpansion (key : ByteArray) : ByteArray := Id.run (keyExpansionM key)
 
 /-! ## The cipher (§5.1) -/
 
 /-- Cipher with an expanded key `w`: AddRoundKey(0); rounds 1–9: SubBytes, ShiftRows,
     MixColumns, AddRoundKey; round 10 without MixColumns. -/
-def cipherW (w input : ByteArray) : ByteArray :=
+def cipherM {m : Type → Type} [Monad m] [Leak.Tick m] (w input : ByteArray) : m ByteArray := do
+  Leak.Tick.tick (.op "addRoundKey")
   let s := addRoundKey input w 0
-  let s := (List.range 9).foldl (fun s r =>
-    addRoundKey (mixColumns (shiftRows (subBytes s))) w (r + 1)) s
-  addRoundKey (shiftRows (subBytes s)) w 10
+  let s ← Leak.loop [.op "subBytes", .op "shiftRows", .op "mixColumns", .op "addRoundKey"]
+    (List.range 9) (fun s r => addRoundKey (mixColumns (shiftRows (subBytes s))) w (r + 1)) s
+  Leak.emitAll [.op "subBytes", .op "shiftRows", .op "addRoundKey"]
+  pure (addRoundKey (shiftRows (subBytes s)) w 10)
+
+/-- The cipher the binaries run: `cipherM` in `Id`. -/
+def cipherW (w input : ByteArray) : ByteArray := Id.run (cipherM w input)
+
+theorem cipherW_def (w input : ByteArray) : cipherW w input =
+    let s := addRoundKey input w 0
+    let s := (List.range 9).foldl (fun s r =>
+      addRoundKey (mixColumns (shiftRows (subBytes s))) w (r + 1)) s
+    addRoundKey (shiftRows (subBytes s)) w 10 := by
+  (simp only [cipherW, cipherM, Leak.loop_eq_pure, Leak.emitAll_id, pure_bind, Id.run_pure]) <;> rfl
 
 /-- AES-128 encryption of one 16-byte block under a 16-byte key: `CIPH_K` of SP 800-38D. -/
 def encrypt (key block : ByteArray) : ByteArray := cipherW (keyExpansion key) block
@@ -167,8 +316,23 @@ def encrypt (key block : ByteArray) : ByteArray := cipherW (keyExpansion key) bl
 
 /-- The cipher always outputs one 16-byte block. -/
 @[simp] theorem cipherW_size (w input : ByteArray) : (cipherW w input).size = 16 := by
-  simp [cipherW]
+  simp [cipherW_def]
 
 @[simp] theorem encrypt_size (k b : ByteArray) : (encrypt k b).size = 16 := cipherW_size _ _
+
+/-- **Constant trace** (model of `LeanTLS.Leak`): AddRoundKey, then 9 × (SubBytes, ShiftRows,
+    MixColumns, AddRoundKey), then SubBytes, ShiftRows, AddRoundKey — for every key schedule
+    and block. SubBytes is 16 evaluations of the circuit `sboxCT` (no table, no branch). -/
+theorem cipher_trace (w input : ByteArray) :
+    Leak.trace (cipherM (m := Leak.Rec) w input) =
+      [.op "addRoundKey"] ++
+      (List.replicate 9 [.op "subBytes", .op "shiftRows", .op "mixColumns", .op "addRoundKey"]).flatten ++
+      [.op "subBytes", .op "shiftRows", .op "addRoundKey"] := by
+  simp [cipherM, Leak.trace]
+
+/-- **Constant trace** for the key schedule: the events depend on word positions only. -/
+theorem keyExpansion_trace (key key' : ByteArray) :
+    Leak.trace (keyExpansionM (m := Leak.Rec) key) = Leak.trace (keyExpansionM (m := Leak.Rec) key') := by
+  simp [keyExpansionM, Leak.trace]
 
 end LeanTLS.AES

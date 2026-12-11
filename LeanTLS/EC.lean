@@ -1,5 +1,6 @@
 import LeanTLS.RSA
 import LeanTLS.ASN1
+import LeanTLS.Leak
 /-!
 # NIST P-256 / P-384: point arithmetic, ECDSA verification, P-256 ECDH
 
@@ -12,14 +13,19 @@ Two scalar multiplications:
   iterations for every scalar, each one doubling and one addition on a point that is never ∞
   (a dummy point stands in while the accumulator is still ∞), and selects results with
   arithmetic, not branches. `smulFixed_eq_smul` proves it returns exactly the same Jacobian
-  point as `smul` for every `k < 2 ^ c.bits`; `smulFixed_schedule` proves its iteration list
-  is one fixed list of length `c.bits` for all `k`.
+  point as `smul` for every `k < 2 ^ c.bits`; `smulFixed_trace` proves (in the operation-trace
+  model of `LeanTLS.Leak`) that its trace is the same for every scalar and point, and
+  `smul_not_constant_trace` that `smul`'s is not.
 
 **Still not constant-time.** Lean cannot state timing. The field arithmetic is GMP-backed
 `Nat`, whose cost depends on operand sizes; `double`/`add` keep their internal branches for
 exceptional cases; and the compiler gives no guarantees. `smulFixed` removes the large,
-scalar-dependent leaks (iteration count, skipped additions, cheap operations on ∞ for leading
-zero bits), not all of them.
+scalar-dependent leaks (iteration count, skipped additions), not all of them: an independent
+measurement found its time still falls by about 0.7 µs per leading zero bit of the scalar
+(about 1954 µs with none, 1763 µs with 200), because while the accumulator is ∞ the arithmetic
+selections run on its small coordinates. The scalar is not blinded (`k + r·n` would need the
+group law `n·G = ∞` and associativity to keep `smulFixed_eq_smul`/`ecdsaSign_eq_ref`, which are
+not proved here).
 
 The curve constants are checked in `LeanTLS.Spec.Signatures`: the base points are on the
 curves (kernel, `decide +kernel`) and `n · G = ∞` (`native_decide`, which trusts the compiler).
@@ -94,11 +100,19 @@ def add : Jac → Jac → Jac
     let y3 := c.sub' (c.mul' r (c.sub' (c.mul' u1 hh) x3)) (c.mul' s1 hhh)
     (x3, y3, c.mul' h (c.mul' z1 z2))
 
-/-- `k · P`, double-and-add from the top bit. -/
-def smul (k : Nat) (pt : Jac) : Jac :=
-  (List.range (Nat.log2 k + 1)).reverse.foldl (fun acc t =>
+/-- `k · P`, double-and-add from the top bit, over a `Tick` monad (`LeanTLS.Leak`): one
+`double` event per bit, and an `add` event for each 1 bit. -/
+def smulM {m : Type → Type} [Monad m] [Leak.Tick m] (k : Nat) (pt : Jac) : m Jac :=
+  (List.range (Nat.log2 k + 1)).reverse.foldlM (fun acc t => do
+    Leak.Tick.tick (.op "double")
     let acc := c.double acc
-    if k.testBit t then c.add acc pt else acc) infinity
+    if k.testBit t then
+      Leak.Tick.tick (.op "add")
+      pure (c.add acc pt)
+    else pure acc) infinity
+
+/-- `k · P`, variable time (public scalars only): `smulM` in `Id`. -/
+def smul (k : Nat) (pt : Jac) : Jac := Id.run (c.smulM k pt)
 
 /-! ### Fixed-iteration scalar multiplication (secret scalars) -/
 
@@ -132,9 +146,21 @@ def fixedStep (pt acc : Jac) (bit : Bool) : Jac :=
   let sx := c.add dx pt
   sel inf (sel bit pt infinity) (sel bit sx dx)
 
-/-- `k · P` in exactly `c.bits` iterations, for secret `k < 2 ^ c.bits`. -/
-def smulFixed (k : Nat) (pt : Jac) : Jac :=
-  (List.range c.bits).reverse.foldl (fun acc t => c.fixedStep pt acc (k.testBit t)) infinity
+/-- The events of one `fixedStep`: two selections, one doubling, one addition, then the
+selection of the result. -/
+def fixedStepEvs : List Leak.Ev := [.op "select", .op "double", .op "add", .op "select"]
+
+/-- `k · P` in exactly `c.bits` iterations, over a `Tick` monad. -/
+def smulFixedM {m : Type → Type} [Monad m] [Leak.Tick m] (k : Nat) (pt : Jac) : m Jac :=
+  Leak.loop fixedStepEvs (List.range c.bits).reverse (fun acc t => c.fixedStep pt acc (k.testBit t))
+    infinity
+
+/-- `k · P` in exactly `c.bits` iterations, for secret `k < 2 ^ c.bits`: `smulFixedM` in `Id`. -/
+def smulFixed (k : Nat) (pt : Jac) : Jac := Id.run (c.smulFixedM k pt)
+
+theorem smulFixed_def (k : Nat) (pt : Jac) : c.smulFixed k pt =
+    (List.range c.bits).reverse.foldl (fun acc t => c.fixedStep pt acc (k.testBit t)) infinity :=
+  Leak.loop_id _ _ _ _
 
 theorem double_infinity : c.double infinity = infinity := by
   simp [double, infinity]
@@ -150,7 +176,8 @@ theorem fixedStep_eq (pt acc : Jac) (bit : Bool) : c.fixedStep pt acc bit = c.va
 
 /-- `smul` is a fold of `varStep` over the bits of `k`. -/
 theorem smul_eq_fold (k : Nat) (pt : Jac) : c.smul k pt =
-    (List.range (Nat.log2 k + 1)).reverse.foldl (fun acc t => c.varStep pt acc (k.testBit t)) infinity :=
+    (List.range (Nat.log2 k + 1)).reverse.foldl (fun acc t => c.varStep pt acc (k.testBit t)) infinity := by
+  simp only [smul, smulM, List.idRun_foldlM]
   rfl
 
 private theorem fold_zero_bits (pt : Jac) (k : Nat) (l : List Nat) (hl : ∀ t ∈ l, k.testBit t = false) :
@@ -171,8 +198,7 @@ theorem smulFixed_eq_smul (k : Nat) (pt : Jac) (hk : k < 2 ^ c.bits) :
     by_cases h0 : k = 0
     · subst h0; simp [bits]
     · have := (Nat.log2_lt h0).2 hk; omega
-  rw [smul_eq_fold]
-  unfold smulFixed
+  rw [smul_eq_fold, smulFixed_def]
   simp only [fixedStep_eq]
   obtain ⟨m, hm⟩ : ∃ m, c.bits = (Nat.log2 k + 1) + m := ⟨_, (Nat.add_sub_cancel' hL).symm⟩
   rw [hm, List.range_add, List.reverse_append, List.foldl_append, fold_zero_bits]
@@ -182,12 +208,32 @@ theorem smulFixed_eq_smul (k : Nat) (pt : Jac) (hk : k < 2 ^ c.bits) :
   exact Nat.testBit_lt_two_pow
     (Nat.lt_of_lt_of_le Nat.lt_log2_self (Nat.pow_le_pow_right (by decide) (by omega)))
 
-/-- **Fixed iteration count.** One list of bit positions, of length `c.bits` (a constant of the
-curve), drives `smulFixed` for every scalar and point; each element is one `fixedStep`, which
-always performs one doubling and one addition. -/
-theorem smulFixed_schedule : ∃ l : List Nat, l.length = c.bits ∧
-    ∀ k pt, c.smulFixed k pt = l.foldl (fun acc t => c.fixedStep pt acc (k.testBit t)) infinity :=
-  ⟨(List.range c.bits).reverse, by simp, fun _ _ => rfl⟩
+/-- **Constant trace** (model of `LeanTLS.Leak`): `smulFixed` reports the same events —
+`c.bits` times select, double, add, select — for every scalar and every point. Not modelled:
+GMP operand sizes (the measured residual leak: leading zero bits of `k` make the selections
+operate on the small coordinates of ∞), and the exceptional-case branches inside `double` and
+`add` (∞ inputs, equal or opposite points), each counted as one operation. -/
+theorem smulFixed_trace (k : Nat) (pt : Jac) :
+    Leak.trace (c.smulFixedM (m := Leak.Rec) k pt) = (List.replicate c.bits fixedStepEvs).flatten := by
+  simp [smulFixedM, Leak.trace]
+
+theorem smulFixed_trace_eq (k k' : Nat) (pt pt' : Jac) :
+    Leak.trace (c.smulFixedM (m := Leak.Rec) k pt) = Leak.trace (c.smulFixedM (m := Leak.Rec) k' pt') := by
+  rw [smulFixed_trace, smulFixed_trace]
+
+/-- **The variable-time `smul` is not constant-trace**, even for scalars of the same bit length:
+`2 = 10₂` and `3 = 11₂` give different traces (one `add` per 1 bit). -/
+theorem smul_trace_two_three (pt : Jac) :
+    Leak.trace (c.smulM (m := Leak.Rec) 2 pt) = [.op "double", .op "add", .op "double"] ∧
+    Leak.trace (c.smulM (m := Leak.Rec) 3 pt) = [.op "double", .op "add", .op "double", .op "add"] := by
+  have h2 : Nat.log2 2 = 1 := Nat.log2_two_pow (n := 1)
+  have h3 : Nat.log2 3 = 1 := (Nat.log2_eq_iff (by decide)).2 (by decide)
+  constructor <;> simp [smulM, Leak.trace, h2, h3, List.range_succ, Nat.testBit] <;> rfl
+
+theorem smul_not_constant_trace (pt : Jac) :
+    Leak.trace (c.smulM (m := Leak.Rec) 2 pt) ≠ Leak.trace (c.smulM (m := Leak.Rec) 3 pt) := by
+  rw [(c.smul_trace_two_three pt).1, (c.smul_trace_two_three pt).2]
+  simp
 
 def toAffine : Jac → Option (Nat × Nat)
   | (x, y, z) =>

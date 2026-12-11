@@ -8,10 +8,13 @@ terminal web browser built on it (`LeanBrowse`). The server side powers HTTPS in
 > ⚠ **Research code, not production TLS.** It validates certificate chains against your system's
 > root certificates, checks the hostname and the server's CertificateVerify signature. It does not
 > check revocation and nobody has audited it. Its big-number arithmetic (`Nat`, backed by GMP) is
-> **not constant-time**. The server's secret-key operations are hardened against the largest
-> timing leaks (fixed-iteration ECDSA nonce multiplication, blinded nonce inversion, RSA base
-> blinding; see [Security notes](#security-notes)), but Lean cannot state timing properties, so
-> none of this is proved.
+> **not constant-time**. The secret-key operations are hardened against the largest timing leaks
+> (fixed-iteration ECDSA nonce multiplication, blinded nonce inversion, RSA base blinding and a
+> fixed-schedule exponentiation, a table-free AES S-box; see [Security notes](#security-notes)).
+> Lean cannot state time. What is proved is weaker: in an operation-trace model
+> (`LeanTLS/Leak.lean`) these functions perform the same sequence of operations and memory reads
+> for every secret. The model does not see the cost of GMP arithmetic, which depends on operand
+> sizes and is measurably not constant.
 
 - [Install](#install)
 - [Use the browser: `lbrowse`](#use-the-browser-lbrowse)
@@ -182,7 +185,9 @@ the client's close_notify rule: `some none` only after close_notify.
 |---|---|---|
 | SHA-256, HMAC, HKDF | `LeanTLS/SHA256.lean`, `HKDF.lean` | FIPS 180-4, RFC 2104, RFC 5869 |
 | SHA-384, SHA-512 | `SHA512.lean` | FIPS 180-4 |
-| ChaCha20, Poly1305, AEAD | `ChaCha20.lean`, `Poly1305.lean`, `AEAD.lean` | RFC 8439; Poly1305 runs a 26-bit-limb version proved equal to the spec (`macFast_eq`, compiled in via `@[csimp]`) |
+| ChaCha20, Poly1305, AEAD | `ChaCha20.lean`, `Poly1305.lean`, `AEAD.lean` | RFC 8439; Poly1305 runs a 26-bit-limb version proved equal to the spec (`macFast_eq`, compiled in via `@[csimp]`); `AEAD` runs AES-128-GCM for 16-byte keys, ChaCha20-Poly1305 otherwise |
+| AES-128, GCM | `AES.lean`, `GCM.lean` | FIPS 197 (S-box as the affine map of the GF(2^8) inverse; compiled as a Boolean circuit proved equal at every byte) and SP 800-38D (GHASH by Algorithm 1; compiled as a masked 64-bit-word version proved equal) |
+| Operation traces | `Leak.lean` | the model behind the constant-trace theorems (T59–T61) |
 | X25519 | `X25519.lean` | RFC 7748, Montgomery ladder over `Nat` (GMP), 255 steps for every scalar, arithmetic conditional swaps |
 | P-256 / P-384 | `EC.lean` | ECDSA verification, P-256 ECDH, fixed-iteration scalar multiplication (`smulFixed`) for secret scalars |
 | RSA verification | `RSA.lean` | PKCS#1 v1.5 and PSS (RFC 8017) |
@@ -195,7 +200,7 @@ the client's close_notify rule: `some none` only after close_notify.
 | Signing, private keys | `Sign.lean` | ECDSA P-256 with RFC 6979 nonces (blinded inversion), RSA-PSS (base blinding), key-pair checks on load, verify-after-sign, PKCS#8 / SEC1 / PKCS#1 PEM |
 | Server handshake (pure) | `ServerMessages.lean` | ClientHello parsing, negotiation (accept, HelloRetryRequest or alert), ServerHello … Finished |
 | Server connection (IO) | `Server.lean` | `Std.Async`, caller-supplied transport, SNI, HelloRetryRequest, early data skipped, sealed alerts, KeyUpdate, close_notify |
-| RFC 8446 requirements | `Requirements.lean` | T1–T27: MUST-level sentences as theorems about the functions above |
+| RFC 8446 requirements | `Requirements.lean` | T1–T27, T49–T52: MUST-level sentences as theorems about the functions above; T59–T61: operation traces |
 | Specs | `LeanTLS/Spec/*.lean` | known-answer vectors (`Kernel`, `Native`, `RFC8448`, `Signatures`, `X509`, `Server`) and general properties (`X509Props`, `KeysProps`) |
 | URL parsing and resolution | `LeanBrowse/Url.lean` | RFC 3986 §5.2 |
 | Chunked transfer coding | `Chunked.lean` | RFC 9112 §7.1 |
@@ -207,7 +212,11 @@ the client's close_notify rule: `some none` only after close_notify.
 `LeanBrowse` uses only LeanTLS's public API. The two are separate libraries in one Lake package, so
 tools that analyse the root package, such as VeriLib, see both.
 
-The only cipher suite is `TLS_CHACHA20_POLY1305_SHA256`. Key exchange is X25519, or P-256 after a
+Cipher suites: `TLS_CHACHA20_POLY1305_SHA256` and `TLS_AES_128_GCM_SHA256`. The client offers
+both, ChaCha20-Poly1305 first (`connect (suites := [TLS13.TLS_AES_128_GCM_SHA256])` offers only
+AES-128-GCM); the server picks ChaCha20-Poly1305 when the client offers it, otherwise
+AES-128-GCM. ChaCha20-Poly1305 is preferred because it is much faster here (about 30 MB/s against
+about 1.5 MB/s, see [Not done yet](#not-done-yet)). Key exchange is X25519, or P-256 after a
 HelloRetryRequest. Accepted server signatures:
 - **CertificateVerify:** ECDSA P-256/P-384 and RSA-PSS.
 - **Certificates:** the same, plus RSA PKCS#1 v1.5 and RSASSA-PSS with RFC 4055 parameters
@@ -248,31 +257,41 @@ theorem quantifies over every key, message, byte string, certificate or URL. Unl
 - `X25519.clamp_mul8`, `clamp_range`: scalar clamping facts. `Spec.KeysProps.ladderXZ_eq_ref`:
   the X25519 ladder (RFC 7748, arithmetic conditional swaps) returns the same projective `(X, Z)`
   as the textbook Montgomery ladder that branches on each scalar bit, with the textbook x-only
-  doubling and differential-addition formulas. `X25519.ladderXZ_schedule`: the ladder runs the
-  same 255 steps for every scalar. (`ladder_lt` is a range fact only: it holds for any function
+  doubling and differential-addition formulas. `X25519.ladderXZ_trace`: the ladder's operation
+  trace is 255 ladder steps for every scalar and u-coordinate (model: `LeanTLS/Leak.lean`). (`ladder_lt` is a range fact only: it holds for any function
   that ends in `% p`.)
 - Output sizes: `hash_size`, `hmac_size`, `expand_size`, `expandLabel_size`, `trafficKeys_sizes`,
   `pad_size_mod`.
 
 ### RFC 8446 requirements (`LeanTLS/Requirements.lean`, for all inputs)
 
-The MUST-level sentences of RFC 8446 that apply to LeanTLS are stated as theorems, T1–T27, about
+The MUST-level sentences of RFC 8446 that apply to LeanTLS are stated as theorems (T1–T27,
+T49–T52 for TLS_AES_128_GCM_SHA256; T59–T61 are the operation-trace theorems) about
 the pure functions the client and server connection code calls. Each theorem's docstring quotes
 the RFC sentence. The per-sentence table is [`docs/rfc8446-musts.csv`](docs/rfc8446-musts.csv);
 counts and gaps are in [`docs/rfc8446-coverage.md`](docs/rfc8446-coverage.md). Of the 318
-MUST-level sentences, 116 do not apply (PSK, 0-RTT, client certificates, TLS 1.2, ...), 120 are
-proved, 73 are implemented but not proved (mostly because the behaviour is in IO), and 9 are not
-implemented (among them TLS_AES_128_GCM_SHA256, signature_algorithms_cert and the client's empty
-Certificate).
+MUST-level sentences, 116 do not apply (PSK, 0-RTT, client certificates, TLS 1.2, ...), 121 are
+proved, 73 are implemented but not proved (mostly because the behaviour is in IO), and 8 are not
+implemented (among them signature_algorithms_cert and the client's empty Certificate).
 
 - **Record layer:** the nonce is `iv XOR seq` (T1). Each direction has its own sequence number,
   which starts at 0, increases by one per record and refuses to wrap, so no nonce repeats (T2).
   Every write goes through `Dir.sealAll` (`sealAll_spec`), and any sequence of writes on a
   connection, each keeping the direction the previous one returned, uses strictly increasing
   sequence numbers with at most 2^14 bytes per record (`T2_writes`, `T7_sent_length`). Length
-  limits give record_overflow (T3). Plaintext is released only if the Poly1305 tag equals
-  the recomputed one, byte for byte (T4). Inner-plaintext, change_cipher_spec and empty-fragment
-  rules hold (T5–T8).
+  limits give record_overflow (T3). Plaintext is released only if the tag (Poly1305, or GCM's
+  GHASH-based tag) equals the recomputed one, byte for byte (T4). Inner-plaintext,
+  change_cipher_spec and empty-fragment rules hold (T5–T8). All of these are stated for every
+  key, so for both suites.
+- **TLS_AES_128_GCM_SHA256 (§9.1):** AES-128 follows FIPS 197 (the S-box is the affine map of the
+  GF(2^8) inverse, `ginv_mul`), and the FIPS 197 vectors hold (T49). With a 16-byte key the
+  record AEAD is GCM-AE/GCM-AD of SP 800-38D; opening what was sealed returns it, and for a given
+  ciphertext and header exactly one tag is accepted (T50). The client offers only the two suites
+  and accepts only an offered one; the server picks ChaCha20-Poly1305 when offered, else
+  AES-128-GCM, ignores suites it does not implement and keeps its choice across a
+  HelloRetryRequest (T51). Keys are 16 bytes for AES-128-GCM and 32 for ChaCha20-Poly1305 and
+  KeyUpdate keeps the length (T52). Known answers: McGrew–Viega test cases 1–6 (kernel) and the
+  RFC 8448 §3 records, byte for byte (`Spec/AESGCM.lean`).
 - **Closure:** both `read`s dispatch on the pure `readOutcome`: end-of-data only after an
   authenticated close_notify, EOF without close_notify is a distinct truncation error, and while a
   handshake message is partly received no other record type is accepted (T9, §5.1, §6.1).
@@ -342,14 +361,31 @@ Certificate).
 - Side-channel hardening changes nothing functionally:
   - `EC.Curve.smulFixed_eq_smul`: the fixed-iteration scalar multiplication returns exactly the
     same Jacobian point as the variable-time one for every scalar `< 2^bits`.
-    `smulFixed_schedule`: it runs one fixed list of `bits` iterations (256 for P-256) for every
-    scalar, each one doubling and one addition.
   - `Sign.ecdsaSign_eq_ref`: the hardened ECDSA signer (fixed-iteration `k·G`, blinded `k⁻¹`)
     returns exactly what the unhardened signer returned, for every key and digest.
-    `Sign.ecdsaSign_def` pins the signer's code to `smulFixed` (Lean cannot forbid a call to the
-    variable-time `smul`; this theorem breaks if the signer is changed to use it).
+    `Sign.ecdsaSign_def` (`rfl`) states that the signer calls `smulFixed`, so the trace theorem
+    below is about the signer's multiplication; a signer changed to call `smul` needs this
+    statement changed (the functional theorems would not notice).
   - `Sign.pssSign_eq_ref`, `blindedPow_eq`: blinded RSA-PSS signing returns the same signature as
-    unblinded signing. `RSA.powMod_eq`: `powMod b e m = b ^ e % m`.
+    unblinded signing. `RSA.powModCT_eq_pow`, `RSA.powMod_eq`: both exponentiations compute
+    `b ^ e % m`.
+- Operation traces (model: `LeanTLS/Leak.lean`; T59–T61). Each secret-handling function is
+  written once over a monad with a `tick` operation; the binaries run it in `Id`, where `tick`
+  does nothing, and the theorems run the same code in a monad that records every operation and
+  memory index. Proved: the recorded sequence is the same for every value of the secret:
+  - `EC.Curve.smulFixed_trace` (every scalar and point), `X25519.ladderXZ_trace` (every scalar and
+    u-coordinate), `RSA.powModCT_trace_eq` (every exponent of the same bit length);
+  - `ctEq_trace`, `Poly1305.macFast_trace`, `GCM.ghash_trace`, `GCM.keystream_trace`,
+    `AES.cipher_trace`, `AES.keyExpansion_trace` (lengths only).
+  - `EC.Curve.smul_not_constant_trace`: the variable-time `smul` fails the model (scalars 2 and 3,
+    of the same bit length, give different traces).
+  - Not proved, and not true: constant time. The model does not see the cost of an operation:
+    `Nat` arithmetic is GMP-backed and its time depends on operand sizes (an independent
+    measurement found `smulFixed`'s time falling by about 0.7 µs per leading zero bit of the
+    nonce, 1954 µs with none and 1763 µs with 200); the exceptional-case branches inside
+    `EC.Curve.double`/`add` are counted as one operation each; which code counts as one operation
+    is chosen in the source and Lean does not check that every operation is reported; and the
+    Lean and C compilers give no guarantees.
 - Signature verification soundness (`Spec/KeysProps.lean`):
   - `ecdsaVerify_sound`, `EC.Curve.ecdsaVerify_range`: an accepted ECDSA signature has
     `1 ≤ r, s < n` and satisfies `x(u1·G + u2·Q) ≡ r (mod n)` (SEC1 §4.1.4).
@@ -534,7 +570,7 @@ locally.
   [LeanBrowse](#leanbrowse-lbrowse-for-all-inputs).
 
 **Side channels.** Lean cannot state timing, so these are code changes with functional-equivalence
-proofs, not constant-time proofs:
+proofs and operation-trace proofs (above), not constant-time proofs:
 - ECDSA nonce `k·G`: `smulFixed`, 256 iterations for every nonce (before: `log2 k + 1`, so a nonce
   with leading zero bits finished early, the leak lattice attacks such as Minerva use). Each
   iteration doubles and adds; while the accumulator is still ∞ the work runs on a dummy point;
@@ -543,26 +579,34 @@ proofs, not constant-time proofs:
 - RSA private exponentiation: runs on the blinded base `u·m` and on `u` (`u` derived with HKDF from
   the private exponent and the per-signature salt), then unblinds with a computed inverse. Costs a
   second private exponentiation per signature.
+- RSA private exponentiation uses `RSA.powModCT`: square, multiply and an arithmetic select for
+  every exponent bit (before: `RSA.powMod`, one branch per bit).
 - Private keys' public points and P-256 ECDH use `smulFixed` too. X25519: 255 ladder steps for
-  every scalar (proved), arithmetic conditional swaps.
-- Still variable-time: GMP-backed `Nat` arithmetic (operand sizes), `RSA.powMod` (one branch per
-  exponent bit; the same pattern for every signature with a given key), exceptional-point branches
-  in `EC.Curve.double`/`add`, and whatever the compiler does.
+  every scalar, arithmetic conditional swaps.
+- AES: the S-box is a Boolean circuit and `xtime` has no branch, so no memory is read at a secret
+  index; GHASH selects with masks instead of branching on the bits of `H` and the data.
+- Still variable-time: GMP-backed `Nat` arithmetic (operand sizes; the measured leading-zero
+  effect above), exceptional-point branches in `EC.Curve.double`/`add`, and whatever the compilers
+  do. The ECDSA nonce is not blinded with a multiple of the group order (`k + r·n`): keeping
+  `ecdsaSign_eq_ref` would need the group law, which is not proved here.
 
 **Not checked at all:** certificate revocation (CRL/OCSP), name constraints (a CA with a critical
 nameConstraints extension is rejected), primality of RSA `p` and `q`.
 
 ## Not done yet
 
-- `TLS_AES_128_GCM_SHA256`: servers that refuse ChaCha20 fail the handshake.
 - Revocation (CRL / OCSP).
 - Name constraints: a CA with a critical nameConstraints extension is rejected.
 - Ed25519 signatures inside certificates; RSA keys with the id-RSASSA-PSS key OID (rsa_pss_pss).
 - signature_algorithms_cert (RFC 8446 §9.2): neither sent nor read.
 - Session resumption and client certificates. Client: aborts on a CertificateRequest instead of
   sending an empty Certificate (RFC 8446 §4.4.2).
-- Server: `TLS_AES_128_GCM_SHA256`, P-384 and Ed25519 certificate keys, encrypted private keys;
-  it does not check its own chain's signature algorithms or keyUsage (§4.4.2.2). Bulk throughput is bounded by pure-Lean ChaCha20 (about 45 MB/s).
+- Server: P-384 and Ed25519 certificate keys, encrypted private keys; it does not check its own
+  chain's signature algorithms or keyUsage (§4.4.2.2). Bulk throughput is bounded by pure-Lean
+  ChaCha20 (about 30–45 MB/s).
+- AES-128-GCM is slow: about 1.5 MB/s (8 MiB over loopback in 5.4 s against 0.3 s with
+  ChaCha20-Poly1305), because the S-box is a 113-gate circuit evaluated byte by byte and the
+  state lives in `ByteArray`s. TLS_AES_256_GCM_SHA384 (a SHOULD) is not implemented.
 - Constant-time arithmetic (fixed-width limbs).
 - Proofs that valid RSA keys always sign (needs Fermat/CRT) and that the ECDSA and X25519 formulas
   are the curves' group laws.

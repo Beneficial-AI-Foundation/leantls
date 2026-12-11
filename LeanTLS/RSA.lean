@@ -1,5 +1,6 @@
 import LeanTLS.SHA256
 import LeanTLS.SHA512
+import LeanTLS.Leak
 /-!
 # RSA signature verification (RFC 8017): RSASSA-PKCS1-v1_5 and RSASSA-PSS
 
@@ -68,6 +69,46 @@ theorem powMod_eq (b e m : Nat) : powMod b e m = b ^ e % m := by
   have := powMod_fold b e m (Nat.log2 e + 1)
   rw [h0, Nat.pow_zero] at this
   exact this
+
+/-! ### Fixed-schedule exponentiation (secret exponents) -/
+
+/-- One step of `powModCT`: square, multiply, and select the product when the exponent bit is
+set — arithmetically (`Leak.selN`), so both are always computed and there is no branch. -/
+@[inline] def powModStep (b e m : Nat) (r t : Nat) : Nat :=
+  let r := r * r % m
+  Leak.selN (e.testBit t) (r * b % m) r
+
+/-- The events of one `powModStep`. -/
+def powModStepEvs : List Leak.Ev := [.op "square", .op "multiply", .op "select"]
+
+/-- `b ^ e mod m` over the bits of `e`, top down, always multiplying, over a `Tick` monad. -/
+def powModCTM {μ : Type → Type} [Monad μ] [Leak.Tick μ] (b e m : Nat) : μ Nat :=
+  Leak.loop powModStepEvs (List.range (Nat.log2 e + 1)).reverse (powModStep b e m) (1 % m)
+
+/-- `b ^ e mod m` with a fixed schedule: `powModCTM` in `Id`. Used for private exponents. -/
+def powModCT (b e m : Nat) : Nat := Id.run (powModCTM b e m)
+
+/-- `powModCT` is `powMod`, hence modular exponentiation (`powModCT_eq_pow`). -/
+theorem powModCT_eq (b e m : Nat) : powModCT b e m = powMod b e m := by
+  simp only [powModCT, powModCTM, Leak.loop_id, powMod]
+  congr 1
+  funext r t
+  simp only [powModStep, Leak.selN_eq]
+
+theorem powModCT_eq_pow (b e m : Nat) : powModCT b e m = b ^ e % m := by
+  rw [powModCT_eq, powMod_eq]
+
+/-- **Constant trace** (model of `LeanTLS.Leak`): `powModCT` reports square, multiply, select
+once per bit of `e` — the same for all exponents of the same bit length and every base and
+modulus. Not modelled: GMP operand sizes. -/
+theorem powModCT_trace (b e m : Nat) :
+    Leak.trace (powModCTM (μ := Leak.Rec) b e m) =
+      (List.replicate (Nat.log2 e + 1) powModStepEvs).flatten := by
+  simp [powModCTM, Leak.trace]
+
+theorem powModCT_trace_eq (b e m b' e' m' : Nat) (h : Nat.log2 e = Nat.log2 e') :
+    Leak.trace (powModCTM (μ := Leak.Rec) b e m) = Leak.trace (powModCTM (μ := Leak.Rec) b' e' m') := by
+  rw [powModCT_trace, powModCT_trace, h]
 
 structure PublicKey where
   n : Nat

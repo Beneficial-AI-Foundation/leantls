@@ -2006,12 +2006,13 @@ theorem T27_alerts (a : Nat) (ha : a < 256) (body rest : ByteArray) :
 
 Proved: the S-box is the affine map of FIPS 197 §5.1.1 applied to the multiplicative inverse in
 GF(2^8) (`ginv`, which is the inverse: `a • ginv a = 1` for every non-zero byte, `ginv 0 = 0`);
-the 256-entry table the compiled code reads (`@[csimp] sbox_eq_sboxFast`) is that S-box at every
-byte; the MixColumns constants `xtime`, `xtime ⊕ id` are multiplication by `{02}`, `{03}`; the
+the Boolean circuit the compiled code evaluates instead (`@[csimp] sbox_eq_sboxCT`; no table,
+no branch) is that S-box at every byte, and so is the branch-free `xtimeCT` for `xtime`; the MixColumns constants `xtime`, `xtime ⊕ id` are multiplication by `{02}`, `{03}`; the
 cipher maps every input to one 16-byte block; and the FIPS 197 Appendix A.1, B and C.1 vectors
 hold (evaluated by the kernel on the specification functions). -/
 theorem T49_aes (b : UInt8) :
-    AES.sbox b = AES.affine (AES.ginv b) ∧ AES.sboxFast b = AES.sbox b ∧
+    AES.sbox b = AES.affine (AES.ginv b) ∧ AES.sboxCT b = AES.sbox b ∧
+    AES.xtimeCT b = AES.xtime b ∧
     (b ≠ 0 → AES.gmul b (AES.ginv b) = 1) ∧ AES.ginv 0 = 0 ∧
     AES.xtime b = AES.gmul b 2 ∧ (AES.xtime b ^^^ b) = AES.gmul b 3 ∧
     (∀ k x, (AES.encrypt k x).size = 16) ∧
@@ -2019,7 +2020,7 @@ theorem T49_aes (b : UInt8) :
       ofHex "3925841d02dc09fbdc118597196a0b32" ∧
     AES.encrypt (ofHex "000102030405060708090a0b0c0d0e0f") (ofHex "00112233445566778899aabbccddeeff") =
       ofHex "69c4e0d86a7b0430d8cdb78070b4c55a" :=
-  ⟨rfl, (AES.sbox_eq_sboxFast_at b).symm, AES.ginv_mul b, AES.ginv_zero, (AES.xtime_eq_gmul b).1,
+  ⟨rfl, (AES.sbox_eq_sboxCT_at b).symm, (AES.xtime_eq_xtimeCT_at b).symm, AES.ginv_mul b, AES.ginv_zero, (AES.xtime_eq_gmul b).1,
     (AES.xtime_eq_gmul b).2, AES.encrypt_size, Spec.AESGCM.aes128_appB, Spec.AESGCM.aes128_appC1⟩
 
 /-- **T50 — AES-128-GCM as the record layer's AEAD (§5.2, Appendix B.4; SP 800-38D).**
@@ -2162,5 +2163,74 @@ theorem T52_record (sec : ByteArray) (suite : Nat) (d d' : Dir) (ty : UInt8) (c 
   · rw [hr, sealRecord_eq, AEAD.sealMsg_chacha _ _ _ _ (by omega)]
   · subst hr
     exact openChecked_sealRecord _ _ _ ty hty c hc hne
+
+/-! ## Operation traces of the secret-handling code (side channels; review finding G6)
+
+Not RFC 8446 sentences. Model: `LeanTLS.Leak`. Each function below is written once over a monad
+with a `tick` operation; the binaries run it in `Id` (no events; `X.f = Id.run (X.fM ...)` is
+the definition, restated as `rfl`), the theorems run it in `Leak.Rec`, which records every
+event. **Constant trace** = the recorded sequence of operations and memory indices is the same
+for every value of the secret inputs. The model does not see the cost of an operation itself
+(GMP `Nat` arithmetic depends on operand sizes; branches inside an operation counted as one
+event, such as the exceptional cases of `EC.Curve.add`); it is not a statement about time. -/
+
+/-- **T59 — the AEADs and the tag comparison.** The record tag comparison (`ctEq`), Poly1305,
+the AES-128 cipher and key schedule (the S-box is the circuit `sboxCT`: no table read at a
+secret index, T49), GCM's keystream and GHASH (masked selections, no branch on `H` or the data)
+have traces that depend on lengths only. -/
+theorem T59_aead_trace (a b a' b' key key' msg msg' w w' x x' icb icb' : ByteArray) (h h' n : Nat) :
+    ctEq a b = Id.run (ctEqM a b) ∧ Poly1305.macFast key msg = Id.run (Poly1305.macFastM key msg) ∧
+    AES.cipherW w x = Id.run (AES.cipherM w x) ∧ GCM.ghash h x = Id.run (GCM.ghashM h x) ∧
+    GCM.keystream key icb n = Id.run (GCM.keystreamM key icb n) ∧
+    (a.size = a'.size → b.size = b'.size →
+      Leak.trace (ctEqM (m := Leak.Rec) a b) = Leak.trace (ctEqM (m := Leak.Rec) a' b')) ∧
+    (msg.size = msg'.size → Leak.trace (Poly1305.macFastM (m := Leak.Rec) key msg) =
+      Leak.trace (Poly1305.macFastM (m := Leak.Rec) key' msg')) ∧
+    Leak.trace (AES.cipherM (m := Leak.Rec) w x) = Leak.trace (AES.cipherM (m := Leak.Rec) w' x') ∧
+    Leak.trace (AES.keyExpansionM (m := Leak.Rec) key) =
+      Leak.trace (AES.keyExpansionM (m := Leak.Rec) key') ∧
+    Leak.trace (GCM.keystreamM (m := Leak.Rec) key icb n) =
+      Leak.trace (GCM.keystreamM (m := Leak.Rec) key' icb' n) ∧
+    (x.size = x'.size →
+      Leak.trace (GCM.ghashM (m := Leak.Rec) h x) = Leak.trace (GCM.ghashM (m := Leak.Rec) h' x')) := by
+  refine ⟨rfl, rfl, rfl, rfl, rfl, fun ha hb => ?_, fun hm => ?_, ?_, AES.keyExpansion_trace key key',
+    ?_, fun hx => ?_⟩
+  · rw [ctEq_trace, ctEq_trace, ha, hb]
+  · rw [Poly1305.macFast_trace, Poly1305.macFast_trace, hm]
+  · rw [AES.cipher_trace, AES.cipher_trace]
+  · rw [GCM.keystream_trace, GCM.keystream_trace]
+  · rw [GCM.ghash_trace, GCM.ghash_trace, hx]
+
+/-- **T60 — elliptic-curve secrets.** The X25519 ladder (key shares and shared secrets) and
+`smulFixed` (P-256 key generation, ECDH and the ECDSA nonce multiplication, `Sign.ecdsaSign_def`)
+have the same trace for every scalar and point. The variable-time `smul` (used only on public
+scalars, in signature verification) does not: `2` and `3`, of the same bit length, differ. -/
+theorem T60_ecc_trace (c : EC.Curve) (k u k' u' : Nat) (pt pt' : EC.Curve.Jac) :
+    X25519.ladderXZ k u = Id.run (X25519.ladderXZM k u) ∧
+    c.smulFixed k pt = Id.run (c.smulFixedM k pt) ∧ c.smul k pt = Id.run (c.smulM k pt) ∧
+    Leak.trace (X25519.ladderXZM (m := Leak.Rec) k u) =
+      Leak.trace (X25519.ladderXZM (m := Leak.Rec) k' u') ∧
+    Leak.trace (c.smulFixedM (m := Leak.Rec) k pt) = Leak.trace (c.smulFixedM (m := Leak.Rec) k' pt') ∧
+    Leak.trace (c.smulM (m := Leak.Rec) 2 pt) ≠ Leak.trace (c.smulM (m := Leak.Rec) 3 pt) :=
+  ⟨rfl, rfl, rfl, X25519.ladderXZ_trace_eq k u k' u', c.smulFixed_trace_eq k k' pt pt',
+    c.smul_not_constant_trace pt⟩
+
+/-- **T61 — RSA private exponentiation.** Both private exponentiations of RSA-PSS signing
+(`Sign.blindedPow`) use `RSA.powModCT` — square, multiply and arithmetic select for every bit of
+`d` — whose trace is the same for every base, modulus and exponent of the same bit length; it is
+modular exponentiation, and blinded signing still returns `m ^ d mod n`. -/
+theorem T61_rsa_trace (b e m b' e' m' n d x u : Nat) :
+    RSA.powModCT b e m = Id.run (RSA.powModCTM b e m) ∧ RSA.powModCT b e m = b ^ e % m ∧
+    (Nat.log2 e = Nat.log2 e' →
+      Leak.trace (RSA.powModCTM (μ := Leak.Rec) b e m) =
+        Leak.trace (RSA.powModCTM (μ := Leak.Rec) b' e' m')) ∧
+    Sign.blindedPow n d x u = (let t := RSA.powModCT u d n
+      match Sign.modInv t n with
+      | some ti => if t * ti % n == 1 then RSA.powModCT (u * x % n) d n * ti % n
+          else RSA.powModCT x d n
+      | none => RSA.powModCT x d n) ∧
+    Sign.blindedPow n d x u = x ^ d % n :=
+  ⟨rfl, RSA.powModCT_eq_pow b e m, RSA.powModCT_trace_eq b e m b' e' m', rfl,
+    (Sign.blindedPow_eq n d x u).trans (RSA.powMod_eq x d n)⟩
 
 end LeanTLS.Requirements

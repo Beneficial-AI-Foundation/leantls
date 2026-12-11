@@ -4,7 +4,8 @@ This is our reading of RFC 8446 against the code. It was made on branch `spec/rf
 carried into `integrate/hardening`, which merges it with fix/x509, fix/keys and fix/browse (see the
 last section). It is not an independent formalisation of TLS 1.3. The per-sentence table is
 [`rfc8446-musts.csv`](rfc8446-musts.csv) and the theorems are in
-[`LeanTLS/Requirements.lean`](../LeanTLS/Requirements.lean) (T1–T27).
+[`LeanTLS/Requirements.lean`](../LeanTLS/Requirements.lean) (T1–T27; T49–T52 for
+TLS_AES_128_GCM_SHA256; T59–T61 are operation-trace theorems, not RFC sentences).
 
 ## How the table was made
 
@@ -34,9 +35,9 @@ last section). It is not an independent formalisation of TLS 1.3. The per-senten
 | total sentences | 318 |
 | N/A | 116 |
 | applicable | 202 |
-| proved | 120 |
+| proved | 121 |
 | implemented, not proved | 73 |
-| not implemented | 9 |
+| not implemented | 8 |
 | rows that were violated and are fixed now (`bug_fixed = yes`) | 54 |
 | distinct code defects fixed (numbered below) | 36 |
 | normative definitions (D1–D5), all proved | 5 |
@@ -44,6 +45,9 @@ last section). It is not an independent formalisation of TLS 1.3. The per-senten
 Since the re-reviews (at `122bf64`): rows 9, 34, 41, 42, 48, 118 and 137 became `proved` (the
 server now sends a HelloRetryRequest and skips early data; rows 41, 42, 48, 118 and 137 were N/A
 because of that), and row 268 became `not-implemented` (signature_algorithms_cert).
+
+On branch `proof/aes`: row 265 (TLS_AES_128_GCM_SHA256, §9.1) became `proved` (T49–T52), and
+rows 48, 303 and 304 also cite T51 (two suites offered and negotiated).
 
 Every proof in `Requirements.lean` is kernel-checked. There is no `sorry`, no `native_decide` and
 no new axiom (`#print axioms` on every T-theorem lists only `propext`, `Quot.sound` and `Classical.choice`).
@@ -124,8 +128,6 @@ Found by the re-reviews of `122bf64`:
 Not implemented:
 - **§9.2 (row 268):** signature_algorithms_cert is neither sent nor read; the server does not
   send cookie (its HelloRetryRequest is stateful).
-- **§9.1 (row 265):** TLS_AES_128_GCM_SHA256 is a MUST, but only
-  TLS_CHACHA20_POLY1305_SHA256 is implemented.
 - **§4.4.2 (rows 149–151):** when it receives a CertificateRequest, the client aborts instead of
   sending an empty Certificate.
 - **§4.2.3, §4.4.2.2 (rows 80, 166–168):** the server does not check that its own configured

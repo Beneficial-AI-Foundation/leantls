@@ -119,7 +119,8 @@ same projective `(X, Z)` as the ladder that branches on each bit with the textbo
 A ladder with a wrong swap schedule, a missing final swap, a wrong constant or the base
 coordinate in the wrong place fails this. -/
 theorem ladderXZ_eq_ref (k u : Nat) : ladderXZ k u = ladderRef k u := by
-  unfold ladderXZ ladderRef
+  rw [ladderXZ_def]
+  unfold ladderRef
   rw [show (((1, 0), (u, 1)) : (Nat × Nat) × (Nat × Nat)) = view (1, 0, u, 1, false) from rfl,
     ← fold_view]
   generalize (List.range 255).reverse.foldl _ _ = st
@@ -219,7 +220,7 @@ theorem foldl_or_eq_zero (l : List Nat) (f : Nat → UInt8) (x : UInt8)
 
 /-- `ctEq` is sound: it returns `true` only for equal byte arrays. -/
 theorem ctEq_true_eq (a b : ByteArray) (h : ctEq a b = true) : a = b := by
-  simp only [ctEq, Bool.and_eq_true, beq_iff_eq] at h
+  simp only [ctEq_def, Bool.and_eq_true, beq_iff_eq] at h
   obtain ⟨hs, hf⟩ := h
   have ⟨_, hall⟩ := foldl_or_eq_zero _ _ _ hf
   apply ByteArray.ext

@@ -88,18 +88,47 @@ factor 5. -/
 /-- One block: `h ← (h + n) · r` modulo `2^130 - 5` (up to a multiple of it). -/
 @[inline] def step (r h n : Limbs) : Limbs := carry (mulLimbs (addLimbs h n) r)
 
-/-- Poly1305 with limbs. Equal to `mac` for every key and message (`macFast_eq`). -/
-def macFast (key msg : ByteArray) : ByteArray :=
+/-- Poly1305 with limbs, over a `Tick` monad (`LeanTLS.Leak`): one `poly1305Block` event per
+    16-byte block (the last, partial one included). Each block is straight-line limb arithmetic
+    (`step`: no branch, no table). -/
+def macFastM {m : Type → Type} [Monad m] [Leak.Tick m] (key msg : ByteArray) : m ByteArray := do
   let r := clampR (decodeLE (key.extract 0 16))
   let s := decodeLE (key.extract 16 32)
   let rl := limbsOf r
   let full := msg.size / 16
-  let h := (List.range full).foldl (fun h i => step rl h (blockLimbs msg (16 * i))) ⟨0, 0, 0, 0, 0⟩
+  let h ← Leak.loop [.op "poly1305Block"] (List.range full)
+    (fun h i => step rl h (blockLimbs msg (16 * i))) ⟨0, 0, 0, 0, 0⟩
+  Leak.emitAll (if msg.size % 16 = 0 then [] else [.op "poly1305Block"])
   let acc := h.val % p
   let acc := if msg.size % 16 = 0 then acc else
     let chunk := msg.extract (16 * full) (16 * full + 16)
     (acc + (decodeLE chunk + 2 ^ (8 * chunk.size))) * r % p
-  leN 16 (acc + s)
+  pure (leN 16 (acc + s))
+
+/-- Poly1305 with limbs (`macFastM` in `Id`). Equal to `mac` for every key and message
+    (`macFast_eq`). -/
+def macFast (key msg : ByteArray) : ByteArray := Id.run (macFastM key msg)
+
+theorem macFast_def (key msg : ByteArray) : macFast key msg =
+    let r := clampR (decodeLE (key.extract 0 16))
+    let s := decodeLE (key.extract 16 32)
+    let rl := limbsOf r
+    let full := msg.size / 16
+    let h := (List.range full).foldl (fun h i => step rl h (blockLimbs msg (16 * i))) ⟨0, 0, 0, 0, 0⟩
+    let acc := h.val % p
+    let acc := if msg.size % 16 = 0 then acc else
+      let chunk := msg.extract (16 * full) (16 * full + 16)
+      (acc + (decodeLE chunk + 2 ^ (8 * chunk.size))) * r % p
+    leN 16 (acc + s) := by
+  (simp only [macFast, macFastM, Leak.loop_eq_pure, Leak.emitAll_id, pure_bind, Id.run_pure]) <;> rfl
+
+/-- **Constant trace** (model of `LeanTLS.Leak`): the events depend on the message length only,
+    never on the key or the bytes. -/
+theorem macFast_trace (key msg : ByteArray) :
+    Leak.trace (macFastM (m := Leak.Rec) key msg) =
+      (List.replicate (msg.size / 16) [Leak.Ev.op "poly1305Block"]).flatten ++
+        (if msg.size % 16 = 0 then [] else [.op "poly1305Block"]) := by
+  simp [macFastM, Leak.trace]
 
 
 /-! ## Proof that `macFast = mac` -/
@@ -209,7 +238,8 @@ theorem clampR_lt (x : Nat) : clampR x < 2 ^ 130 := by
 
 /-- **The fast implementation computes exactly the specification**, for every key and message. -/
 theorem macFast_eq (key msg : ByteArray) : macFast key msg = mac key msg := by
-  unfold macFast mac
+  rw [macFast_def]
+  unfold mac
   simp only
   generalize hr : clampR (decodeLE (key.extract 0 16)) = r
   have hrlt : r < 2 ^ 130 := hr ▸ clampR_lt _

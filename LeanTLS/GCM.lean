@@ -18,7 +18,11 @@ A 128-bit block `X = x_0 x_1 … x_127` is the number whose most significant bit
 inputs, and the `@[csimp]` lemma `gfmul_eq_gfmulFast` makes the compiler use it. Every definition
 and theorem keeps talking about `gfmul`.
 
-Not constant-time: the bit-serial multiplication branches on the bits of `H` and of the data.
+**No branches on data.** `gfmulFast` selects with masks (`x ^^^ (y * b)` for a bit `b`), not
+`if`, so its control flow and indices are the same for all inputs. `ghashM` and `keystreamM`
+report one event per block (`ghash_trace`, `keystream_trace`, model of `LeanTLS.Leak`): the
+traces depend on the lengths only. Outside the model: `ghash` and `block` convert blocks
+through `Nat` (GMP), and the compiled code is whatever the compilers produce.
 SP 800-38D's length limits (plaintext ≤ 2^39 − 256 bits, AAD ≤ 2^64 − 1 bits) are far above
 TLS record sizes and are not checked.
 -/
@@ -45,11 +49,12 @@ def gfmul (x y : Nat) : Nat := ((List.range 128).foldl (mulStep x) (0, y % 2 ^ 1
 @[inline] def bitX (xh xl : UInt64) (i : Nat) : UInt64 :=
   if i < 64 then (xh >>> UInt64.ofNat (63 - i)) &&& 1 else (xl >>> UInt64.ofNat (127 - i)) &&& 1
 
-/-- `V ↦ V >> 1`, or `(V >> 1) ⊕ R` when `LSB_1(V) = 1`, on `V = vh·2^64 + vl`. -/
+/-- `V ↦ V >> 1`, or `(V >> 1) ⊕ R` when `LSB_1(V) = 1`, on `V = vh·2^64 + vl`; the reduction
+    constant is multiplied by `LSB_1(V)` instead of selected by a branch. -/
 @[inline] def shiftV (vh vl : UInt64) : UInt64 × UInt64 :=
   let vh1 := vh >>> 1
   let vl1 := (vl >>> 1) + (vh <<< 63)
-  (if vl &&& 1 = 0 then vh1 else vh1 ^^^ 0xE100000000000000, vl1)
+  (vh1 ^^^ (0xE100000000000000 * (vl &&& 1)), vl1)
 
 /-- Algorithm 1 with `Z = zh·2^64 + zl`, `V = vh·2^64 + vl`: `n` steps left, the next is `i`. -/
 def mulLoop (xh xl : UInt64) : Nat → Nat → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 × UInt64
@@ -57,8 +62,7 @@ def mulLoop (xh xl : UInt64) : Nat → Nat → UInt64 → UInt64 → UInt64 → 
   | n + 1, i, zh, zl, vh, vl =>
     let b := bitX xh xl i
     let v := shiftV vh vl
-    mulLoop xh xl n (i + 1) (if b = 0 then zh else zh ^^^ vh) (if b = 0 then zl else zl ^^^ vl)
-      v.1 v.2
+    mulLoop xh xl n (i + 1) (zh ^^^ (vh * b)) (zl ^^^ (vl * b)) v.1 v.2
 
 /-- `gfmul` on 64-bit words. Equal to `gfmul` for all inputs (`gfmulFast_eq`). -/
 def gfmulFast (x y : Nat) : Nat :=
@@ -79,6 +83,25 @@ theorem xor_split (a b c d : Nat) (hb : b < 2 ^ 64) (hd : d < 2 ^ 64) :
     Nat.mul_comm (a ^^^ c) (2 ^ 64), Nat.testBit_two_pow_mul_add _ hb,
     Nat.testBit_two_pow_mul_add _ hd, Nat.testBit_two_pow_mul_add _ (Nat.xor_lt_two_pow hb hd)]
   by_cases hj : j < 64 <;> simp [hj, Nat.testBit_xor]
+
+/-- A masked select: for `b ∈ {0, 1}`, `x ^^^ (y * b)` is `x` or `x ^^^ y`. -/
+theorem mask_eq (b x y : UInt64) (hb : b = 0 ∨ b = 1) :
+    x ^^^ (y * b) = if b = 0 then x else x ^^^ y := by
+  rcases hb with rfl | rfl
+  · rw [← UInt64.toNat_inj]; simp
+  · rw [← UInt64.toNat_inj]; simp
+
+theorem and_one_cases (w : UInt64) : w &&& 1 = 0 ∨ w &&& 1 = 1 := by
+  have h : (w &&& 1).toNat = w.toNat % 2 := by
+    rw [UInt64.toNat_and, show (1 : UInt64).toNat = 1 from rfl, Nat.and_one_is_mod]
+  have h2 : w.toNat % 2 = 0 ∨ w.toNat % 2 = 1 := by omega
+  rcases h2 with h0 | h1
+  · left; rw [← UInt64.toNat_inj, h, h0]; rfl
+  · right; rw [← UInt64.toNat_inj, h, h1]; rfl
+
+theorem bitX_cases (xh xl : UInt64) (i : Nat) : bitX xh xl i = 0 ∨ bitX xh xl i = 1 := by
+  unfold bitX
+  split <;> exact and_one_cases _
 
 theorem bit_zero_iff (w : UInt64) (s : Nat) (hs : s < 64) :
     ((w >>> UInt64.ofNat s) &&& 1 = 0) ↔ w.toNat.testBit s = false := by
@@ -130,6 +153,7 @@ theorem shiftV_val (vh vl : UInt64) :
     omega
   unfold shiftV
   simp only []
+  rw [mask_eq _ _ _ (and_one_cases vl)]
   by_cases hc : vl &&& 1 = 0
   · rw [ite_cond_eq_true _ _ (eq_true hc), ite_cond_eq_true _ _ (eq_true (e3.mp hc)), hhalf, val, e1, e2]
   · rw [ite_cond_eq_false _ _ (eq_false hc), ite_cond_eq_false _ _ (eq_false (fun h => hc (e3.mpr h))), hhalf,
@@ -162,7 +186,8 @@ theorem mulLoop_spec (x : Nat) (xh xl : UInt64) (hx : x % 2 ^ 128 = val xh xl) :
         ((List.range' i n).foldl (mulStep x) (val zh zl, val vh vl)).1
   | 0, i, zh, zl, vh, vl, _ => by simp [mulLoop]
   | n + 1, i, zh, zl, vh, vl, h => by
-    rw [List.range'_succ, List.foldl_cons, step_val x xh xl hx i (by omega)]
+    rw [List.range'_succ, List.foldl_cons, step_val x xh xl hx i (by omega),
+      ← mask_eq _ zh vh (bitX_cases xh xl i), ← mask_eq _ zl vl (bitX_cases xh xl i)]
     exact mulLoop_spec x xh xl hx n (i + 1) _ _ _ _ (by omega)
 
 /-- **The word-level multiplication computes exactly Algorithm 1**, for all inputs. -/
@@ -190,8 +215,21 @@ def block (x : ByteArray) (i : Nat) : Nat := decodeBE (x.extract (16 * i) (16 * 
 
 /-- GHASH_H of `x = X_1 ‖ … ‖ X_m` (`x` a whole number of blocks): `Y_0 = 0`,
     `Y_i = (Y_{i-1} ⊕ X_i) • H`, result `Y_m`. -/
-def ghash (h : Nat) (x : ByteArray) : Nat :=
-  (List.range (x.size / 16)).foldl (fun y i => gfmul (y ^^^ block x i) h) 0
+def ghashM {m : Type → Type} [Monad m] [Leak.Tick m] (h : Nat) (x : ByteArray) : m Nat :=
+  Leak.loop [.op "gfmul"] (List.range (x.size / 16)) (fun y i => gfmul (y ^^^ block x i) h) 0
+
+def ghash (h : Nat) (x : ByteArray) : Nat := Id.run (ghashM h x)
+
+theorem ghash_def (h : Nat) (x : ByteArray) :
+    ghash h x = (List.range (x.size / 16)).foldl (fun y i => gfmul (y ^^^ block x i) h) 0 :=
+  Leak.loop_id _ _ _ _
+
+/-- **Constant trace** (model of `LeanTLS.Leak`): one `gfmul` per block, whatever `H` and the
+    data are. -/
+theorem ghash_trace (h : Nat) (x : ByteArray) :
+    Leak.trace (ghashM (m := Leak.Rec) h x) =
+      (List.replicate (x.size / 16) [Leak.Ev.op "gfmul"]).flatten := by
+  simp [ghashM, Leak.trace]
 
 /-! ## GCTR (Algorithm 3) -/
 
@@ -200,11 +238,23 @@ def inc32 (cb : ByteArray) : ByteArray :=
   cb.extract 0 12 ++ beN 4 (decodeBE (cb.extract 12 16) + 1)
 
 /-- `CIPH_K(CB_1) ‖ … ‖ CIPH_K(CB_n)` with `CB_1 = ICB`, `CB_j = inc32(CB_{j-1})`. -/
-def keystream (key icb : ByteArray) (n : Nat) : ByteArray :=
+def keystreamM {m : Type → Type} [Monad m] [Leak.Tick m] (key icb : ByteArray) (n : Nat) :
+    m ByteArray := do
+  Leak.Tick.tick (.op "keyExpansion")
   let w := AES.keyExpansion key
-  ((List.range n).foldl (fun (st : ByteArray × ByteArray) _ =>
+  let st ← Leak.loop [.op "aesBlock", .op "inc32"] (List.range n) (fun (st : ByteArray × ByteArray) _ =>
     match st with
-    | (acc, cb) => (acc ++ AES.cipherW w cb, inc32 cb)) (ByteArray.empty, icb)).1
+    | (acc, cb) => (acc ++ AES.cipherW w cb, inc32 cb)) (ByteArray.empty, icb)
+  pure st.1
+
+def keystream (key icb : ByteArray) (n : Nat) : ByteArray := Id.run (keystreamM key icb n)
+
+/-- **Constant trace** (model of `LeanTLS.Leak`): the key schedule, then one AES block and one
+    counter increment per keystream block, whatever the key and counter are. -/
+theorem keystream_trace (key icb : ByteArray) (n : Nat) :
+    Leak.trace (keystreamM (m := Leak.Rec) key icb n) =
+      [.op "keyExpansion"] ++ (List.replicate n [.op "aesBlock", .op "inc32"]).flatten := by
+  simp [keystreamM, Leak.trace]
 
 /-- GCTR_K(ICB, X): `Y_i = X_i ⊕ CIPH_K(CB_i)`, the last (partial) block XORed with the most
     significant bits of its `CIPH_K(CB_n)` — that is, `X` XORed with the keystream, which
