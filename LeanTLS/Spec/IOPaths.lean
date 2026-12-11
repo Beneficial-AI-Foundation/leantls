@@ -69,6 +69,15 @@ theorem plainRecords_wire (ty ver : Nat) (body : ByteArray) (hty : ty = 20 ∨ t
     (hv : ver = 0x0303 ∨ ver = 0x0301) (hb : 0 < body.size) : Wire (plainRecords ty ver body) :=
   plainRecords_go_wire ty ver body hty hv _ _ _ .nil hb
 
+/-- A body of at most 2^14 bytes is one plaintext record (§5.1 layout, `wireRec`). -/
+theorem plainRecords_one (ty ver : Nat) (body : ByteArray) (h : body.size ≤ 2 ^ 14) :
+    plainRecords ty ver body = u8 ty ++ be16 ver ++ be16 body.size ++ body := by
+  have hm : min maxPlaintextLen body.size = body.size := by
+    rw [show maxPlaintextLen = 16384 from rfl]; omega
+  unfold plainRecords
+  simp only [plainRecords.go, Nat.sub_zero, hm, Nat.zero_add, ByteArray.extract_zero_size, ge_iff_le,
+    Nat.le_refl, ite_true, ByteArray.empty_append]
+
 theorem hsMsg_pos (ty : Nat) (b : ByteArray) : 0 < (hsMsg ty b).size := by
   simp [hsMsg, ByteArray.size_append]; omega
 
@@ -78,7 +87,7 @@ theorem plainRecords_hs (ver ty : Nat) (b : ByteArray) (hv : ver = 0x0303 ∨ ve
 
 theorem ccsRecord_wire : Wire ccsRecord := by
   have := Wire.one 20 0x0303 (u8 1) (Or.inl ⟨by simp, by simp, by simp⟩) (by simp)
-  simpa [wireRec, ccsRecord] using this
+  simpa [wireRec, ccsRecord, compatCCS] using this
 
 theorem seal_wire (d : Dir) (ty : UInt8) (c r : ByteArray) (d' : Dir) (hc : c.size ≤ 2 ^ 14)
     (h : d.seal ty c = some (r, d')) : Wire r := by
@@ -146,6 +155,26 @@ theorem plainRecords_sh (r sid : ByteArray) (g : Nat) (pub : ByteArray) :
 
 theorem plainRecords_hrr (sid : ByteArray) (g : Nat) :
     Wire (plainRecords 22 0x0303 (helloRetryRequest sid g)) := plainRecords_hs _ 2 _ (by decide)
+
+/-- The ClientHello records (`chRecord`, both versions) are well-formed. -/
+theorem chRecord_ch (i : Bool) (r sid : ByteArray) (sh : Nat × ByteArray) (host : String)
+    (c : Option ByteArray) : Wire (chRecord i (clientHello r sid sh host c)) := by
+  cases i
+  · exact plainRecords_hs 0x0303 1 _ (by decide)
+  · exact plainRecords_hs 0x0301 1 _ (by decide)
+
+/-- What the server sends with a HelloRetryRequest (`hrrSend`) is well-formed. -/
+theorem hrrSend_wire (sid : ByteArray) (g : Nat) : Wire (Server.hrrSend (helloRetryRequest sid g)) :=
+  (plainRecords_hrr sid g).append ccsRecord_wire
+
+/-- What the server sends with its ServerHello (`shSend`) is well-formed when the sealed flight is. -/
+theorem shSend_wire (c : Bool) (r sid : ByteArray) (g : Nat) (pub sealed : ByteArray) (h : Wire sealed) :
+    Wire (Server.shSend c (serverHello r sid g pub) sealed) := by
+  unfold Server.shSend
+  refine ((plainRecords_sh r sid g pub).append ?_).append h
+  cases c
+  · exact ccsRecord_wire
+  · exact Wire.nil
 
 /-! ## The path predicate -/
 
@@ -260,6 +289,9 @@ macro_rules | `(tactic| wire_step) => `(tactic| first
   | with_reducible exact plainRecords_ch _ (by decide) _ _ _ _ _
   | with_reducible exact plainRecords_sh _ _ _ _
   | with_reducible exact plainRecords_hrr _ _
+  | with_reducible exact chRecord_ch _ _ _ _ _ _
+  | with_reducible exact hrrSend_wire _ _
+  | with_reducible apply shSend_wire
   | (with_reducible apply sendStep_wire; assumption)
   | (with_reducible apply alertRecord_wire; assumption)
   | with_reducible apply Wire.append
@@ -525,8 +557,8 @@ theorem readPlainHs_timeout (ms : Nat) (d : Int) (n : Nat) (hs : ByteArray) (w :
   refine ⟨by simp, this.2.1, ?_⟩
   simp [markFailed, run_getSt_bind]
 
-theorem flightLoop_timeout (ms : Nat) (d : Int) (shs : ByteArray) (v) (n : Nat) (buf : ByteArray) (f : Flight)
-    (w : World) (hf : f.st ≠ .connected) (hp : parseHs buf = none) (hb : takeRecord w.st.rbuf = none)
+theorem flightLoop_timeout (ms : Nat) (d : Int) (shs : ByteArray) (v) (n : Nat) (buf : ByteArray) (f : AuthFlight)
+    (w : World) (hf : f.f.st ≠ .connected) (hp : parseHs buf = none) (hb : takeRecord w.st.rbuf = none)
     (hc : d ≤ w.clock w.ticks) :
     (run (flightLoop ms d shs v (n + 1) buf f) w).1 = .error "TLS: handshake timed out" ∧
     (run (flightLoop ms d shs v (n + 1) buf f) w).2.st.failed = true ∧

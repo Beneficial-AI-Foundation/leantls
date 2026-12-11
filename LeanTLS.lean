@@ -9,12 +9,14 @@ import LeanTLS.X25519
 import LeanTLS.Record
 import LeanTLS.KeySchedule
 import LeanTLS.Messages
+import LeanTLS.ExtBlock
 import LeanTLS.Spec.Kernel
 import LeanTLS.Spec.Native
 import LeanTLS.Spec.RFC8448
 import LeanTLS.Client
 import LeanTLS.Sign
 import LeanTLS.ServerMessages
+import LeanTLS.ServerIdentity
 import LeanTLS.Server
 import LeanTLS.SHA512
 import LeanTLS.ASN1
@@ -30,3 +32,4 @@ import LeanTLS.Spec.IOModel
 import LeanTLS.Spec.IOPaths
 import LeanTLS.Spec.IOHandshake
 import LeanTLS.Requirements
+import LeanTLS.Requirements.Srv

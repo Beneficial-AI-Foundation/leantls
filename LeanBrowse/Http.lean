@@ -1,6 +1,7 @@
 import LeanTLS.Client
 import LeanBrowse.Url
 import LeanBrowse.Chunked
+import LeanBrowse.ChunkedBytes
 /-!
 # HTTP/1.1 client over LeanTLS (https) or plain TCP (http)
 -/
@@ -83,8 +84,8 @@ def finishBody (r : Response) (rest : ByteArray) : Except String Response :=
       .error s!"malformed response: status {r.status} with a non-zero Content-Length"
     else .ok { r with body := .empty }
   else if r.isChunked then
-    match Chunked.decodeRest rest.data.toList with
-    | some (b, _) => .ok { r with body := ⟨b.toArray⟩ }
+    match Chunked.decodeRestB rest with
+    | some (b, _) => .ok { r with body := b }
     | none => .error "incomplete page: the chunked body ended before its last chunk (or is malformed)"
   else
     match cl.bind String.toNat? with
@@ -257,8 +258,38 @@ theorem parseResponse_chunked (raw : ByteArray) (r : Response)
     · split at hf
       · rename_i b left hd
         cases hf
-        exact ⟨rest.data.toList, left, hsuf, by simpa using hd⟩
+        refine ⟨rest.data.toList, rest.data.toList.drop left, hsuf, ?_⟩
+        rw [← Chunked.decodeRestB_eq, hd]
+        rfl
       · cases hf
+
+/-- **Bounded body.** The body `finishBody` accepts is never larger than the bytes after the
+head: a `Content-Length` body is a prefix of them, a chunked body is decoded in a `ByteArray`
+(`Chunked.decodeRestB`, equal to `Chunked.decodeRest` by `Chunked.decodeRestB_eq`) and is at
+most as long as its encoding (`Chunked.decodeRestB_size`). So no chunk size, however large, makes
+lbrowse allocate more than the bytes it read, which `readLoopStep` stops collecting once they
+pass `maxResponseSize` (`readLoopStep_size`). -/
+theorem finishBody_size {r r' : Response} {rest : ByteArray} (h : finishBody r rest = .ok r') :
+    r'.body.size ≤ rest.size := by
+  unfold finishBody at h
+  dsimp only at h
+  split at h
+  · cases h
+  · split at h
+    · split at h
+      · cases h
+      · cases h; simp
+    · split at h
+      · split at h
+        · rename_i b j hd
+          cases h
+          exact Chunked.decodeRestB_size rest b j hd
+        · cases h
+      · split at h
+        · split at h
+          · cases h; simp only [ByteArray.size_extract]; omega
+          · cases h
+        · cases h; exact Nat.le_refl _
 
 /-- How a read loop ended. -/
 inductive ReadEnd where
@@ -398,6 +429,26 @@ theorem readLoopStep_continue (acc raw : ByteArray) (ev : ReadResult)
       · simp only [Prod.mk.injEq] at h
         obtain ⟨rfl, -⟩ := h
         simpa using hc
+  | closed => simp [readLoopStep] at h
+  | failed e =>
+    simp only [readLoopStep] at h
+    split at h <;> simp at h
+
+/-- **Reading stops at `maxResponseSize`**: while the loop goes on reading, the bytes held are at
+most `maxResponseSize` (32 MiB); the read that crosses it ends the loop. -/
+theorem readLoopStep_size (acc raw : ByteArray) (ev : ReadResult)
+    (h : readLoopStep acc ev = (raw, none)) : raw.size ≤ maxResponseSize := by
+  cases ev with
+  | data d =>
+    simp only [readLoopStep] at h
+    split at h
+    · cases h
+    · split at h
+      · cases h
+      · rename_i hs
+        simp only [Prod.mk.injEq] at h
+        obtain ⟨rfl, -⟩ := h
+        omega
   | closed => simp [readLoopStep] at h
   | failed e =>
     simp only [readLoopStep] at h

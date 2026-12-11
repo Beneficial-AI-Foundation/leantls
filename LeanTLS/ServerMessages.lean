@@ -1,4 +1,5 @@
 import LeanTLS.Messages
+import LeanTLS.ExtBlock
 import LeanTLS.KeySchedule
 import LeanTLS.Sign
 /-!
@@ -23,6 +24,8 @@ structure ClientHello where
   groups : List Nat := []
   shares : List (Nat × ByteArray) := []
   sigAlgs : List Nat := []
+  /-- signature_algorithms_cert (§4.2.3), if the client sent it. -/
+  sigAlgsCert : Option (List Nat) := none
   serverName : Option String := none
   alpn : List ByteArray := []
   /-- `ClientHello.legacy_version`. -/
@@ -31,17 +34,6 @@ structure ClientHello where
   compression : ByteArray := ByteArray.empty
   /-- Extension types in the order received (duplicates kept). -/
   extTypes : List Nat := []
-
-/-- Parse items until the (sub-)buffer is exhausted. -/
-def many (p : Parser α) : Nat → Parser (List α)
-  | 0 => pure []
-  | fuel + 1 => fun b i =>
-    if i ≥ b.size then .ok ([], i) else
-    (do let x ← p; let xs ← many p fuel; pure (x :: xs)) b i
-
-def vecOf16 (p : Parser α) : Parser (List α) := do
-  let len ← n16
-  sub len (many p len)
 
 def keyShareEntry : Parser (Nat × ByteArray) := do
   let g ← n16
@@ -59,32 +51,45 @@ def vec8Item : Parser ByteArray := do
   let l ← n8
   bytes l
 
-def parseCHExts (acc : ClientHello) : Nat → Parser ClientHello
-  | 0 => pure acc
-  | fuel + 1 => fun b i =>
-    if i ≥ b.size then .ok (acc, i) else
-    (do
-      let ty ← n16
-      let len ← n16
-      let acc ← sub len (match ty with
-        | 0 => do
-          let names ← vecOf16 serverNameEntry
-          pure { acc with serverName :=
-            (names.find? (fun (e : Nat × ByteArray) => e.1 == 0)).bind fun (_, n) => String.fromUTF8? n }
-        | 10 => do let gs ← vecOf16 n16; pure { acc with groups := gs }
-        | 13 => do let ss ← vecOf16 n16; pure { acc with sigAlgs := ss }
-        | 16 => do let ps ← vecOf16 vec8Item; pure { acc with alpn := ps }
-        | 43 => do
-          let l ← n8
-          let vs ← sub l (many n16 l)
-          pure { acc with versions := vs }
-        | 51 => do let ks ← vecOf16 keyShareEntry; pure { acc with shares := ks }
-        | _ => do let _ ← rest; pure acc)
-      parseCHExts { acc with extTypes := acc.extTypes ++ [ty] } fuel) b i
+/-- The host name of a ServerNameList (RFC 6066 §3): the first entry of type host_name (0), as
+UTF-8. -/
+def sniHost (names : List (Nat × ByteArray)) : Option String :=
+  (names.find? (fun e => e.1 == 0)).bind fun e => String.fromUTF8? e.2
 
-/-- Parse a ClientHello body (the handshake message without its 4-byte header). Every extension
-    is read (fuel = the block's length; `Parser.sub` refuses leftovers), and
-    `legacy_session_id` is at most 32 bytes (§4.1.2). -/
+/-- The ClientHello extensions the server reads the data of: server_name (0), supported_groups
+(10), signature_algorithms (13), ALPN (16), supported_versions (43), signature_algorithms_cert
+(50), key_share (51). Of every other type only the type is recorded (`extTypes`). -/
+def chParsedExts : List Nat := [0, 10, 13, 16, 43, 50, 51]
+
+/-- What one ClientHello extension `(ty, d)` contributes. The data of a parsed type must be
+well-formed and is consumed exactly (`Parser.run`); the data of any other type is not read. -/
+def chExt (acc : ClientHello) (ty : Nat) (d : ByteArray) : Except String ClientHello :=
+  if ty = 0 then
+    (Parser.run (vecOf16 serverNameEntry) d).map fun names => { acc with serverName := sniHost names }
+  else if ty = 10 then (Parser.run (vecOf16 n16) d).map fun gs => { acc with groups := gs }
+  else if ty = 13 then (Parser.run (vecOf16 n16) d).map fun ss => { acc with sigAlgs := ss }
+  else if ty = 16 then (Parser.run (vecOf16 vec8Item) d).map fun ps => { acc with alpn := ps }
+  else if ty = 43 then
+    (Parser.run (do let l ← n8; sub l (many n16 l)) d).map fun vs => { acc with versions := vs }
+  else if ty = 50 then
+    (Parser.run (vecOf16 n16) d).map fun ss => { acc with sigAlgsCert := some ss }
+  else if ty = 51 then
+    (Parser.run (vecOf16 keyShareEntry) d).map fun ks => { acc with shares := ks }
+  else .ok acc
+
+/-- Apply the entries of the extension block in order (`chExt`), recording every type in
+`extTypes`. -/
+def applyCHExts (acc : ClientHello) : List (Nat × ByteArray) → Except String ClientHello
+  | [] => .ok acc
+  | (ty, d) :: es =>
+    match chExt acc ty d with
+    | .ok a => applyCHExts { a with extTypes := a.extTypes ++ [ty] } es
+    | .error e => .error e
+
+/-- Parse a ClientHello body (the handshake message without its 4-byte header). The extension
+    block is split into entries (`extEntries`, which reads it to its full length: `Parser.sub`
+    refuses leftovers) and applied with `applyCHExts`; `legacy_session_id` is at most 32 bytes
+    (§4.1.2). -/
 def parseClientHello : Parser ClientHello := do
   let legacyVersion ← n16
   let random ← bytes 32
@@ -98,7 +103,12 @@ def parseClientHello : Parser ClientHello := do
   -- extensions are optional in the grammar, but TLS 1.3 needs them
   fun b i =>
     if i ≥ b.size then .ok (ch, i) else
-    (do let extLen ← n16; sub extLen (parseCHExts ch extLen)) b i
+    (do
+      let extLen ← n16
+      let es ← sub extLen (extEntries extLen)
+      match applyCHExts ch es with
+      | .ok c => pure c
+      | .error e => fail e) b i
 
 /-! ## Negotiation -/
 
@@ -197,6 +207,16 @@ def serverChoice2 (ch : ClientHello) (group scheme : Nat) : Choice :=
       | .retry _ => .alert 47
       | .alert a => .alert a
 
+/-- §4.1.2: the second ClientHello (after a HelloRetryRequest) must be the first one with only
+the key share (and early data, cookie, pre_shared_key, padding) changed. The server checks the
+fields its choice of certificate depended on: server_name, signature_algorithms and
+signature_algorithms_cert; a change is `illegal_parameter` (47). `Server.accept` calls this on
+the second ClientHello. -/
+def checkSecondHello (ch1 ch2 : ClientHello) : Option Nat :=
+  if ch2.serverName = ch1.serverName ∧ ch2.sigAlgs = ch1.sigAlgs ∧
+      ch2.sigAlgsCert = ch1.sigAlgsCert then none
+  else some 47
+
 /-! ## Server messages -/
 
 def vec24 (b : ByteArray) : ByteArray := be24 b.size ++ b
@@ -278,6 +298,33 @@ theorem pickGroup_none (ch : ClientHello) :
   unfold pickGroup
   by_cases h1 : GROUP_X25519 ∈ ch.groups <;> by_cases h2 : GROUP_SECP256R1 ∈ ch.groups <;>
     simp [h1, h2]
+
+theorem chExt_other (acc : ClientHello) (ty : Nat) (d : ByteArray) (h : ty ∉ chParsedExts) :
+    chExt acc ty d = .ok acc := by
+  simp only [chParsedExts, List.mem_cons, not_or] at h
+  obtain ⟨h0, h1, h2, h3, h4, h5, h6, -⟩ := h
+  simp [chExt, h0, h1, h2, h3, h4, h5, h6]
+
+/-- **The ClientHello the server works with does not depend on the contents of any extension it
+does not parse** (`chParsedExts`): unrecognized extensions, status_request_v2, padding, ... are
+skipped, only their type is recorded (RFC 8446 §4.1.2 "Servers MUST ignore unrecognized
+extensions", §4.4.2.1, §9.3). -/
+theorem applyCHExts_congr : ∀ (acc : ClientHello) (es es' : List (Nat × ByteArray)),
+    SameExcept (· ∈ chParsedExts) es es' → applyCHExts acc es = applyCHExts acc es'
+  | _, [], [], _ => rfl
+  | acc, (t, d) :: es, (t', d') :: es', ⟨h1, h2, h3⟩ => by
+    simp only at h1 h2
+    subst h1
+    by_cases hk : t ∈ chParsedExts
+    · rw [h2 hk]
+      simp only [applyCHExts]
+      cases chExt acc t d' with
+      | ok a => exact applyCHExts_congr _ es es' h3
+      | error e => rfl
+    · simp only [applyCHExts, chExt_other acc t d hk, chExt_other acc t d' hk]
+      exact applyCHExts_congr _ es es' h3
+  | _, [], _ :: _, h => h.elim
+  | _, _ :: _, [], h => h.elim
 
 theorem alpn_ok_of (ch : ClientHello) (h : ¬ (!ch.alpn.isEmpty && !ch.alpn.contains http11) = true) :
     ch.alpn = [] ∨ http11 ∈ ch.alpn := by

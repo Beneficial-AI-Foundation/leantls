@@ -1456,7 +1456,7 @@ be used"; "Implementations MUST NOT send a ClientHello.legacy_version ... set to
 Proved: `clientHelloBody` (the only ClientHello `connect` sends) is legacy_version 0x0303, the
 random, the session id, the single suite TLS_CHACHA20_POLY1305_SHA256, compression methods
 `[0]`, and extensions server_name (only for a DNS name, `serverNameExt`, T22b),
-supported_groups = [X25519, P-256], signature_algorithms,
+supported_groups = [X25519, P-256], signature_algorithms, signature_algorithms_cert (T44),
 ALPN, supported_versions = [0x0304], psk_key_exchange_modes, one key_share entry, and the cookie
 only when echoing one; the offered signature schemes contain no MD5/SHA-1/SHA-224 hash
 (code points with hash byte ≥ 4) and no DSA (signature byte 2), and the legacy RSASSA-PKCS1-v1_5
@@ -1471,6 +1471,7 @@ theorem T22_client_hello (r sid : ByteArray) (g : Nat) (pub : ByteArray) (host :
         serverNameExt host,
         ext 10 (vec16 (be16 GROUP_X25519 ++ be16 GROUP_SECP256R1)),
         ext 13 (vec16 (concatAll (sigAlgs.map be16))),
+        ext 50 (vec16 (concatAll (sigAlgsCert.map be16))),
         ext 16 (vec16 (vec8 (ofString "http/1.1"))),
         ext 43 (vec8 (be16 0x0304)),
         ext 45 (vec8 (u8 1)),
@@ -1995,7 +1996,7 @@ The client and server IO operations are the engine programs interpreted with soc
 keys and state are its own). -/
 theorem T28_engine (c : Conn) (sc : Server.Conn) (data : ByteArray) (req : Bool) (p : Prog α) (w : World)
     (host : String) (roots : List X509.Cert) (ins : Bool) (ms total : Nat) (s : St)
-    (pick : Option String → Option Server.Identity) :
+    (pick : Option String → List Server.Identity) :
     c.write data = (writeOp data).interp c.effects ∧ c.keyUpdate req = (keyUpdateOp req).interp c.effects ∧
     sc.write data = (writeOp data).interp sc.effects ∧ sc.keyUpdate req = (keyUpdateOp req).interp sc.effects ∧
     sc.close = closeOp.interp sc.effects ∧
@@ -2020,12 +2021,12 @@ theorem T29_flights (host : String) (roots : List X509.Cert) (ins : Bool) (ms to
     (dl : Int) (random sid ch : ByteArray) (share : ByteArray × (ByteArray → Option ByteArray))
     (sh1 : ServerHello) (body1 : ByteArray) (g : Nat) (cookie : Option ByteArray) :
     (∃ rest ds, (run (clientConnect host roots ins ms total) w).2.out =
-      w.out ++ plainRecords 22 0x0301 (clientHello (seg w.tape w.pos 32) (seg w.tape (w.pos + 32) 32)
+      w.out ++ chRecord true (clientHello (seg w.tape w.pos 32) (seg w.tape (w.pos + 32) 32)
         (GROUP_X25519, (keyShare GROUP_X25519 (seg w.tape (w.pos + 32 + 32) 32)).1) host) :: rest ∧
       (run (clientConnect host roots ins ms total) w).2.draws =
         w.draws ++ [(w.pos, 32), (w.pos + 32, 32), (w.pos + 32 + 32, 32)] ++ ds) ∧
     (∃ rest, (run (clientRetry host roots ins ms dl random sid ch share sh1 body1 g cookie) w).2.out =
-      w.out ++ ccsRecord :: plainRecords 22 0x0303 (clientHello random sid
+      w.out ++ ccsRecord :: chRecord false (clientHello random sid
         (if g = GROUP_X25519 then (GROUP_X25519, share.1) else (g, (keyShare g (seg w.tape w.pos 32)).1))
         host cookie) :: rest) :=
   ⟨clientConnect_first host roots ins ms total w, clientRetry_sends host roots ins ms dl random sid ch share sh1 body1 g cookie w⟩
@@ -2049,21 +2050,26 @@ transmitted under a particular traffic key MUST use sequence number 0"; §4.4.4,
 M7). `SealInv pre`: everything sent after `pre` is, epoch by epoch, the records of successive
 traffic secrets numbered 0, 1, 2, … without gap or repeat, and the stored sending direction is the
 next number of the current epoch. Every post-handshake operation (write, read with its KeyUpdate
-answers and alerts, KeyUpdate, close) preserves it. The client handshake ends by sending its
-Finished as record 0 under the client handshake secret and then installs the application secrets
-at sequence number 0 (`clientKeys_ok`), so nothing is sent under application keys before the
-Finished. -/
+answers and alerts, KeyUpdate, close) preserves it. The client handshake ends by sending its last
+flight (`clientFinalFlight`: an empty Certificate if the server sent a CertificateRequest, T42,
+then Finished) protected under the client handshake secret from sequence number 0 — without a
+CertificateRequest exactly one record, the Finished, number 0 — and then installs the application
+secrets at sequence number 0 (`clientKeys_ok`), so nothing is sent under application keys before
+the Finished. -/
 theorem T31_seal_inv (pre data : ByteArray) (req t : Bool) (ms : Nat) (total : Option Nat)
     (host roots ins dl g so tr sc sh shb) (w w' : World) (info : ClientInfo) (hf : w.st.failed = false)
     (h : run (clientKeys host roots ins ms dl g so tr sc sh shb) w = (.ok info, w')) :
     (Pres (SealInv pre) (writeOp data) ∧ Pres (SealInv pre) (keyUpdateOp req) ∧
       Pres (SealInv pre) closeOp ∧ Pres (SealInv pre) (readOp t ms total)) ∧
-    ∃ shared ftr, so sh.keyShare = some shared ∧
-      w'.out = w.out ++ (if sc then [] else [ccsRecord]) ++
+    ∃ (shared : ByteArray) (a : AuthFlight), so sh.keyShare = some shared ∧
+      (∃ out d', Dir.sendStep 22 (clientFinalFlight (handshakeSecrets shared (tr ++ hsMsg 2 shb)).clientHs a)
+          (Dir.ofSecret (handshakeSecrets shared (tr ++ hsMsg 2 shb)).clientHs) = (some out, d') ∧
+        w'.out = w.out ++ (if sc then [] else [ccsRecord]) ++ [out]) ∧
+      (a.certReq = none → w'.out = w.out ++ (if sc then [] else [ccsRecord]) ++
         [sealedRun (handshakeSecrets shared (tr ++ hsMsg 2 shb)).clientHs 0
-          [(22, hsMsg 20 (finishedVerify (handshakeSecrets shared (tr ++ hsMsg 2 shb)).clientHs ftr))]] ∧
-      w'.st.wr = some (Dir.ofSecret (appSecrets (handshakeSecrets shared (tr ++ hsMsg 2 shb)).master ftr).1) ∧
-      w'.st.rd = Dir.ofSecret (appSecrets (handshakeSecrets shared (tr ++ hsMsg 2 shb)).master ftr).2 :=
+          [(22, hsMsg 20 (finishedVerify (handshakeSecrets shared (tr ++ hsMsg 2 shb)).clientHs a.f.transcript))]]) ∧
+      w'.st.wr = some (Dir.ofSecret (appSecrets (handshakeSecrets shared (tr ++ hsMsg 2 shb)).master a.f.transcript).1) ∧
+      w'.st.rd = Dir.ofSecret (appSecrets (handshakeSecrets shared (tr ++ hsMsg 2 shb)).master a.f.transcript).2 :=
   ⟨⟨writeOp_pres pre data, keyUpdateOp_pres pre req, closeOp_pres pre, readOp_pres pre t ms total⟩,
    clientKeys_ok host roots ins ms dl g so tr sc sh shb w w' info hf h⟩
 
@@ -2135,7 +2141,7 @@ handshake and every connection operation sends, on every path, is a sequence of 
 (including the second ClientHello with any cookie: `plainRecords` fragments it). The record reader
 gives the same result whatever the version bytes are. -/
 theorem T34_records (host : String) (roots : List X509.Cert) (ins : Bool) (ms total : Nat)
-    (pick : Option String → Option Server.Identity) (data : ByteArray) (req t : Bool) (tot : Option Nat)
+    (pick : Option String → List Server.Identity) (data : ByteArray) (req t : Bool) (tot : Option Nat)
     (p : Prog α) (dl : Option Int) (l : Option Int) (hp : Good dl l p) (w : World)
     (ty n : Nat) (v v' frag rest : ByteArray) (hty : ty < 256) (hv : v.size = 2)
     (hv' : v'.size = 2) (hf : frag.size = n) (hn : n < 65536) :

@@ -1,6 +1,7 @@
 import Std.Async
 import LeanTLS.Client
 import LeanTLS.ServerMessages
+import LeanTLS.ServerIdentity
 /-!
 # TLS 1.3 server connection
 
@@ -18,6 +19,11 @@ checked. Then application data in both directions, KeyUpdate, close_notify. Aler
 only before the ServerHello is sent; after it, sealed under the server's handshake key, and after
 the handshake under its application key (`alertRecord`, T7). Unsupported: resumption, 0-RTT
 (offered early data is skipped, §4.2.10), client certificates (the server never asks for them).
+
+Certificates: `serverAccept` (run by `acceptWith`) takes every identity the application offers for the SNI name and
+chooses one with `serverDecide` (`selectIdentity`: key scheme and keyUsage, chain signature
+algorithms against signature_algorithms_cert / signature_algorithms, SHA-1 only as a last
+resort the client permits; §4.2.3, §4.4.2.2). `accept` is `acceptWith` with one identity.
 -/
 namespace LeanTLS.Server
 open Std.Async TLS13 Record
@@ -46,6 +52,25 @@ def Identity.ofPem (certPem keyPem : String) : Except String Identity :=
       | .ok key =>
         if key.matches leaf.key then .ok { chain, key }
         else .error "private key does not match the certificate"
+
+/-- One plaintext record of type `ty` (version 0x0303) carrying `body` as it is. -/
+def record (ty : Nat) (body : ByteArray) : ByteArray := u8 ty ++ be16 0x0303 ++ be16 body.size ++ body
+
+/-- The first byte the client sent starts a TLS handshake record (content type 22). Anything
+else, an SSL 2.0 CLIENT-HELLO included (its first byte has the high bit set), is not TLS
+(Appendix D.5) and `serverAccept` returns it as `.plain`. -/
+def isHandshakeStart (first : ByteArray) : Bool := byteAt first 0 == 22
+
+/-- What the server sends when it answers with a HelloRetryRequest: the HelloRetryRequest in
+plaintext handshake records (`plainRecords`; one record, `record 22 hrr`, for at most 2^14 bytes),
+then the compatibility change_cipher_spec (Appendix D.4: after its first handshake message). -/
+def hrrSend (hrr : ByteArray) : ByteArray := plainRecords 22 0x0303 hrr ++ compatCCS
+
+/-- What the server sends after deciding to accept: the ServerHello in plaintext handshake records
+(one record for at most 2^14 bytes), the compatibility change_cipher_spec unless it already
+followed a HelloRetryRequest (Appendix D.4), then the protected flight. -/
+def shSend (ccsSent : Bool) (sh sealed : ByteArray) : ByteArray :=
+  plainRecords 22 0x0303 sh ++ (if ccsSent then ByteArray.empty else compatCCS) ++ sealed
 
 /-- §4, §5.1: the first handshake message must be a ClientHello (1) that ends its record (it
 precedes a key change); otherwise `unexpected_message` (10). `accept` calls this on the first
@@ -185,7 +210,7 @@ def serverFinish (ident : Identity) (ms : Nat) (ch : ClientHello) (pre : ByteArr
     match Dir.sendStep 22 flight (Dir.ofSecret secrets.serverHs) with
     | (some sealed, d') => do
       modifySt fun s => { s with wr := some d', rd := Dir.ofSecret secrets.clientHs }
-      emit (plainRecords 22 0x0303 sh ++ (if ccsSent then .empty else ccsRecord) ++ sealed)
+      emit (shSend ccsSent sh sealed)
       match ← finishedLoop secrets.clientHs transcript (ch.extTypes.contains 42) ms 256 .empty 0 with
       | some (a, msg) => sFail a msg
       | none => do
@@ -203,15 +228,19 @@ def serverKeys (ident : Identity) (ms : Nat) (ch : ClientHello) (pre : ByteArray
   | none => sFail (some 47) "invalid key share"
   | some shared => serverFinish ident ms ch pre ccsSent group (keyShare group priv).1 shared alpn
 
-/-- After a HelloRetryRequest for group `g` (`serverChoice` = `retry`): send it with the
-compatibility CCS (Appendix D.4), read the second ClientHello and decide with `serverChoice2`;
-§4.4.1: ClientHello1 is replaced by its message_hash in the transcript. -/
+/-- After a HelloRetryRequest for group `g` (`serverDecide` = `retry`): send it with the
+compatibility CCS (`hrrSend`, Appendix D.4), read the second ClientHello, refuse it if it changed
+what the choice of `ident` depended on (`checkSecondHello`, §4.1.2) and decide with
+`serverChoice2`; §4.4.1: ClientHello1 is replaced by its message_hash in the transcript. -/
 def serverRetry (ident : Identity) (ms : Nat) (chBody1 : ByteArray) (ch1 : ClientHello) (g : Nat) :
     Prog AcceptResult := do
-  emit (plainRecords 22 0x0303 (helloRetryRequest ch1.sessionId g) ++ ccsRecord)
+  emit (hrrSend (helloRetryRequest ch1.sessionId g))
   match ← readFirstHello ms true with
   | .error (a, msg) => sFail a msg
   | .ok (chBody2, ch2) =>
+    match checkSecondHello ch1 ch2 with
+    | some a => sFail (some a) "second ClientHello changed server_name or signature algorithms"
+    | none =>
     match serverChoice2 ch2 g ident.key.scheme with
     | .accept group peer _ alpn =>
       serverKeys ident ms ch2 (messageHash (hsMsg 1 chBody1) ++ helloRetryRequest ch1.sessionId g ++ hsMsg 1 chBody2) true group peer alpn
@@ -219,27 +248,31 @@ def serverRetry (ident : Identity) (ms : Nat) (chBody1 : ByteArray) (ch1 : Clien
     | .retry _ => sFail (some 47) "second ClientHello refused"
 
 /-- **The server handshake.** A fresh state; the first bytes decide TLS (a handshake record,
-0x16) or not; then the ClientHello, the identity for its SNI name (`pick`), the negotiation
-(`serverChoice`, at most one HelloRetryRequest), the key exchange and the flight. `ms` is the
+`isHandshakeStart`) or not; then the ClientHello, the identities the application offers for its
+SNI name (`pickAll`), the choice of identity and the negotiation (`serverDecide`: `selectIdentity`
+and `serverChoice`, at most one HelloRetryRequest), the key exchange and the flight. `ms` is the
 wait for each receive. -/
-def serverAccept (pick : Option String → Option Identity) (ms : Nat) : Prog AcceptResult := do
+def serverAccept (pickAll : Option String → List Identity) (ms : Nat) : Prog AcceptResult := do
   setSt {}
   match ← recvBytes ms with
   | some (some first) =>
     if first.size = 0 then pure (.failed "no data")
-    else if byteAt first 0 ≠ 22 then pure (.plain first)
+    else if !isHandshakeStart first then pure (.plain first)
     else do
       modifySt fun s => { s with rbuf := first }
       match ← readFirstHello ms false with
       | .error (a, msg) => sFail a msg
       | .ok (chBody1, ch1) =>
-        match pick ch1.serverName with
-        | none => sFail (some 112) "no certificate for this name"
-        | some ident =>
-          match serverChoice ch1 ident.key.scheme with
-          | .alert code => sFail (some code) s!"negotiation failed (alert {code})"
-          | .accept group peer _ alpn => serverKeys ident ms ch1 (hsMsg 1 chBody1) false group peer alpn
-          | .retry g => serverRetry ident ms chBody1 ch1 g
+        let idents := pickAll ch1.serverName
+        if idents.isEmpty then sFail (some 112) "no certificate for this name" else
+        -- §4.2.3, §4.4.2.2: the identities that could be used, with what the choice needs to know
+        let cands := idents.filterMap fun i => (idInfoOf i.key.scheme i.chain).map (i, ·)
+        match serverDecide ch1 cands with
+        | (_, .alert code) => sFail (some code) s!"negotiation failed (alert {code})"
+        | (none, _) => sFail (some 80) "no identity chosen"
+        | (some (ident, _), .accept group peer _ alpn) =>
+          serverKeys ident ms ch1 (hsMsg 1 chBody1) false group peer alpn
+        | (some (ident, _), .retry g) => serverRetry ident ms chBody1 ch1 g
   | _ => pure (.failed "no data")
 
 /-! ## IO shell -/
@@ -270,14 +303,20 @@ def transportEffects (t : Transport) (st : IO.Ref St) : Effects Async where
   set := st.set
   fail msg := throw <| IO.userError msg
 
-/-- Run the server handshake (`serverAccept`). `pick` chooses the identity for the SNI name (or
-the default). `ms` is the timeout for each read. -/
-def accept (t : Transport) (pick : Option String → Option Identity) (ms : Nat) : Async Accepted := do
+/-- Run the server handshake (`serverAccept`). `pickAll` lists the identities for the SNI name
+(or the default); `serverDecide` chooses among them. `ms` is the timeout for each read. -/
+def acceptWith (t : Transport) (pickAll : Option String → List Identity) (ms : Nat) :
+    Async Accepted := do
   let st ← IO.mkRef ({} : St)
-  match ← (serverAccept pick ms).interp (transportEffects t st) with
+  match ← (serverAccept pickAll ms).interp (transportEffects t st) with
   | .tls serverName alpn => return .tls { t, st, serverName, alpn }
   | .plain b => return .plain b
   | .failed r => return .failed r
+
+/-- Run the server handshake with one identity per name: `pick` chooses it for the SNI name (or
+the default); it is still checked (`serverDecide`) before use. -/
+def accept (t : Transport) (pick : Option String → Option Identity) (ms : Nat) : Async Accepted :=
+  acceptWith t (fun n => (pick n).toList) ms
 
 namespace Conn
 

@@ -197,7 +197,7 @@ the client's close_notify rule: `some none` only after close_notify.
 | Signing, private keys | `Sign.lean` | ECDSA P-256 with RFC 6979 nonces (blinded inversion), RSA-PSS (base blinding), key-pair checks on load, verify-after-sign, PKCS#8 / SEC1 / PKCS#1 PEM |
 | Server handshake (pure) | `ServerMessages.lean` | ClientHello parsing, negotiation (accept, HelloRetryRequest or alert), ServerHello … Finished |
 | Server connection (IO) | `Server.lean` | `Std.Async`, caller-supplied transport, SNI, HelloRetryRequest, early data skipped, sealed alerts, KeyUpdate, close_notify |
-| RFC 8446 requirements | `Requirements.lean` | T1–T27: MUST-level sentences as theorems about the functions above |
+| RFC 8446 requirements | `Requirements.lean`, `Requirements/Srv.lean` | T1–T27, T42–T48: MUST-level sentences as theorems about the functions above |
 | Specs | `LeanTLS/Spec/*.lean` | known-answer vectors (`Kernel`, `Native`, `RFC8448`, `Signatures`, `X509`, `Server`) and general properties (`X509Props`, `KeysProps`) |
 | URL parsing and resolution | `LeanBrowse/Url.lean` | RFC 3986 §5.2 |
 | Chunked transfer coding | `Chunked.lean` | RFC 9112 §7.1 |
@@ -259,13 +259,13 @@ theorem quantifies over every key, message, byte string, certificate or URL. Unl
 ### RFC 8446 requirements (`LeanTLS/Requirements.lean`, for all inputs)
 
 The MUST-level sentences of RFC 8446 that apply to LeanTLS are stated as theorems, T1–T27, about
-the pure functions the client and server connection code calls. Each theorem's docstring quotes
+the pure functions the client and server connection code calls (T42–T48 are in
+`LeanTLS/Requirements/Srv.lean`). Each theorem's docstring quotes
 the RFC sentence. The per-sentence table is [`docs/rfc8446-musts.csv`](docs/rfc8446-musts.csv);
 counts and gaps are in [`docs/rfc8446-coverage.md`](docs/rfc8446-coverage.md). Of the 318
-MUST-level sentences, 116 do not apply (PSK, 0-RTT, client certificates, TLS 1.2, ...), 120 are
-proved, 73 are implemented but not proved (mostly because the behaviour is in IO), and 9 are not
-implemented (among them TLS_AES_128_GCM_SHA256, signature_algorithms_cert and the client's empty
-Certificate).
+MUST-level sentences, 116 do not apply (PSK, 0-RTT, client certificates, TLS 1.2, ...), 149 are
+proved, 52 are implemented but not proved (mostly because the behaviour is in IO), and 1 is not
+implemented (TLS_AES_128_GCM_SHA256).
 
 - **Record layer:** the nonce is `iv XOR seq` (T1). Each direction has its own sequence number,
   which starts at 0, increases by one per record and refuses to wrap, so no nonce repeats (T2).
@@ -298,6 +298,17 @@ Certificate).
   flight is
   EncryptedExtensions, Certificate, CertificateVerify, Finished, signed with the negotiated scheme
   (T24, T25). Only a correct client Finished completes the handshake (T26).
+  `Server.acceptWith` chooses among the identities the application lists for the SNI name with
+  `serverDecide`: the key's scheme must be offered and its leaf must allow digitalSignature; a
+  chain signed only with advertised algorithms (signature_algorithms_cert, else
+  signature_algorithms) is preferred, a SHA-1 chain is used only as RFC 8446 §4.4.2.2 allows,
+  otherwise handshake_failure (T43). After a HelloRetryRequest the second ClientHello must keep
+  server_name and the signature algorithm lists (T48).
+- **CertificateRequest, ignored fields, records sent:** the client accepts one CertificateRequest
+  after EncryptedExtensions and answers with an empty Certificate and Finished (T42); unknown
+  suites, unknown extensions and legacy_version do not change the server's decisions (T45);
+  fragments, alerts, record types and versions sent (T46); missing_extension, certificate entries
+  and server_name (T47); middlebox CCS and SSL 2.0 hellos (T48).
 - **Key schedule:** HKDF-Expand-Label and the key schedule match the RFC 8446 §7 formulas
   (T10, T11).
 
@@ -377,7 +388,12 @@ Certificate).
   error. Bytes after the declared length are discarded (RFC 9112 §9.6), never read as a second
   response. `parseResponse_chunked`: the body of an accepted chunked response (other than
   204/304) is what the chunked decoder returns for bytes of that response, so
-  `decodeRest_truncated` applies.
+  `decodeRest_truncated` applies. The decoder that runs is `Chunked.decodeRestB`, the same
+  decoder over a `ByteArray` (no list cell per byte); `Chunked.decodeRestB_eq` proves it computes
+  exactly what `decodeRest` computes. `finishBody_size`, `Chunked.decodeRestB_size`: an accepted
+  body is never larger than the bytes after the head, whatever chunk sizes the server announces;
+  `readLoopStep_size`: reading goes on only while at most `maxResponseSize` (32 MiB) bytes are
+  held.
 - **When a missing close_notify is a truncation.** The read loop is the pure step function
   `readLoopStep` run by `tlsReadResponse` (TLS) and `recvAll` (plain http):
   - `framing_complete_shown` (with `readLoopStep_complete`, `responseComplete_accepted`): once
@@ -409,10 +425,16 @@ Certificate).
   visible ASCII (space, CR, LF, controls and non-ASCII are percent-encoded), and the `Host:` value
   contains only letters, digits, `-`, `.` and `_`. Text from a URL cannot add a header line or
   break the request line.
-- `Html.render_no_control`, `Term.isControl_iff` (the controls are U+0000–U+001F and
-  U+007F–U+009F): the rendered title, lines and link targets contain no C0 control,
-  DEL or C1 control (ESC, CSI, OSC, BEL, CR, LF, ...) except TAB. Controls in text are shown as
-  visible stand-ins (`␛`, `␇`, `�`, ...), and link targets drop them.
+- `Html.render_no_control`, `Term.isControl_iff` (the controls are U+0000–U+001F,
+  U+007F–U+009F and the format characters of `Term.isFormat_iff`): the rendered title, lines and
+  link targets contain no C0 control, DEL, C1 control (ESC, CSI, OSC, BEL, CR, LF, ...) or
+  invisible format character except TAB. `Html.render_no_format`, `screen_no_format`: no bidi
+  embedding, override, isolate or mark (U+202A–U+202E, U+2066–U+2069, U+200E, U+200F, U+061C),
+  zero-width character (U+200B–U+200D, U+2060–U+2064, U+FEFF), line/paragraph separator or tag
+  character reaches the screen, so a link cannot display one host and lead to another. Controls
+  in text are shown as visible stand-ins (`␛`, `␇`, `�`, ...), and link targets drop them.
+- `pickLink_spec`, `pickLink_zero`: typing `n` follows the link shown as `[n]`; `0` follows
+  nothing.
 - `Term.Doc.plain_ok`, `screen_safe`, `dump_safe`: everything lbrowse prints is a `Doc`, a list of
   segments whose text is sanitized when it is built. Its plain output (used when stdout is not a
   terminal or `NO_COLOR` is set) contains no control character except TAB and the line breaks
@@ -520,12 +542,12 @@ locally.
 ## Security notes
 
 **Holes closed in this version** (each with the theorem or spec that now covers it):
-- RFC 8446: 36 code defects in the client and server (numbered in
-  [`docs/rfc8446-coverage.md`](docs/rfc8446-coverage.md); 23 before the re-reviews, 13 after),
+- RFC 8446: 40 code defects in the client and server (numbered in
+  [`docs/rfc8446-coverage.md`](docs/rfc8446-coverage.md); 23 before the re-reviews, 17 after),
   from unchecked session-id echo and missing downgrade-sentinel and HelloRetryRequest checks to
   EOF without close_notify being reported as a clean end, a server that never sent a
   HelloRetryRequest, a client that sent no alerts and a server that sent plaintext alerts after
-  the ServerHello. The requirements are T1–T27.
+  the ServerHello. The requirements are T1–T27 and T42–T48.
 - X.509: a pathLenConstraint off-by-one let a pathLen-0 CA have a sub-CA below it
   (`validate_pathLen`); path building could be made to search about n^7 paths with a looping chain
   (now breadth-first over at most 8 certificates, `validate_sigChecks`); wildcard names with an
@@ -566,11 +588,11 @@ nameConstraints extension is rejected), primality of RSA `p` and `q`.
 - Revocation (CRL / OCSP).
 - Name constraints: a CA with a critical nameConstraints extension is rejected.
 - Ed25519 signatures inside certificates; RSA keys with the id-RSASSA-PSS key OID (rsa_pss_pss).
-- signature_algorithms_cert (RFC 8446 §9.2): neither sent nor read.
-- Session resumption and client certificates. Client: aborts on a CertificateRequest instead of
-  sending an empty Certificate (RFC 8446 §4.4.2).
-- Server: `TLS_AES_128_GCM_SHA256`, P-384 and Ed25519 certificate keys, encrypted private keys;
-  it does not check its own chain's signature algorithms or keyUsage (§4.4.2.2). Bulk throughput is bounded by pure-Lean ChaCha20 (about 45 MB/s).
+- Session resumption and client certificates. The client has no certificate: it answers a
+  CertificateRequest with an empty Certificate (RFC 8446 §4.4.2, `T42_final`); the server never
+  requests one.
+- Server: `TLS_AES_128_GCM_SHA256`, P-384 and Ed25519 certificate keys, encrypted private keys.
+  Bulk throughput is bounded by pure-Lean ChaCha20 (about 45 MB/s).
 - Constant-time arithmetic (fixed-width limbs).
 - Proofs that valid RSA keys always sign (needs Fermat/CRT) and that the ECDSA and X25519 formulas
   are the curves' group laws.

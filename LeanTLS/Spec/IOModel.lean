@@ -712,6 +712,21 @@ theorem sendSealed_small (ty : UInt8) (data sec : ByteArray) (n : Nat) (w : Worl
   simp only [sendSealed, run_getSt_bind, hf, hwr, Bool.false_eq_true, ite_false,
     sendStep_small ty data sec n hs hn, run_setSt_bind, run_emit]
 
+/-- `sendSealed` on a connection that has not failed: what `Dir.sendStep` gives is sent and the
+advanced direction stored; if it refuses (sequence numbers exhausted) the connection fails. -/
+theorem sendSealed_run (ty : UInt8) (data : ByteArray) (d : Dir) (w : World)
+    (hf : w.st.failed = false) (hwr : w.st.wr = some d) :
+    run (sendSealed ty data) w = match Dir.sendStep ty data d with
+      | (some out, d') => (.ok (), { w with out := w.out ++ [out], st := { w.st with wr := some d' } })
+      | (none, _) => run (failConn none "TLS: sequence numbers exhausted" : Prog Unit) w := by
+  cases hs : Dir.sendStep ty data d with
+  | mk o d' =>
+    cases o with
+    | none => simp only [sendSealed, run_getSt_bind, hf, hwr, Bool.false_eq_true, ite_false, hs]
+    | some out =>
+      simp only [sendSealed, run_getSt_bind, hf, hwr, Bool.false_eq_true, ite_false, hs, run_setSt_bind,
+        run_emit]
+
 /-- **Sending a KeyUpdate** (§4.6.3, §7.2): `keyUpdateOp` sends one record, the KeyUpdate message,
 under the current (old) sending key, and then sends with the next generation's keys
 (`nextTrafficSecret`) from sequence number 0. -/

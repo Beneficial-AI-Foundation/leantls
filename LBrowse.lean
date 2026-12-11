@@ -54,7 +54,7 @@ partial def loop (cfg : TlsConfig) (stdin : IO.FS.Stream) (hist : List View) (v 
   else if cmd.startsWith "g " then go (parseUrl (cmd.drop 2).toString)
   else match cmd.toNat? with
     | some n =>
-      match v.page.links[n - 1]? with
+      match pickLink v.page.links n with
       | some h => go (resolve v.url h)
       | none => emit (Term.line .plain s!"  no link [{n}]"); loop cfg stdin hist v pos pageLen
     | none => go (parseUrl cmd)

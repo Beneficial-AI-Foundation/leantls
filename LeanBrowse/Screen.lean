@@ -51,6 +51,28 @@ def linksDoc (v : View) (resolved : Bool) : Doc :=
     let shown := if resolved then ((resolve v.url h).map toString).getD h else h
     line .plain s!"  [{i + 1}] {shown}"
 
+/-- The link the command `<n>` follows. Links are shown numbered from 1 (`[i + 1]` in
+`linksDoc` and in the page text), so `n` names `links[n - 1]`; `0` names no link. -/
+def pickLink (links : Array String) (n : Nat) : Option String :=
+  if n = 0 then none else links[n - 1]?
+
+/-- **`<n>` follows the link shown as `[n]`**: `pickLink links n` is the link at position `i`
+(counted from 0) exactly when `n = i + 1`; `0` and numbers past the last link follow nothing. -/
+theorem pickLink_spec (links : Array String) (n : Nat) (h : String) :
+    pickLink links n = some h ↔ ∃ i, n = i + 1 ∧ ∃ hi : i < links.size, links[i] = h := by
+  unfold pickLink
+  constructor
+  · intro hp
+    split at hp
+    · cases hp
+    · rename_i hn
+      obtain ⟨hi, he⟩ := Array.getElem?_eq_some_iff.mp hp
+      exact ⟨n - 1, by omega, hi, he⟩
+  · rintro ⟨i, rfl, hi, he⟩
+    simp [Array.getElem?_eq_getElem hi, he]
+
+theorem pickLink_zero (links : Array String) : pickLink links 0 = none := rfl
+
 def helpText : String :=
   "Enter: next page · <n>: follow link n · g <url>: go · b: back · l: list links · r: reload · \
    t: top · q: quit"
@@ -66,6 +88,17 @@ def errorDoc (msg : String) : Doc := line .yellow s!"  error: {msg}"
 lbrowse builds (banner, page lines, links, errors), the plain output contains no control character
 other than the line breaks lbrowse itself inserts (`nl`) and TAB. -/
 theorem screen_safe (d : Doc) : ∀ c ∈ d.plain.toList, okChar c = true := Doc.plain_ok d
+
+/-- The same for format characters: no bidi override, isolate, mark or zero-width character
+(`isFormat`) reaches the screen. -/
+theorem screen_no_format (d : Doc) : ∀ c ∈ d.plain.toList, isFormat c = false := by
+  intro c hc
+  have h := Doc.plain_ok d c hc
+  cases hf : isFormat c
+  · rfl
+  · have hctl : isControl c = true := (isControl_iff c).mpr (.inr (.inr hf))
+    simp only [okChar, hctl, Bool.not_true, Bool.false_or, Bool.or_eq_true, beq_iff_eq] at h
+    rcases h with rfl | rfl <;> exact absurd hf (by decide)
 
 /-- The `--dump` output for any page. -/
 theorem dump_safe (v : View) : ∀ c ∈ (dumpDoc v).plain.toList, okChar c = true := Doc.plain_ok _

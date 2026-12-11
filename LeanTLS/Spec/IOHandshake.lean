@@ -58,16 +58,16 @@ theorem clientStart_eq (host : String) (roots : List X509.Cert) (ins : Bool) (ms
 
 theorem clientHello1_emit (host roots ins ms dl random sid) (share : ByteArray × (ByteArray → Option ByteArray)) :
     ∃ K, clientHello1 host roots ins ms dl random sid share =
-      (emit (plainRecords 22 0x0301 (clientHello random sid (GROUP_X25519, share.1) host)) >>= K) := ⟨_, rfl⟩
+      (emit (chRecord true (clientHello random sid (GROUP_X25519, share.1) host)) >>= K) := ⟨_, rfl⟩
 
 /-- **The client's first output is its ClientHello** (§4.1.2), in plaintext handshake records
-with legacy_record_version 0x0301 (§5.1), whatever the server sends; the client random, the
+with legacy_record_version 0x0301 (§5.1, `chRecord true`), whatever the server sends; the client random, the
 session id and the X25519 private key (`keyShare_x25519`: the share is its X25519 public key) are
 the first three 32-byte segments of the random tape from the current position, drawn in that
 order, and nothing else is drawn before. -/
 theorem clientConnect_first (host : String) (roots : List X509.Cert) (ins : Bool) (ms total : Nat) (w : World) :
     ∃ rest ds, (run (clientConnect host roots ins ms total) w).2.out =
-      w.out ++ plainRecords 22 0x0301 (clientHello (seg w.tape w.pos 32) (seg w.tape (w.pos + 32) 32)
+      w.out ++ chRecord true (clientHello (seg w.tape w.pos 32) (seg w.tape (w.pos + 32) 32)
         (GROUP_X25519, (keyShare GROUP_X25519 (seg w.tape (w.pos + 32 + 32) 32)).1) host) :: rest ∧
       (run (clientConnect host roots ins ms total) w).2.draws =
         w.draws ++ [(w.pos, 32), (w.pos + 32, 32), (w.pos + 32 + 32, 32)] ++ ds := by
@@ -84,7 +84,7 @@ answers with a HelloRetryRequest (`helloStep` = `retry g cookie`, T12/T13). -/
 theorem clientHello1_retry (host roots ins ms dl random sid share) (w w2 : World) (sh1 : ServerHello)
     (body1 : ByteArray) (g : Nat) (cookie : Option ByteArray)
     (hr : run (readServerHello ms dl) { w with out := w.out ++
-      [plainRecords 22 0x0301 (clientHello random sid (GROUP_X25519, share.1) host)] } = (.ok (sh1, body1), w2))
+      [chRecord true (clientHello random sid (GROUP_X25519, share.1) host)] } = (.ok (sh1, body1), w2))
     (hs : helloStep sid GROUP_X25519 none sh1 = .retry g cookie) :
     run (clientHello1 host roots ins ms dl random sid share) w =
       run (clientRetry host roots ins ms dl random sid (clientHello random sid (GROUP_X25519, share.1) host)
@@ -97,11 +97,11 @@ theorem clientHello1_retry (host roots ins ms dl random sid share) (w w2 : World
 `g` with `cookie`, the client sends the compatibility change_cipher_spec and then a ClientHello
 with the **same random and session id**, the cookie, and **one** key share, for `g`: the old
 X25519 share if `g` is X25519, otherwise one made from the next 32-byte tape segment. It is sent
-as plaintext handshake records of at most 2^14 bytes each (`plainRecords`, `Wire`), however long
-the cookie. -/
+as plaintext handshake records of at most 2^14 bytes each (`chRecord false`, `plainRecords`,
+`Wire`), however long the cookie. -/
 theorem clientRetry_sends (host roots ins ms dl random sid ch share sh1 body1 g cookie) (w : World) :
     ∃ rest, (run (clientRetry host roots ins ms dl random sid ch share sh1 body1 g cookie) w).2.out =
-      w.out ++ ccsRecord :: plainRecords 22 0x0303 (clientHello random sid
+      w.out ++ ccsRecord :: chRecord false (clientHello random sid
         (if g = GROUP_X25519 then (GROUP_X25519, share.1) else (g, (keyShare g (seg w.tape w.pos 32)).1))
         host cookie) :: rest := by
   unfold clientRetry
@@ -157,26 +157,26 @@ theorem flightLoop_quiet (ms : Nat) (dl : Int) (shs : ByteArray) (v) :
 
 theorem clientKeys_shape (host roots ins ms dl g so tr sc sh shb) (w w' : World) (info : ClientInfo)
     (h : run (clientKeys host roots ins ms dl g so tr sc sh shb) w = (.ok info, w')) :
-    ∃ shared, so sh.keyShare = some shared ∧ ∃ (F : Flight) (V : Int → Option (List ByteArray → Except String X509.Cert))
-      (R : Flight → ClientInfo), clientKeys host roots ins ms dl g so tr sc sh shb =
+    ∃ shared, so sh.keyShare = some shared ∧ ∃ (F : AuthFlight) (V : Int → Option (List ByteArray → Except String X509.Cert))
+      (R : AuthFlight → ClientInfo), clientKeys host roots ins ms dl g so tr sc sh shb =
       ((if !sc then emit ccsRecord else Pure.pure ()) >>= fun _ =>
         modifySt (fun s => { s with rd := Dir.ofSecret (handshakeSecrets shared (tr ++ hsMsg 2 shb)).serverHs,
                                     wr := some (Dir.ofSecret (handshakeSecrets shared (tr ++ hsMsg 2 shb)).clientHs) }) >>= fun _ =>
         clock >>= fun now =>
-        flightLoop ms dl (handshakeSecrets shared (tr ++ hsMsg 2 shb)).serverHs (V now) hsFuel .empty F >>= fun f =>
-        sendSealed 22 (hsMsg 20 (finishedVerify (handshakeSecrets shared (tr ++ hsMsg 2 shb)).clientHs f.transcript)) >>= fun _ =>
+        flightLoop ms dl (handshakeSecrets shared (tr ++ hsMsg 2 shb)).serverHs (V now) hsFuel .empty F >>= fun a =>
+        sendSealed 22 (clientFinalFlight (handshakeSecrets shared (tr ++ hsMsg 2 shb)).clientHs a) >>= fun _ =>
         modifySt (fun s => { s with
-          rd := Dir.ofSecret (appSecrets (handshakeSecrets shared (tr ++ hsMsg 2 shb)).master f.transcript).2,
-          wr := some (Dir.ofSecret (appSecrets (handshakeSecrets shared (tr ++ hsMsg 2 shb)).master f.transcript).1) }) >>= fun _ =>
-        Pure.pure (R f)) := by
+          rd := Dir.ofSecret (appSecrets (handshakeSecrets shared (tr ++ hsMsg 2 shb)).master a.f.transcript).2,
+          wr := some (Dir.ofSecret (appSecrets (handshakeSecrets shared (tr ++ hsMsg 2 shb)).master a.f.transcript).1) }) >>= fun _ =>
+        Pure.pure (R a)) := by
   unfold clientKeys at h ⊢
   split at h
   · rename_i hn
     exact absurd h (by rw [clientAbort, failConn_run]; simp)
   · rename_i shared hsh
-    refine ⟨shared, hsh, { transcript := tr ++ hsMsg 2 shb },
+    refine ⟨shared, hsh, { f := { transcript := tr ++ hsMsg 2 shb } },
       fun now => if ins then none else some (fun certs => X509.validate roots certs host (now / 1000)),
-      fun f => { certs := f.certs, leaf := f.leaf, group := g }, ?_⟩
+      fun a => { certs := a.f.certs, leaf := a.f.leaf, group := g }, ?_⟩
     first
       | (cases sc <;> rfl)
       | (split
@@ -185,15 +185,25 @@ theorem clientKeys_shape (host roots ins ms dl g so tr sc sh shb) (w w' : World)
            rw [hsh] at hs2; cases hs2
            cases sc <;> rfl)
 
+/-- **The client's last flight and the application keys.** When `clientKeys` returns normally on
+a connection that has not failed: after the compatibility CCS (unless already sent) the client
+sends exactly the protection of `clientFinalFlight` (an empty Certificate echoing the
+CertificateRequest's context if the server sent one, T42, then Finished) under the client
+handshake secret from sequence number 0 (`Dir.sendStep`); without a CertificateRequest that is
+one record, the Finished, sequence number 0. Then the application secrets, derived from the
+transcript through the server Finished, are installed in both directions at sequence number 0. -/
 theorem clientKeys_ok (host roots ins ms dl g so tr sc sh shb) (w w' : World) (info : ClientInfo)
     (hf : w.st.failed = false)
     (h : run (clientKeys host roots ins ms dl g so tr sc sh shb) w = (.ok info, w')) :
-    ∃ shared ftr, so sh.keyShare = some shared ∧
-      w'.out = w.out ++ (if sc then [] else [ccsRecord]) ++
+    ∃ (shared : ByteArray) (a : AuthFlight), so sh.keyShare = some shared ∧
+      (∃ out d', Dir.sendStep 22 (clientFinalFlight (handshakeSecrets shared (tr ++ hsMsg 2 shb)).clientHs a)
+          (Dir.ofSecret (handshakeSecrets shared (tr ++ hsMsg 2 shb)).clientHs) = (some out, d') ∧
+        w'.out = w.out ++ (if sc then [] else [ccsRecord]) ++ [out]) ∧
+      (a.certReq = none → w'.out = w.out ++ (if sc then [] else [ccsRecord]) ++
         [sealedRun (handshakeSecrets shared (tr ++ hsMsg 2 shb)).clientHs 0
-          [(22, hsMsg 20 (finishedVerify (handshakeSecrets shared (tr ++ hsMsg 2 shb)).clientHs ftr))]] ∧
-      w'.st.wr = some (Dir.ofSecret (appSecrets (handshakeSecrets shared (tr ++ hsMsg 2 shb)).master ftr).1) ∧
-      w'.st.rd = Dir.ofSecret (appSecrets (handshakeSecrets shared (tr ++ hsMsg 2 shb)).master ftr).2 := by
+          [(22, hsMsg 20 (finishedVerify (handshakeSecrets shared (tr ++ hsMsg 2 shb)).clientHs a.f.transcript))]]) ∧
+      w'.st.wr = some (Dir.ofSecret (appSecrets (handshakeSecrets shared (tr ++ hsMsg 2 shb)).master a.f.transcript).1) ∧
+      w'.st.rd = Dir.ofSecret (appSecrets (handshakeSecrets shared (tr ++ hsMsg 2 shb)).master a.f.transcript).2 := by
   obtain ⟨shared, hsh, F, V, Rk, heq⟩ := clientKeys_shape host roots ins ms dl g so tr sc sh shb w w' info h
   refine ⟨shared, ?_⟩
   rw [heq] at h
@@ -205,14 +215,31 @@ theorem clientKeys_ok (host roots ins ms dl g so tr sc sh shb) (w w' : World) (i
   obtain ⟨wc, hc1, hc2, hc3⟩ := hc
   rw [run_bind_ok hc1, run_modifySt_bind, run_clock_bind, run_bind] at h
   split at h
-  · rename_i f w2 hfl
+  · rename_i a w2 hfl
     obtain ⟨q1, q2, q3⟩ := flightLoop_quiet ms dl _ _ _ _ _ _ _ _ hfl
-    rw [run_bind_ok (sendSealed_small 22 _ _ 0 w2 (by rw [q3]; simp [hc3, hf]) (by rw [q2]; rfl) (by decide)
-      (by simp [hsMsg, ByteArray.size_append, maxPlaintextLen])), run_modifySt_bind, run_pure] at h
-    injection h with h1 h2
-    subst h2
-    refine ⟨f.transcript, hsh, ?_, rfl, rfl⟩
-    simp [q1, hc2]
+    have hf2 : w2.st.failed = false := by rw [q3]; simp [hc3, hf]
+    have hw2 : w2.st.wr = some (Dir.ofSecret (handshakeSecrets shared (tr ++ hsMsg 2 shb)).clientHs) := by
+      rw [q2]
+    rw [run_bind, sendSealed_run 22 _ _ w2 hf2 hw2] at h
+    cases hs : Dir.sendStep 22 (clientFinalFlight (handshakeSecrets shared (tr ++ hsMsg 2 shb)).clientHs a)
+        (Dir.ofSecret (handshakeSecrets shared (tr ++ hsMsg 2 shb)).clientHs) with
+    | mk o d' =>
+      cases o with
+      | none => rw [hs] at h; simp [failConn_run] at h
+      | some out =>
+        rw [hs] at h
+        simp only [run_modifySt_bind, run_pure] at h
+        injection h with h1 h2
+        subst h2
+        refine ⟨a, hsh, ⟨out, d', hs, by simp [q1, hc2]⟩, fun hcr => ?_, rfl, rfl⟩
+        have hff : clientFinalFlight (handshakeSecrets shared (tr ++ hsMsg 2 shb)).clientHs a =
+            hsMsg 20 (finishedVerify (handshakeSecrets shared (tr ++ hsMsg 2 shb)).clientHs a.f.transcript) := by
+          simp [clientFinalFlight, hcr]
+        rw [hff, ← dirAt_zero, sendStep_small 22 _ _ 0
+          (by simp [hsMsg, ByteArray.size_append, maxPlaintextLen]) (by decide)] at hs
+        simp only [Prod.mk.injEq, Option.some.injEq] at hs
+        obtain ⟨rfl, -⟩ := hs
+        simp [q1, hc2]
   · rename_i e w2 _
     exact absurd h (by simp)
 
