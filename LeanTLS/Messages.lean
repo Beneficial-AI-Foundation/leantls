@@ -94,6 +94,16 @@ structure ServerHello where
   isHRR : Bool
   /-- Raw `cookie` extension data from a HelloRetryRequest (to be echoed). -/
   cookie : Option ByteArray := none
+  /-- `ServerHello.legacy_version`. -/
+  legacyVersion : Nat := 0x0303
+  /-- `ServerHello.random` (32 bytes). -/
+  random : ByteArray := ByteArray.empty
+  /-- `legacy_session_id_echo`. -/
+  sessionIdEcho : ByteArray := ByteArray.empty
+  /-- `legacy_compression_method`. -/
+  compression : Nat := 0
+  /-- Extension types in the order received (duplicates kept). -/
+  extTypes : List Nat := []
 
 def parseExts (acc : ServerHello) : Nat → Parser ServerHello
   | 0 => pure acc
@@ -111,19 +121,37 @@ def parseExts (acc : ServerHello) : Nat → Parser ServerHello
           let kl ← n16; let k ← bytes kl
           pure { acc with keyShareGroup := g, keyShare := k }
         | _ => pure acc)
-      parseExts acc fuel) b i
+      parseExts { acc with extTypes := acc.extTypes ++ [ty] } fuel) b i
 
 def parseServerHello : Parser ServerHello := do
-  let _legacyVersion ← n16
+  let legacyVersion ← n16
   let random ← bytes 32
   let sidLen ← n8
-  let _sid ← bytes sidLen
+  let sid ← bytes sidLen
   let suite ← n16
-  let _comp ← n8
+  let comp ← n8
   let extLen ← n16
   sub extLen (parseExts
     { cipherSuite := suite, version := 0x0303, keyShareGroup := 0, keyShare := ByteArray.empty,
-      isHRR := random == hrrRandom } 64)
+      isHRR := random == hrrRandom, legacyVersion, random, sessionIdEcho := sid,
+      compression := comp } 64)
+
+/-- Extension types of an extension block (the block without its length prefix), in order. -/
+def parseExtTypes : Nat → Parser (List Nat)
+  | 0 => pure []
+  | fuel + 1 => fun b i =>
+    if i ≥ b.size then .ok ([], i) else
+    (do
+      let ty ← n16
+      let len ← n16
+      let _ ← bytes len
+      let rest ← parseExtTypes fuel
+      pure (ty :: rest)) b i
+
+/-- EncryptedExtensions body (RFC 8446 §4.3.1): the extension types it carries. -/
+def parseEncryptedExtensions : Parser (List Nat) := do
+  let l ← n16
+  sub l (parseExtTypes 128)
 
 /-- The transcript prefix replacing ClientHello1 after a HelloRetryRequest (RFC 8446 §4.4.1). -/
 def messageHash (ch1 : ByteArray) : ByteArray := hsMsg 254 (SHA256.hash ch1)
@@ -152,5 +180,13 @@ def parseCertificate : Parser (List ByteArray) := do
   let _ ← bytes ctxLen
   let listLen ← n24
   sub listLen (parseCertEntries 64)
+
+/-- Certificate body with its `certificate_request_context`: `(context, DER certificates)`. -/
+def parseCertificateCtx : Parser (ByteArray × List ByteArray) := do
+  let ctxLen ← n8
+  let ctx ← bytes ctxLen
+  let listLen ← n24
+  let certs ← sub listLen (parseCertEntries 64)
+  pure (ctx, certs)
 
 end LeanTLS.TLS13

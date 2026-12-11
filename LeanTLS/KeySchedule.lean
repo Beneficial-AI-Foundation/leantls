@@ -7,10 +7,15 @@ Pure functions; the client in `LeanTLS.Client` calls exactly these, and
 -/
 namespace LeanTLS.TLS13
 
-/-- `HKDF-Expand-Label(secret, label, context, length)` -/
-def expandLabel (secret : ByteArray) (label : String) (ctx : ByteArray) (len : Nat) : ByteArray :=
+/-- The serialized `HkdfLabel` of RFC 8446 §7.1:
+    `uint16 length ‖ opaque label<7..255> = "tls13 " ‖ Label ‖ opaque context<0..255>`. -/
+def hkdfLabel (len : Nat) (label : String) (ctx : ByteArray) : ByteArray :=
   let l := ofString ("tls13 " ++ label)
-  HKDF.expand secret (be16 len ++ u8 l.size ++ l ++ u8 ctx.size ++ ctx) len
+  be16 len ++ u8 l.size ++ l ++ u8 ctx.size ++ ctx
+
+/-- `HKDF-Expand-Label(secret, label, context, length) = HKDF-Expand(secret, HkdfLabel, length)` -/
+def expandLabel (secret : ByteArray) (label : String) (ctx : ByteArray) (len : Nat) : ByteArray :=
+  HKDF.expand secret (hkdfLabel len label ctx) len
 
 @[simp] theorem expandLabel_size (s : ByteArray) (l : String) (c : ByteArray) (n : Nat) :
     (expandLabel s l c n).size = n := HKDF.expand_size _ _ _
