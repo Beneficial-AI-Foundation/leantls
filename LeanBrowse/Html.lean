@@ -247,8 +247,9 @@ def render (html : String) : Page :=
     lines := lines.map Term.sanitize, links := r.links.map cleanHref }
 
 /-- **Rendered pages carry no terminal control characters**: for every input, every character of
-the title, of every line and of every link target is not a C0 control, DEL or C1 control, except
-TAB. (ESC, CSI U+009B, CR, LF, BEL, ... are all excluded.) -/
+the title, of every line and of every link target is not a C0 control, DEL, C1 control or format
+character (`Term.isControl_iff`), except TAB. (ESC, CSI U+009B, CR, LF, BEL, ... are all
+excluded.) -/
 theorem render_no_control (html : String) :
     ∀ l ∈ (render html).title :: (render html).lines.toList ++ (render html).links.toList,
       ∀ c ∈ l.toList, Term.isControl c = false ∨ c = '\t' := by
@@ -261,6 +262,29 @@ theorem render_no_control (html : String) :
   · simp only [cleanHref, String.toList_ofList, List.mem_filter] at hc
     left
     simpa using hc.2
+
+/-- **No bidi or invisible format character in a rendered page**: no character of the title, a
+line or a link target is a bidi embedding, override or isolate (U+202A–U+202E, U+2066–U+2069),
+an LRM/RLM/ALM mark or zero-width character (U+061C, U+200B–U+200F, U+FEFF), a line or paragraph
+separator (U+2028, U+2029), or any other character of `Term.isFormat`. So the terminal shows the
+characters of a link in the order lbrowse holds them. -/
+theorem render_no_format (html : String) :
+    ∀ l ∈ (render html).title :: (render html).lines.toList ++ (render html).links.toList,
+      ∀ c ∈ l.toList, Term.isFormat c = false ∧
+        ¬ (0x202A ≤ c.toNat ∧ c.toNat ≤ 0x202E) ∧ ¬ (0x2066 ≤ c.toNat ∧ c.toNat ≤ 0x2069) ∧
+        ¬ (0x200B ≤ c.toNat ∧ c.toNat ≤ 0x200F) ∧ c.toNat ≠ 0x061C ∧ c.toNat ≠ 0xFEFF ∧
+        c.toNat ≠ 0x2028 ∧ c.toNat ≠ 0x2029 := by
+  intro l hl c hc
+  have hf : Term.isFormat c = false := by
+    rcases render_no_control html l hl c hc with h | rfl
+    · cases hfc : Term.isFormat c
+      · rfl
+      · have : Term.isControl c = true := (Term.isControl_iff c).mpr (.inr (.inr hfc))
+        rw [h] at this; cases this
+    · decide
+  have hn := hf
+  rw [← Bool.not_eq_true, Term.isFormat_iff] at hn
+  refine ⟨hf, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> intro h <;> apply hn <;> omega
 
 /-- Word-wrap one line to `width` columns (continuation lines keep the list indent). -/
 def wrap (width : Nat) (line : String) : List String :=
