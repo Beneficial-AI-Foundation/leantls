@@ -22,8 +22,16 @@ on their verdicts; the IO code itself is not verified, so each theorem's docstri
 called. Every byte that is framed, encrypted, decrypted, parsed or derived goes through `Record`,
 `AEAD`, `KeySchedule` and `Messages`.
 
-**Authentication:** the server's chain is validated against the system roots
-(`X509.validate`: signatures, validity, CA constraints, hostname), its CertificateVerify
+**Authentication:** the server's chain is validated against the system roots by `X509.validate`:
+the leaf is the first certificate sent, is inside its validity period, has no unknown critical
+extension, allows serverAuth and names the host (RFC 6125 rule, `X509.hostMatches_iff`); above it
+is a path of at most 8 of the certificates the server sent, each signed by the next one's key with
+matching names; every issuer has `cA=TRUE`, `keyCertSign` when keyUsage is present, is inside its
+validity period, has no unknown critical extension and has a pathLenConstraint at least the number
+of intermediates below it; the top certificate is a trusted root or is signed by one
+(`X509.validate_sound`, `X509.validate_pathLen`; signature verification itself is a black box
+there). Path search does at most `9·(8+R)` signature checks for `R` roots
+(`X509.validate_sigChecks`). Its CertificateVerify
 signature is checked with the leaf key, and the server Finished MAC is checked. `insecure := true`
 skips the certificate and CertificateVerify checks (for testing only). Revocation is not checked.
 The client never sends alerts; RFC 8446 §6.2 allows that ("MUST send alert X if it sends any
