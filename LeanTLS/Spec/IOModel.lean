@@ -613,4 +613,236 @@ theorem readOp_pres (pre : ByteArray) (t : Bool) (ms : Nat) (total : Option Nat)
     simp only [run_clock_bind]
     exact readLoop_pres pre t ms _ _ _ (SealInv_sendOnly pre w _ rfl rfl h)
 
+/-! ## Exact sends: one record for an alert, close_notify, a KeyUpdate (T31–T33) -/
+
+theorem sendStep_small (ty : UInt8) (data sec : ByteArray) (n : Nat) (h1 : data.size ≤ maxPlaintextLen)
+    (hn : n < 2 ^ 64) :
+    Dir.sendStep ty data (dirAt sec n) = (some (sealedRun sec n [(ty, data)]), dirAt sec (n + 1)) := by
+  have hm : min 16384 (data.size - 0) = data.size := by
+    rw [show maxPlaintextLen = 16384 from rfl] at h1; omega
+  simp only [Dir.sendStep, Dir.sealAll, Dir.sealAll.go, hm, Nat.zero_add, ByteArray.extract_zero_size,
+    Dir.seal, seqLimit, show (dirAt sec n).seq = n from rfl, hn, if_true, ge_iff_le, Nat.le_refl,
+    ByteArray.empty_append]
+  simp [sealedRun, dirAt]
+
+/-- **An alert is exactly one record, sealed** (§6, §5.1): when a side that has not failed
+detects an error, `markFailed (some a)` sends one record, alert `a` (2 bytes, `alertBody`) under
+the current sending key and sequence number, and marks the connection failed. -/
+theorem markFailed_alert (a : Nat) (sec : ByteArray) (n : Nat) (w : World) (hf : w.st.failed = false)
+    (hwr : w.st.wr = some (dirAt sec n)) (hn : n < 2 ^ 64) :
+    run (markFailed (some a)) w = (.ok (), { w with
+      out := w.out ++ [sealedRun sec n [(21, alertBody a)]]
+      st := { w.st with failed := true, wr := some (dirAt sec (n + 1)) } }) := by
+  simp only [markFailed, run_getSt_bind, hf, hwr, alertRecord, Dir.seal, seqLimit,
+    show (dirAt sec n).seq = n from rfl, hn, if_true, Option.map_some, run_setSt_bind, run_emitTry]
+  simp [sealedRun, dirAt, ByteArray.append_empty]
+
+/-- After a failure, or without an alert, `markFailed` sends nothing. -/
+theorem markFailed_quiet (a : Option Nat) (w : World) (h : w.st.failed = true ∨ a = none) :
+    (run (markFailed a) w).2.out = w.out ∧ (run (markFailed a) w).2.st.failed = true ∧
+    (run (markFailed a) w).2.st.wr = w.st.wr := by
+  simp only [markFailed, run_getSt_bind]
+  split
+  · rename_i hf; rcases h with h | h <;> simp_all
+  · simp
+
+/-- Every field of the state other than `failed` and `wr` is left alone by `markFailed`. -/
+theorem markFailed_fields (a : Option Nat) (w : World) :
+    (run (markFailed a) w).2.st.closed = w.st.closed ∧ (run (markFailed a) w).2.st.rd = w.st.rd ∧
+    (run (markFailed a) w).2.input = w.input ∧ (run (markFailed a) w).2.st.failed = true := by
+  simp only [markFailed, run_getSt_bind]
+  split
+  · split <;> simp
+  · simp
+
+/-- **close_notify** (§6.1): `closeOp` on a connection that has not failed sends exactly one record,
+the alert close_notify (`alertBody 0`), under the current sending key and sequence number. -/
+theorem closeOp_sends (sec : ByteArray) (n : Nat) (w : World) (hf : w.st.failed = false)
+    (hwr : w.st.wr = some (dirAt sec n)) (hn : n < 2 ^ 64) :
+    run closeOp w = (.ok (), { w with
+      out := w.out ++ [sealedRun sec n [(21, alertBody 0)]]
+      st := { w.st with wr := some (dirAt sec (n + 1)) } }) := by
+  simp only [closeOp, run_getSt_bind, hf, hwr, Bool.false_eq_true, if_false,
+    sendStep_small 21 (alertBody 0) sec n (by simp [alertBody_size, maxPlaintextLen]) hn,
+    run_setSt_bind, run_emitTry]
+
+/-- **After a failure nothing more is sent** (§6, §6.2): on a failed connection `writeOp`,
+`keyUpdateOp`, `closeOp` and `readOp` send nothing, and the connection stays failed. -/
+theorem failed_silent (w : World) (hf : w.st.failed = true) (data : ByteArray) (req t : Bool) (ms : Nat)
+    (total : Option Nat) :
+    (run (writeOp data) w).2.out = w.out ∧ (run (keyUpdateOp req) w).2.out = w.out ∧
+    (run closeOp w).2.out = w.out ∧ (run (readOp t ms total) w).2.out = w.out ∧
+    (run (writeOp data) w).2.st.failed = true ∧ (run (keyUpdateOp req) w).2.st.failed = true ∧
+    (run closeOp w).2.st.failed = true ∧ (run (readOp t ms total) w).2.st.failed = true := by
+  have hss : ∀ ty d, run (sendSealed ty d) w = (.error "TLS: connection failed; nothing more may be sent", w) := by
+    intro ty d; simp [sendSealed, hf]
+  have hrl : ∀ dl (w' : World), w'.st = w.st →
+      run (readLoop t ms dl readFuel) w' = (.error "TLS: connection failed", w') := by
+    intro dl w' hw
+    have hk : ∀ k, run (readLoop t ms dl (k + 1)) w' = (.error "TLS: connection failed", w') := by
+      intro k; simp only [readLoop, run_getSt_bind, hw, hf, if_true, run_abort]
+    exact hk 1048575
+  have hr : (run (readOp t ms total) w).2.out = w.out ∧ (run (readOp t ms total) w).2.st.failed = true := by
+    unfold readOp; split
+    · rw [hrl none w rfl]; exact ⟨rfl, hf⟩
+    · simp only [run_clock_bind]; rw [hrl _ { w with ticks := w.ticks + 1 } rfl]; exact ⟨rfl, hf⟩
+  refine ⟨?_, ?_, ?_, hr.1, ?_, ?_, ?_, hr.2⟩
+  · unfold writeOp; split
+    · rfl
+    · rw [hss]
+  · unfold keyUpdateOp; rw [run_bind_error (hss _ _)]
+  · simp [closeOp, hf]
+  · unfold writeOp; split
+    · exact hf
+    · rw [hss]; exact hf
+  · unfold keyUpdateOp; rw [run_bind_error (hss _ _)]; exact hf
+  · simp [closeOp, hf]
+
+/-- `sendSealed` of at most 2^14 bytes on a connection that has not failed: one record under the
+current key and sequence number. -/
+theorem sendSealed_small (ty : UInt8) (data sec : ByteArray) (n : Nat) (w : World)
+    (hf : w.st.failed = false) (hwr : w.st.wr = some (dirAt sec n)) (hn : n < 2 ^ 64)
+    (hs : data.size ≤ maxPlaintextLen) :
+    run (sendSealed ty data) w = (.ok (), { w with
+      out := w.out ++ [sealedRun sec n [(ty, data)]]
+      st := { w.st with wr := some (dirAt sec (n + 1)) } }) := by
+  simp only [sendSealed, run_getSt_bind, hf, hwr, Bool.false_eq_true, if_false,
+    sendStep_small ty data sec n hs hn, run_setSt_bind, run_emit]
+
+/-- **Sending a KeyUpdate** (§4.6.3, §7.2): `keyUpdateOp` sends one record, the KeyUpdate message,
+under the current (old) sending key, and then sends with the next generation's keys
+(`nextTrafficSecret`) from sequence number 0. -/
+theorem keyUpdateOp_sends (req : Bool) (sec : ByteArray) (n : Nat) (w : World) (hf : w.st.failed = false)
+    (hwr : w.st.wr = some (dirAt sec n)) (hn : n < 2 ^ 64) :
+    run (keyUpdateOp req) w = (.ok (), { w with
+      out := w.out ++ [sealedRun sec n [(22, hsMsg 24 (u8 (if req then 1 else 0)))]]
+      st := { w.st with wr := some (dirAt (nextTrafficSecret sec) 0) } }) := by
+  have hs : (hsMsg 24 (u8 (if req then 1 else 0))).size ≤ maxPlaintextLen := by
+    simp [hsMsg, ByteArray.size_append, maxPlaintextLen]
+  rw [keyUpdateOp, run_bind_ok (sendSealed_small 22 _ sec n w hf hwr hn hs)]
+  simp [Dir.next, dirAt, Dir.ofSecret]
+
+theorem parseKeyUpdate_u8 (b : Nat) (hb : b = 0 ∨ b = 1) : parseKeyUpdate (u8 b) = .ok (b = 1) := by
+  rcases hb with rfl | rfl <;> rfl
+
+/-! ## Reading: end-of-data only after close_notify (T33) -/
+
+/-- The state's `closed` flag. -/
+def ClosedIs (c : Bool) (w : World) : Prop := w.st.closed = c
+
+theorem markFailed_closed (c : Bool) (a : Option Nat) : Pres (ClosedIs c) (markFailed a) := by
+  intro w h; unfold ClosedIs; rw [(markFailed_fields a w).1]; exact h
+
+theorem failConn_closed (c : Bool) (a : Option Nat) (m : String) : Pres (ClosedIs c) (failConn a m : Prog α) := by
+  intro w h; rw [failConn_run]; exact markFailed_closed c a w h
+
+theorem sendSealed_closed (c : Bool) (ty : UInt8) (d : ByteArray) : Pres (ClosedIs c) (sendSealed ty d) := by
+  intro w h
+  simp only [sendSealed, run_getSt_bind]
+  split
+  · exact h
+  · split
+    · exact failConn_closed c _ _ w h
+    · split
+      · simp only [run_setSt_bind, run_emit]; exact h
+      · exact failConn_closed c _ _ w h
+
+theorem handlePost_closed (c : Bool) (t : Bool) : ∀ n, Pres (ClosedIs c) (handlePost t n)
+  | 0 => Pres.pure ()
+  | n + 1 => by
+    intro w h
+    simp only [handlePost, run_getSt_bind]
+    split
+    · exact h
+    · simp only [run_setSt_bind]
+      split
+      · exact handlePost_closed c t n _ h
+      · simp only [run_modifySt_bind]
+        split
+        · exact Pres.bind (sendSealed_closed c 22 _)
+            (fun _ => Pres.bind (fun w h => by simp only [run_modifySt]; exact h)
+              (fun _ => handlePost_closed c t n)) _ h
+        · exact handlePost_closed c t n _ h
+      · exact failConn_closed c _ _ _ h
+
+theorem readOutcome_endOfData (ev : ReadEvent) (h : readOutcome ev = .endOfData) : ev = .closeNotify := by
+  cases ev <;> simp_all [readOutcome]
+
+/-- **`read` reports end-of-data only after close_notify** (§6.1). If `readLoop` (what `Conn.read`
+runs, on both sides) returns `eod`, then the connection is marked closed, and either it was
+already closed by an earlier read, or a record it read is one that `readStep` classifies as
+close_notify (T9: an authenticated alert record whose description is 0). -/
+theorem readLoop_eod (t : Bool) (ms : Nat) (dl : Option Int) : ∀ (n : Nat) (w w' : World),
+    run (readLoop t ms dl n) w = (.ok .eod, w') →
+    w'.st.closed = true ∧ (w.st.closed = true ∨
+      ∃ d p ty hdr body, readStep d p (some (ty, hdr, body)) = .closeNotify)
+  | 0, w, w', h => by simp [readLoop, failConn_run] at h
+  | n + 1, w, w', h => by
+    simp only [readLoop, run_getSt_bind] at h
+    split at h
+    · simp at h
+    split at h
+    · rename_i _ hc; simp at h; subst h; exact ⟨hc, Or.inl hc⟩
+    obtain ⟨r, w1, hr, ho, rb, hs⟩ := readRecord_frame ms dl recvFuel w
+    rw [run_bind_ok hr] at h
+    simp only [run_getSt_bind] at h
+    have hc1 : w1.st.closed = w.st.closed := by rw [hs]
+    split at h
+    · simp at h
+    · split at h
+      · simp only [run_setSt_bind] at h
+        split at h
+        · obtain ⟨h1, h2⟩ := readLoop_eod t ms dl n _ _ h
+          exact ⟨h1, by rcases h2 with h2 | h2; exact Or.inl (by rw [← hc1]; exact h2); exact Or.inr h2⟩
+        · simp at h
+      · rename_i c d' _
+        simp only [run_setSt_bind] at h
+        try rw [run_bind] at h
+        have hp := handlePost_closed w.st.closed t (w1.st.hsbuf.size + c.size + 1)
+          { w1 with st := { w1.st with rd := d', hsbuf := w1.st.hsbuf ++ c } } hc1
+        rcases hq : run (handlePost t (w1.st.hsbuf.size + c.size + 1))
+          { w1 with st := { w1.st with rd := d', hsbuf := w1.st.hsbuf ++ c } } with ⟨r2, w2⟩
+        rw [hq] at h hp
+        cases r2 with
+        | error e => simp at h
+        | ok u =>
+          obtain ⟨h1, h2⟩ := readLoop_eod t ms dl n _ _ h
+          exact ⟨h1, by rcases h2 with h2 | h2; exact Or.inl (by rw [← hp]; exact h2); exact Or.inr h2⟩
+      · rename_i ho'
+        simp at h; subst h
+        refine ⟨rfl, Or.inr ?_⟩
+        have hev := readOutcome_endOfData _ ho'
+        revert hev
+        split
+        · simp
+        · intro hev; exact ⟨_, _, _, _, _, hev⟩
+        · simp [readStep]
+      · simp [failConn_run] at h
+
+/-- **Data after close_notify is ignored** (§6.1): once a connection is closed (and has not
+failed), a read returns end-of-data at once: it receives nothing, consumes nothing, sends
+nothing. -/
+theorem readLoop_after_close (t : Bool) (ms : Nat) (dl : Option Int) (n : Nat) (w : World)
+    (hf : w.st.failed = false) (hc : w.st.closed = true) :
+    run (readLoop t ms dl (n + 1)) w = (.ok .eod, w) := by
+  simp [readLoop, hf, hc]
+
+/-- Only `readLoop` sets `closed`: writing, closing and KeyUpdate leave it alone. -/
+theorem ops_keep_closed (c : Bool) (data : ByteArray) (req : Bool) :
+    Pres (ClosedIs c) (writeOp data) ∧ Pres (ClosedIs c) (keyUpdateOp req) ∧ Pres (ClosedIs c) closeOp := by
+  refine ⟨?_, ?_, ?_⟩
+  · unfold writeOp; split
+    · exact Pres.pure ()
+    · exact sendSealed_closed c 23 data
+  · exact Pres.bind (sendSealed_closed c 22 _) (fun _ w h => by simp only [run_modifySt]; exact h)
+  · intro w h
+    simp only [closeOp, run_getSt_bind]
+    split
+    · exact h
+    · split
+      · exact h
+      · split
+        · simp only [run_setSt_bind, run_emitTry]; exact h
+        · simp only [run_setSt]; exact h
+
 end LeanTLS.Model
