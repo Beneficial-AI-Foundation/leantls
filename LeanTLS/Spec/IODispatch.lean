@@ -822,4 +822,70 @@ theorem serverRetry_second (ident : Identity) (b1 : ByteArray) (ch1 : ClientHell
 
 end server
 
+/-! ## After the handshake: `readLoop` acts on `readOutcome (readStep …)` -/
+
+section read
+variable (t : Bool) (ms : Nat) (dl : Option Int)
+
+/-- One record read after the handshake, on a connection that has neither failed nor seen
+close_notify: it is classified by `readStep` with the stored receiving direction and the
+"handshake message pending" flag (`hsbuf` non-empty), and a `fail` outcome fails the connection
+with that outcome's alert. -/
+theorem readLoop_fail (n : Nat) (ty : Nat) (hdr body : ByteArray) (w w1 : World)
+    (hf : w.st.failed = false) (hc : w.st.closed = false)
+    (hr : run (readRecord ms dl recvFuel) w = (.ok (.record ty hdr body), w1)) (msg : String) (al : Option Nat)
+    (ho : readOutcome (readStep w1.st.rd (w1.st.hsbuf.size != 0) (some (ty, hdr, body))) = .fail msg al) :
+    run (readLoop t ms dl (n + 1)) w = (.error msg, (run (markFailed al) w1).2) := by
+  simp only [readLoop, run_getSt_bind, hf, hc, Bool.false_eq_true, ↓reduceIte]
+  rw [run_bind, hr]
+  simp only [run_getSt_bind, ho, failConn_run]
+
+/-- A handshake record after the handshake: its content is appended to `hsbuf` under the
+direction `Dir.open` returned, and the complete post-handshake messages are handled
+(`handlePost`) before the next record is read. -/
+theorem readLoop_handshake (n : Nat) (ty : Nat) (hdr body c : ByteArray) (d' : Dir) (w w1 : World)
+    (hf : w.st.failed = false) (hc : w.st.closed = false)
+    (hr : run (readRecord ms dl recvFuel) w = (.ok (.record ty hdr body), w1))
+    (ho : readOutcome (readStep w1.st.rd (w1.st.hsbuf.size != 0) (some (ty, hdr, body))) = .handshake c d') :
+    run (readLoop t ms dl (n + 1)) w =
+      run (handlePost t (w1.st.hsbuf.size + c.size + 1) >>= fun _ => readLoop t ms dl n)
+        { w1 with st := { w1.st with rd := d', hsbuf := w1.st.hsbuf ++ c } } := by
+  simp only [readLoop, run_getSt_bind, hf, hc, Bool.false_eq_true, ↓reduceIte]
+  rw [run_bind, hr]
+  simp only [run_getSt_bind, ho, run_setSt_bind]
+
+/-- `handlePost` changes the receiving direction only through a KeyUpdate message: a message
+`postHandshake` ignores leaves it alone, a fatal one fails the connection without touching it
+(`markFailed_fields`), and an incomplete buffer ends the step; a KeyUpdate goes to `onKeyUpdate`
+(`handlePost_keyUpdate`), which switches it to `rd.next`. -/
+theorem handlePost_step (k : Nat) (w : World) :
+    (parseHs w.st.hsbuf = none → run (handlePost t (k + 1)) w = (.ok (), w)) ∧
+    (∀ ty body rest, parseHs w.st.hsbuf = some (ty, body, rest) → postHandshake t ty body rest = .ignore →
+      run (handlePost t (k + 1)) w = run (handlePost t k) { w with st := { w.st with hsbuf := rest } }) ∧
+    (∀ ty body rest a, parseHs w.st.hsbuf = some (ty, body, rest) → postHandshake t ty body rest = .fatal a →
+      ∃ m, run (handlePost t (k + 1)) w =
+        (.error m, (run (markFailed (some a)) { w with st := { w.st with hsbuf := rest } }).2)) := by
+  refine ⟨fun hp => ?_, fun ty body rest hp hk => ?_, fun ty body rest a hp hk => ?_⟩
+  · simp only [handlePost, run_getSt_bind, hp]; rfl
+  · simp only [handlePost, run_getSt_bind, hp, run_setSt_bind, hk]
+  · simp only [handlePost, run_getSt_bind, hp, run_setSt_bind, hk, failConn_run]; exact ⟨_, rfl⟩
+
+end read
+
+/-! ## After a failure: nothing is received -/
+
+/-- On a failed connection `readOp` (both sides' `Conn.read`) receives nothing: the input stream
+and the receive log are unchanged. -/
+theorem failed_no_recv (w : World) (hf : w.st.failed = true) (t : Bool) (ms : Nat) (total : Option Nat) :
+    (run (readOp t ms total) w).2.input = w.input ∧ (run (readOp t ms total) w).2.recvs = w.recvs := by
+  have hrl : ∀ dl (w' : World), w'.st = w.st →
+      run (readLoop t ms dl readFuel) w' = (.error "TLS: connection failed", w') := by
+    intro dl w' hw
+    have hk : ∀ k, run (readLoop t ms dl (k + 1)) w' = (.error "TLS: connection failed", w') := by
+      intro k; simp only [readLoop, run_getSt_bind, hw, hf, ite_true, run_abort]
+    exact hk 1048575
+  unfold readOp; split
+  · rw [hrl none w rfl]; exact ⟨rfl, rfl⟩
+  · simp only [run_clock_bind]; rw [hrl _ { w with ticks := w.ticks + 1 } rfl]; exact ⟨rfl, rfl⟩
+
 end LeanTLS.Model
