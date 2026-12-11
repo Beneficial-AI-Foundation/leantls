@@ -62,5 +62,18 @@ theorem openMsg_some_tag (k n a c m : ByteArray) (h : openMsg k n a c = some m) 
     · exact ⟨by omega, by assumption⟩
     · contradiction
 
+/-- **Integrity (byte equality)**: `openMsg` returns `m` only if the last 16 bytes of the input
+    are exactly the Poly1305 tag of the rest, and `m` is the ChaCha20 decryption of the rest.
+    (From the independent review's `openMsg_some_tag'`; uses `ctEq_sound`.) -/
+theorem openMsg_some (k n a c m : ByteArray) (h : openMsg k n a c = some m) :
+    16 ≤ c.size ∧
+    c.extract (c.size - 16) c.size = tag k n a (c.extract 0 (c.size - 16)) ∧
+    m = ChaCha20.encrypt k 1 n (c.extract 0 (c.size - 16)) := by
+  have ⟨h1, h2⟩ := openMsg_some_tag k n a c m h
+  refine ⟨h1, ctEq_sound _ _ h2, ?_⟩
+  unfold openMsg at h
+  simp only [show ¬ c.size < 16 by omega, ↓reduceIte, h2] at h
+  exact (Option.some.inj h).symm
+
 end AEAD
 end LeanTLS

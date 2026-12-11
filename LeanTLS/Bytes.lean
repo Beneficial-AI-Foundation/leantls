@@ -109,6 +109,44 @@ private theorem foldl_keep (l : List Nat) (x : UInt8) : l.foldl (fun acc _ => ac
 theorem ctEq_self (a : ByteArray) : ctEq a a = true := by
   simp [ctEq, UInt8.xor_self, UInt8.or_zero, foldl_keep]
 
+private theorem foldl_or_eq_zero (l : List Nat) (f : Nat → UInt8) (x : UInt8)
+    (h : l.foldl (fun acc i => acc ||| f i) x = 0) : x = 0 ∧ ∀ i ∈ l, f i = 0 := by
+  induction l generalizing x with
+  | nil => simpa using h
+  | cons a t ih =>
+    simp only [List.foldl_cons] at h
+    obtain ⟨h1, h2⟩ := ih _ h
+    rw [UInt8.or_eq_zero_iff] at h1
+    refine ⟨h1.1, fun i hi => ?_⟩
+    cases hi with
+    | head => exact h1.2
+    | tail _ hi => exact h2 i hi
+
+/-- Two byte strings of the same length are equal if they agree at every index. -/
+theorem ext_byteAt (a b : ByteArray) (hs : a.size = b.size)
+    (h : ∀ i, i < a.size → byteAt a i = byteAt b i) : a = b := by
+  apply ByteArray.ext
+  apply Array.ext
+  · exact hs
+  · intro i h1 h2
+    have e := h i h1
+    rwa [byteAt_eq _ _ h1, byteAt_eq _ _ h2] at e
+
+/-- **Soundness of `ctEq`**: it answers `true` only for byte-for-byte equal arrays
+    (it compares every byte, not a prefix). Same statement as the independent review's
+    `ctEq_sound`, proved without `bv_decide`. -/
+theorem ctEq_sound (a b : ByteArray) (h : ctEq a b = true) : a = b := by
+  simp only [ctEq, Bool.and_eq_true, beq_iff_eq] at h
+  obtain ⟨hs, hf⟩ := h
+  have hall := (foldl_or_eq_zero _ _ _ hf).2
+  refine ext_byteAt a b hs (fun i hi => ?_)
+  have := hall i (List.mem_range.mpr hi)
+  exact UInt8.xor_eq_zero_iff.mp this
+
+/-- `ctEq` decides equality. -/
+theorem ctEq_iff (a b : ByteArray) : ctEq a b = true ↔ a = b :=
+  ⟨ctEq_sound a b, fun h => h ▸ ctEq_self a⟩
+
 def toHex (b : ByteArray) : String :=
   let d := "0123456789abcdef".toList
   String.ofList <| b.toList.flatMap fun x => [d[(x.toNat / 16)]!, d[(x.toNat % 16)]!]
