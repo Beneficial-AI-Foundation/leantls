@@ -55,8 +55,9 @@ The der2 stream (proof/der2) moved no row (the certificate rows were already `pr
 removed assumptions behind them: T62–T64 prove SHA-2, RSA (PKCS#1 v1.5, PSS) and ECDSA
 (P-256, P-384, P-521) verification against FIPS 180-4, RFC 8017 and SEC 1, T68 that every
 certificate signature path building accepts is one of those, and T66 the RFC 5280 §7.1 name
-comparison (a documented strict subset) and name constraints on intermediates. Rows 73, 107,
-174 and 266 cite them.
+comparison (a documented strict subset) and name constraints on intermediates; T65 the strict
+PEM/base64 reader and T67 the private-key parsers. Rows 73, 107, 155, 159, 174, 180 and 266
+cite them.
 
 Every proof in `Requirements.lean` is kernel-checked. There is no `sorry`, no `native_decide` and
 no new axiom (`#print axioms` on every T-theorem lists only `propext`, `Quot.sound` and `Classical.choice`).

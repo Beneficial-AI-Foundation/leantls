@@ -489,14 +489,19 @@ work on `String`s, which the kernel does not evaluate.
   any sequence of such writes), but that the IO stores it is still by reading.
 - **The TLS message parsers** are not specified as a whole: every protocol theorem is about the
   parsed `ServerHello`, `ClientHello` or extension types. `parseServerHello`, `parseClientHello`,
-  `parseCertificateCtx` and PEM/base64 are trusted, apart from the facts proved about them
+  and `parseCertificateCtx` are trusted, apart from the facts proved about them
   (`run_ok`, `parseServerHello_isHRR`, `parseCertificateCtx_ctx`). The certificate parser
   (`X509.parse`) is no longer in this list: it is specified and proved (T35–T38). Names are
   compared by `Der.nameMatch`, proved equal to `Der.NameMatch` (T66): RFC 5280 §7.1 as a
   documented strict subset (SET OF order inside an RDN ignored; ASCII case and space folding
-  for PrintableString/UTF8String; no Unicode normalisation, so such names fail closed). The private-key parsers in `Sign.lean`
-  (PKCS#1/SEC1/PKCS#8, server side) still use the older lenient `ASN1` reader; their result is
-  checked against the certificate's key (`identity_ofPem_matches`).
+  for PrintableString/UTF8String; no Unicode normalisation, so such names fail closed). PEM/base64 is no longer in this list either: the strict
+  RFC 7468 / RFC 4648 reader is proved against an encoder specification (T65; explanatory text
+  between blocks is allowed, but never a line containing `-----`, and a bad block fails the
+  whole file). The private-key parsers in `Sign.lean` (PKCS#1/SEC1/PKCS#8, server side) read
+  through the proved DER decoder and return exactly the encoded key (T67); their result is
+  still checked against the certificate's key (`identity_ofPem_matches`). That the server is
+  started with an `Identity` from `Identity.ofPem` is by reading: no binary in this repository
+  constructs a `Server.Identity` (the executables are `tlsget` and `lbrowse`).
 - **The cryptographic primitives are taken as given** by the protocol theorems, except the
   verification side of signatures: SHA-256/384/512 are proved equal to FIPS 180-4 (T62),
   RSASSA-PKCS1-v1_5 and RSASSA-PSS verification to RFC 8017 (T63), and ECDSA verification on
