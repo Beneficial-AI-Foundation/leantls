@@ -16,9 +16,12 @@ import LeanTLS.X509
   names the host (`NameOk`), allows serverAuth and, if it has keyUsage, digitalSignature; and there are intermediates `i₁ … iₖ` (k ≤ 8), each one
   of the certificates the server sent, such that every certificate is signed by the next one's
   key with matching names, every `iⱼ` is a CA (`cA=TRUE`, `keyCertSign` if `keyUsage` is present)
-  in its validity period without unknown critical extensions and with
-  `pathLenConstraint ≥ j - 1` (the number of intermediates below it), and the top certificate
-  is a trusted root or is signed by a trusted root's key.
+  in its validity period without unknown critical extensions, with serverAuth or
+  anyExtendedKeyUsage if it has extendedKeyUsage, whose name constraints the leaf's names
+  satisfy (`CaValid`, `NcOk`), and with `pathLenConstraint ≥ j - 1` (the number of
+  intermediates below it), and the top certificate is a trusted root or is signed by a trusted
+  root that is itself `CaValid`.
+* `validate_cas`: the same for every CA of the path, stated on its own.
 * `validate_sound`: `validate roots chain host now = .ok leaf → ValidPath roots now host chain leaf`.
 * `pathLen_at`: in such a path the CA at position `k` (k intermediates below it) has
   `pathLen ≥ k` if it has one.

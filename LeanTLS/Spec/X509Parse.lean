@@ -429,6 +429,17 @@ theorem parse_signedBy_alg {der : ByteArray} {c : Cert} {k : PubKey} (h : parse 
   rw [(toCert_ok ht).2.2.2.2.1] at ha
   exact ⟨C, h3, algName_mem ha⟩
 
+/-- What the mandatory certificate algorithms (RFC 8446 §9.1) are checked with:
+    sha256WithRSAEncryption is RSASSA-PKCS1-v1_5 with SHA-256, id-RSASSA-PSS with SHA-256
+    parameters is RSASSA-PSS with SHA-256 and salt length 32, ecdsa-with-SHA256 on a P-256 key is
+    ECDSA P-256 with SHA-256. -/
+theorem verifyWith_table (pk : RSA.PublicKey) (pt : ByteArray) (p : Option (RSA.Hash × Nat))
+    (m s : ByteArray) :
+    verifyWith (.rsa pk) "1.2.840.113549.1.1.11" p m s = RSA.verifyPkcs1 pk .sha256 m s ∧
+    verifyWith (.rsa pk) OID_RSA_PSS (some (.sha256, 32)) m s = RSA.verifyPssSalt pk .sha256 32 m s ∧
+    verifyWith (.ec OID_P256 pt) "1.2.840.10045.4.3.2" p m s = EC.verifyDer EC.P256 pt .sha256 m s :=
+  ⟨rfl, rfl, rfl⟩
+
 theorem md5_sha1_refused :
     [1, 2, 840, 113549, 1, 1, 4] ∉ sigAlgNames.map (·.1) ∧
     [1, 2, 840, 113549, 1, 1, 5] ∉ sigAlgNames.map (·.1) ∧

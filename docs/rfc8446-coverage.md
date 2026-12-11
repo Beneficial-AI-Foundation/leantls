@@ -34,8 +34,8 @@ last section). It is not an independent formalisation of TLS 1.3. The per-senten
 | total sentences | 318 |
 | N/A | 116 |
 | applicable | 202 |
-| proved | 120 |
-| implemented, not proved | 73 |
+| proved | 130 |
+| implemented, not proved | 63 |
 | not implemented | 9 |
 | rows that were violated and are fixed now (`bug_fixed = yes`) | 54 |
 | distinct code defects fixed (numbered below) | 36 |
@@ -44,6 +44,12 @@ last section). It is not an independent formalisation of TLS 1.3. The per-senten
 Since the re-reviews (at `122bf64`): rows 9, 34, 41, 42, 48, 118 and 137 became `proved` (the
 server now sends a HelloRetryRequest and skips early data; rows 41, 42, 48, 118 and 137 were N/A
 because of that), and row 268 became `not-implemented` (signature_algorithms_cert).
+
+The der stream (proof/der) moved rows 70, 73, 74, 107, 155, 159, 164, 174, 256 and 266 to
+`proved` (T35–T41, T40b, T41b, T53, T54): the DER and certificate parsers are now specified
+and proved sound and complete (`LeanTLS/Der/`), SEC1 point decoding is proved, and the
+certificate path policy (name constraints, CA trust anchors, EKU on intermediates, key sizes)
+is stated in `ValidPath`/`CaValid`. Row 228 is unchanged (inline IO, io stream).
 
 Every proof in `Requirements.lean` is kernel-checked. There is no `sorry`, no `native_decide` and
 no new axiom (`#print axioms` on every T-theorem lists only `propext`, `Quot.sound` and `Classical.choice`).
@@ -148,10 +154,13 @@ Implemented but not proved:
   (`IO.Ref.modifyGet`), and `T2_writes` proves that any sequence of such writes uses strictly
   increasing sequence numbers; that the IO really stores it is still by reading (a mutant that
   drops the stored state compiles).
-- **The parsers** (`parseServerHello`, `parseClientHello`, `parseCertificateCtx`, `X509.parse`,
-  PEM/base64, `timeOf`) are not specified as a whole: every protocol theorem is about the parsed
-  value. Facts proved about them: `run_ok` (exact consumption), `parseServerHello_isHRR`,
-  `parseCertificateCtx_ctx`, `parseExts_unknownCritical`, `bcCA_iff`.
+- **The TLS message parsers** (`parseServerHello`, `parseClientHello`, `parseCertificateCtx`) and
+  PEM/base64 are not specified as a whole: every protocol theorem is about the parsed value.
+  Facts proved about them: `run_ok` (exact consumption), `parseServerHello_isHRR`,
+  `parseCertificateCtx_ctx`. The certificate parser is specified and proved (T35–T38: DER per
+  X.690, RFC 5280 structure, fail-closed extensions, keys); what it does not cover is the
+  base64/PEM step before it (a wrong PEM decoding can only give bytes the DER parser then judges)
+  and the SET OF ordering inside names (not checked; names are compared as encoded octets).
 - **The correctness of the cryptographic primitives** (ChaCha20-Poly1305, SHA-256, HMAC/HKDF,
   X25519, P-256, RSA-PSS). They are checked by test vectors elsewhere, not here. The theorems in
   this file treat them as given functions.
@@ -180,7 +189,11 @@ covers it, and none of the theorems below is restated there.
   connects (unless `insecure`) only to a server whose chain is a `ValidPath`. Still not proved: signature verification
   itself (a black box in `validate_sound`; `Spec/KeysProps.lean` proves that accepted ECDSA,
   PKCS#1 v1.5 and RSA-PSS signatures pass the checks of SEC1 §4.1.4 and RFC 8017, not that the
-  curve and modular arithmetic are the group laws), revocation (not implemented) and name constraints (rejected).
+  curve and modular arithmetic are the group laws) and revocation (not implemented). Since the
+  der stream: name constraints (dNSName, iPAddress; critical or not) are enforced for every CA
+  in the path including the trust anchor, a trust anchor that signs a certificate must itself be
+  a valid CA, an intermediate with extendedKeyUsage must allow serverAuth (`X509.validate_cas`,
+  T40), and RSA keys are bounded (T40b).
 - **Looping CA chain (DoS):** fixed and proved: `X509.validate_sigChecks` bounds path building
   to `9 · (8 + R)` signature checks for `R` roots, whatever the server sends. Tested: eight
   mutually issuing CA certificates are rejected quickly (`Spec/X509.lean`).
@@ -209,7 +222,8 @@ covers it, and none of the theorems below is restated there.
   `EC.Curve.decodePoint`, and `decodePoint_sound` proves it returns only affine points on the
   curve; rows 70 and 266 (key type and signature support): `identity_ofPem_matches`,
   `Sign.certVerify_verifies` and the verification soundness theorems in `Spec/KeysProps.lean`
-  (`verifyPssSalt_sound` for PSS with any salt length, used for certificates);
-  row 155 (leaf first): `validate_sound` takes the first certificate sent as the leaf. None of
-  these proves that the IO calls the function on the right bytes, which is why the rows stay
-  `implemented-not-proved`.
+  (`verifyPssSalt_sound` for PSS with any salt length; certificates now require salt length =
+  hash length, `X509.decPss_salt`);
+  row 155 (leaf first): `validate_sound` takes the first certificate sent as the leaf. (Rows 70,
+  73, 74, 107, 155, 159, 164, 174, 256 and 266 are now `proved` by T35–T41, T53 and T54; see the
+  counts section.)

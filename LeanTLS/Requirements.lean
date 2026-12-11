@@ -1478,6 +1478,19 @@ theorem T41_sig_algs (der : ByteArray) (c : X509.Cert) (k : X509.PubKey)
   ⟨fun hs => X509.parse_signedBy_alg h hs, X509.md5_sha1_refused.1, X509.md5_sha1_refused.2.1,
    X509.md5_sha1_refused.2.2.1, fun _ _ hc hp => X509.parse_pss_salt h hc hp⟩
 
+/-- **T41b — a certificate that does not validate is a bad_certificate (§4.4.2.4).**
+"... MUST abort the handshake with a "bad_certificate" alert." Proved: when the chain in the
+server's Certificate message is refused by the chain check (`X509.validate`, which refuses every
+chain that needs an MD5 or SHA-1 signature, T41), `flightStep` fails with alert 42
+(bad_certificate); and the three mandatory certificate algorithms of §9.1 dispatch to
+RSASSA-PKCS1-v1_5/SHA-256, RSASSA-PSS/SHA-256 (salt 32) and ECDSA P-256/SHA-256. -/
+theorem T41b_bad_certificate (serverHs : ByteArray) (v : List ByteArray → Except String X509.Cert)
+    (f : Flight) (body : ByteArray) (certs : List ByteArray) (e : String)
+    (hs : f.st = .waitCertCR) (hc : certificateChain body = .ok certs) (hv : v certs = .error e) :
+    ∃ m, flightStep serverHs (some v) f 11 body = .error (42, m) := by
+  unfold flightStep
+  simp [hs, hc, hv]
+
 /-- **T53 — the server's certificate list (RFC 8446 §4.4.2).**
 "The server's certificate_list MUST always be non-empty." "The sender's certificate MUST come in
 the first CertificateEntry in the list." Proved: an `Identity` the server loads
