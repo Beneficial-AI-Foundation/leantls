@@ -290,7 +290,7 @@ def write (c : Conn) (data : ByteArray) : Async Unit := (writeOp data).interp c.
 close_notify.
 
 **Contract** (same as the client's `Conn.read`): `some none` is returned ONLY after a real
-close_notify (`Requirements.T33_read_eod`). Every other end of the stream throws: transport EOF
+close_notify (`Requirements.T33_deadline`, `Model.readLoop_eod`). Every other end of the stream throws: transport EOF
 without close_notify (`truncationError`), bad record MAC, a received alert other than
 close_notify, a too-long record (refused from its header alone), or any other fatal error; for an
 error it detected itself it first sends the alert, sealed. After a throw, `write` and `close` send

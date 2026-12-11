@@ -510,7 +510,7 @@ structure Effects (m : Type → Type) where
   fail : String → m Empty
 
 /-- Run a connection program with the effects `e`. The only interpreter: the socket shells and the
-pure model of `Spec/IOModel.lean` (`Prog.run_eq_interp`) are instances of it. -/
+pure model of `Spec/IOModel.lean` (`Model.run_eq_interp`) are instances of it. -/
 def Prog.interp [Monad m] (e : Effects m) : Prog α → m α
   | .pure a => Pure.pure a
   | .send b k => do e.send b; k.interp e
@@ -907,7 +907,7 @@ def clientConnect (host : String) (roots : List X509.Cert) (insecure : Bool) (ms
 /-! ## IO shell
 
 Sockets, the state reference and the OS random generator: the effects `Prog.interp` runs the
-engine with. Every function below runs an engine program (`Conn.write_eq` …). -/
+engine with. Every function below runs an engine program (`Requirements.T28_engine`). -/
 
 structure Conn where
   host : String
@@ -1012,7 +1012,7 @@ def writeString (c : Conn) (s : String) : IO Unit := c.write s.toUTF8
 /-- Next chunk of application data; `none` once the peer has sent close_notify.
 
 **Contract** (LeanBrowse relies on it): `read` returns `none` ONLY after a real close_notify
-(`readOp` returns `eod` only then: `Requirements.T33_read_eod`). Every other end of the stream
+(`readOp` returns `eod` only then: `Requirements.T33_deadline`, `Model.readLoop_eod`). Every other end of the stream
 throws: transport EOF without close_notify (`truncationError`, RFC 8446 §6.1), bad record MAC, a
 received alert other than close_notify, a decode error, a too-long record, or any other fatal
 error; for an error it detected itself it first sends the alert. After a throw nothing more is
