@@ -4,9 +4,11 @@ import LeanTLS.ServerMessages
 /-!
 # TLS 1.3 server connection (IO)
 
-A thin `Async` shell around the pure server side (`ServerMessages`, `Sign`, `KeySchedule`,
-`Record`): it reads and writes records over a caller-supplied `Transport`, so the caller keeps
-control of sockets and timeouts.
+An `Async` shell around the pure server side (`ServerMessages`, `Sign`, `KeySchedule`,
+`Record`) and the pure record functions in `Client.lean` (`Dir.seal`, `Dir.open`, `readStep`,
+`postHandshake`, `checkFinished`, `x25519Shared`): it reads and writes records over a
+caller-supplied `Transport`, so the caller keeps control of sockets and timeouts. The protocol
+decisions are those pure functions (see `LeanTLS/Requirements.lean`); this IO code is not verified.
 
 Handshake: ClientHello → ServerHello, (CCS), {EncryptedExtensions, Certificate,
 CertificateVerify, Finished} → client {Finished}, which is checked. Then application data in
@@ -48,6 +50,8 @@ structure Conn where
   rd : IO.Ref Dir
   wr : IO.Ref Dir
   closed : IO.Ref Bool
+  /-- A fatal error happened: nothing more is sent (§6). -/
+  failed : IO.Ref Bool
   /-- SNI host name the client asked for. -/
   serverName : Option String
   alpn : Bool
@@ -60,13 +64,17 @@ inductive Accepted where
 
 def record (ty : Nat) (body : ByteArray) : ByteArray := u8 ty ++ be16 0x0303 ++ be16 body.size ++ body
 
-/-- One raw record `(type, header, body)`; `none` on close, timeout, or a malformed header. -/
+def alert (t : Transport) (code : Nat) : Async Unit := do
+  try t.send (record 21 (u8 2 ++ u8 code)) catch _ => pure ()
+
+/-- One raw record `(type, header, body)`; `none` on close, timeout, or a too-long record
+(`checkRecordLen`, after sending `record_overflow`). -/
 partial def readRecord (t : Transport) (rbuf : IO.Ref ByteArray) (ms : Nat) :
     Async (Option (Nat × ByteArray × ByteArray)) := do
   let buf ← rbuf.get
   if buf.size ≥ 5 then
     let len := rd16 buf 3
-    if len > 16384 + 256 then return none
+    if let some a := checkRecordLen (rd8 buf 0) len then alert t a; return none
     if buf.size ≥ 5 + len then
       rbuf.set (buf.extract (5 + len) buf.size)
       return some (rd8 buf 0, buf.extract 0 5, buf.extract 5 (5 + len))
@@ -77,8 +85,20 @@ partial def readRecord (t : Transport) (rbuf : IO.Ref ByteArray) (ms : Nat) :
     readRecord t rbuf ms
   | _ => return none
 
-def alert (t : Transport) (code : Nat) : Async Unit := do
-  try t.send (record 21 (u8 2 ++ u8 code)) catch _ => pure ()
+/-- §4, §5.1: the first handshake message must be a ClientHello (1) that ends its record (it
+precedes a key change); otherwise `unexpected_message` (10). `accept` calls this. -/
+def checkFirstMessage (ty : Nat) (rest : ByteArray) : Option Nat :=
+  if ty ≠ 1 then some 10 else if rest.size ≠ 0 then some 10 else none
+
+/-- §4, §4.4.4, §5.1: after its flight the server accepts only the client Finished
+(`checkFinished`, mismatch → `decrypt_error`), which must end its record; any other handshake
+message is `unexpected_message` (10). `accept` calls this on the next handshake message. -/
+def checkClientFinished (clientHs transcript : ByteArray) (ty : Nat) (body rest : ByteArray) :
+    Option Nat :=
+  if ty ≠ 20 then some 10
+  else match checkFinished clientHs transcript body with
+    | some a => some a
+    | none => if rest.size ≠ 0 then some 10 else none
 
 /-- Seal handshake bytes into as many records as needed, starting at sequence number `seq`. -/
 def sealChunks (keys : TrafficKeys) (seq : Nat) (ty : UInt8) (data : ByteArray) : ByteArray × Nat :=
@@ -108,26 +128,30 @@ def accept (t : Transport) (pick : Option String → Option Identity) (ms : Nat)
   let mut chMsg : Option (ByteArray × ByteArray) := none
   for _ in [0:64] do
     match parseHs hs with
-    | some (1, body, _) => chMsg := some (hsMsg 1 body, body); break
-    | some _ => alert t 10; return .failed "expected ClientHello"
+    | some (ty, body, rest) =>
+      if let some a := checkFirstMessage ty rest then
+        alert t a; return .failed "expected a ClientHello that ends its record"
+      chMsg := some (hsMsg 1 body, body); break
     | none =>
       match ← readRecord t rbuf ms with
-      | some (22, _, b) => hs := hs ++ b
+      | some (22, _, b) =>
+        if let some a := checkPlainFragment 22 b then
+          alert t a; return .failed "empty handshake record"
+        hs := hs ++ b
       | _ => return .failed "connection closed before ClientHello"
   let some (chRaw, chBody) := chMsg | alert t 50; return .failed "ClientHello too large"
   let ch ← match Parser.run parseClientHello chBody with
     | .ok ch => pure ch
     | .error e => alert t 50; return .failed s!"bad ClientHello: {e}"
   let some ident := pick ch.serverName | alert t 112; return .failed "no certificate for this name"
-  match negotiate ch ident.key.scheme with
+  match serverChoice ch ident.key.scheme with
   | .alert code => alert t code; return .failed s!"negotiation failed (alert {code})"
   | .accept group peer _ alpn =>
   -- Ephemeral key exchange
   let rnd ← IO.getRandomBytes 32
   let (pub, shared?) :=
     if group == GROUP_X25519 then
-      let z := X25519.x25519 rnd peer
-      (X25519.publicKey rnd, if z == zeros 32 then none else some z)
+      (X25519.publicKey rnd, x25519Shared rnd peer)
     else
       let (d, p) := EC.p256Keygen rnd
       (p, EC.p256Shared d peer)
@@ -140,30 +164,29 @@ def accept (t : Transport) (pick : Option String → Option Identity) (ms : Nat)
   let some (flight, transcript) := serverFlight secrets transcript ident.chain ident.key alpn salt
     | alert t 80; return .failed "signing failed"
   let sKeys := trafficKeys secrets.serverHs
-  let cKeys := trafficKeys secrets.clientHs
   let (sealed, _) := sealChunks sKeys 0 22 flight
   t.send (record 22 sh ++ ofHex "140303000101" ++ sealed)
-  -- Client Finished
+  -- Client Finished (`checkFinished`); it must end its record (§5.1)
   let mut cbuf := ByteArray.empty
-  let mut seq := 0
+  let mut rd := Dir.ofSecret secrets.clientHs
   let mut finished := false
   for _ in [0:16] do
     if finished then break
     match parseHs cbuf with
-    | some (20, body, _) =>
-      if !ctEq body (finishedVerify secrets.clientHs transcript) then
-        alert t 51; return .failed "client Finished MAC mismatch"
+    | some (ty, body, rest) =>
+      if let some a := checkClientFinished secrets.clientHs transcript ty body rest then
+        alert t a; return .failed s!"client Finished rejected (alert {a})"
       finished := true
-    | some (ty, _, _) => alert t 10; return .failed s!"unexpected handshake message {ty}"
     | none =>
       match ← readRecord t rbuf ms with
-      | some (20, _, _) => pure ()
+      | some (20, _, b) =>
+        unless isCompatCCS b do alert t 10; return .failed "bad change_cipher_spec"
       | some (21, _, b) => return .failed s!"client alert: {alertName (rd8 b 1)}"
       | some (23, hdr, body) =>
-        match openRecord cKeys.key cKeys.iv seq hdr body with
-        | none => alert t 20; return .failed "bad_record_mac in handshake"
-        | some (content, ity) =>
-          seq := seq + 1
+        match rd.open hdr body with
+        | .error a => alert t a; return .failed s!"{alertName a} in handshake"
+        | .ok ((content, ity), rd') =>
+          rd := rd'
           if ity == 22 then cbuf := cbuf ++ content
           else if ity == 21 then return .failed s!"client alert: {alertName (rd8 content 1)}"
           else alert t 10; return .failed "unexpected record during handshake"
@@ -176,69 +199,88 @@ def accept (t : Transport) (pick : Option String → Option Identity) (ms : Nat)
     rd := ← IO.mkRef (Dir.ofSecret cAp)
     wr := ← IO.mkRef (Dir.ofSecret sAp)
     closed := ← IO.mkRef false
+    failed := ← IO.mkRef false
     serverName := ch.serverName
     alpn }
 
 namespace Conn
 
-/-- Send application data (split into records of at most 16 KiB). -/
+/-- Send application data, split into records of at most 2^14 bytes (`Dir.sealAll`). -/
 def write (c : Conn) (data : ByteArray) : Async Unit := do
   if data.size == 0 then return
+  if ← c.failed.get then throw <| IO.userError "TLS: connection failed"
   let d ← c.wr.get
-  let (sealed, seq) := sealChunks d.keys d.seq 23 data
-  c.wr.set { d with seq := seq }
+  let some (sealed, d') := d.sealAll 23 data
+    | do c.failed.set true; throw <| IO.userError "TLS: sequence numbers exhausted"
+  c.wr.set d'
   c.t.send sealed
 
-/-- Post-handshake messages from the client (KeyUpdate). -/
+/-- Post-handshake messages from the client (KeyUpdate) through `postHandshake`. -/
 partial def handlePostHandshake (c : Conn) : Async Unit := do
   match parseHs (← c.hsbuf.get) with
   | none => pure ()
   | some (ty, body, rest) =>
     c.hsbuf.set rest
-    if ty == 24 then
+    match postHandshake false ty body rest with
+    | .keyUpdate requested =>
       c.rd.modify fun d => Dir.ofSecret (nextTrafficSecret d.secret)
-      if rd8 body 0 == 1 then
+      if requested then
         let d ← c.wr.get
-        c.t.send (sealRecord d.keys.key d.keys.iv d.seq 22 (hsMsg 24 (u8 0)))
+        if let some (r, _) := d.seal 22 (hsMsg 24 (u8 0)) then c.t.send r   -- old key (§4.6.3)
         c.wr.set (Dir.ofSecret (nextTrafficSecret d.secret))
-    else throw <| IO.userError s!"TLS: unexpected post-handshake message {ty}"
+    | .ignore => pure ()
+    | .fatal _ =>
+      c.failed.set true
+      throw <| IO.userError s!"TLS: unexpected post-handshake message {ty}"
     handlePostHandshake c
 
-/-- Next chunk of application data: `none` = timed out, `some none` = closed by the peer. -/
+/-- Next chunk of application data: `none` = timed out, `some none` = the peer sent close_notify.
+
+**Contract** (same as the client's `Conn.read`): `some none` is returned ONLY after a real
+close_notify (an authenticated alert record, `readStep` = `closeNotify`). Every other end of the
+stream throws: transport EOF without close_notify (`truncationError`), bad record MAC, a received
+alert other than close_notify, a too-long record, or any other fatal error. After a throw,
+`write` and `close` send nothing more. Each record is classified by `readStep`. -/
 partial def read (c : Conn) (ms : Nat) : Async (Option (Option ByteArray)) := do
+  if ← c.failed.get then throw <| IO.userError "TLS: connection failed"
   if ← c.closed.get then return some none
+  let fail (msg : String) : Async (Option (Option ByteArray)) := do
+    c.failed.set true
+    throw <| IO.userError msg
   let buf ← c.rbuf.get
   -- Distinguish a timeout from a close: try one receive ourselves when no full record is buffered.
   if buf.size < 5 || buf.size < 5 + rd16 buf 3 then
     match ← c.t.recv ms with
     | none => return none
-    | some none => c.closed.set true; return some none
+    | some none => return ← fail truncationError
     | some (some d) =>
-      if d.size == 0 then c.closed.set true; return some none
+      if d.size == 0 then return ← fail truncationError
       c.rbuf.modify (· ++ d)
       return ← c.read ms
-  match ← readRecord c.t c.rbuf ms with
-  | none => c.closed.set true; return some none
-  | some (20, _, _) => c.read ms
-  | some (23, hdr, body) =>
-    let d ← c.rd.get
-    match openRecord d.keys.key d.keys.iv d.seq hdr body with
-    | none => c.closed.set true; throw <| IO.userError "TLS: bad_record_mac"
-    | some (content, ity) =>
-      c.rd.set { d with seq := d.seq + 1 }
-      match ity with
-      | 23 => if content.size == 0 then c.read ms else return some (some content)
-      | 22 => c.hsbuf.modify (· ++ content); handlePostHandshake c; c.read ms
-      | 21 => c.closed.set true; return some none
-      | _ => c.closed.set true; return some none
-  | some _ => c.closed.set true; return some none
+  let r ← readRecord c.t c.rbuf ms
+  let d ← c.rd.get
+  match readStep d ((← c.hsbuf.get).size != 0) r with
+  | .data content d' =>
+    c.rd.set d'
+    if content.size == 0 then c.read ms else return some (some content)
+  | .handshake content d' =>
+    c.rd.set d'
+    c.hsbuf.modify (· ++ content)
+    handlePostHandshake c
+    c.read ms
+  | .closeNotify => c.closed.set true; return some none
+  | .truncated => fail truncationError
+  | .peerAlert _ desc => fail s!"TLS: client alert: {alertName desc}"
+  | .fatal a => fail s!"TLS: {alertName a}"
 
-/-- Send close_notify. -/
+/-- Send close_notify (unless the connection failed). -/
 def close (c : Conn) : Async Unit := do
+  if ← c.failed.get then return
   try
     let d ← c.wr.get
-    c.t.send (sealRecord d.keys.key d.keys.iv d.seq 21 (ofHex "0100"))
-    c.wr.set { d with seq := d.seq + 1 }
+    if let some (r, d') := d.seal 21 (ofHex "0100") then
+      c.t.send r
+      c.wr.set d'
   catch _ => pure ()
 
 end Conn

@@ -7,23 +7,334 @@ import Std.Time
 /-!
 # TLS 1.3 client connection (IO)
 
-A thin IO shell around the verified pure core: every byte that is framed, encrypted,
-decrypted, parsed or derived goes through `Record`, `AEAD`, `KeySchedule` and `Messages`.
+The file has two halves.
+
+**Pure core** (first half): every protocol decision the connection makes is a pure function here,
+and `LeanTLS/Requirements.lean` states RFC 8446 requirements as theorems about them:
+* `Dir.seal` / `Dir.open` — record protection with per-direction 64-bit sequence numbers (§5);
+* `helloStep` — what to do with a ServerHello or HelloRetryRequest (§4.1.3, §4.1.4, §4.2);
+* `flightStep` — the state machine for the server's encrypted flight, including the
+  EncryptedExtensions, Certificate, CertificateVerify and Finished checks (§4.3, §4.4, App. A);
+* `readStep`, `postHandshake` — records and messages after the handshake (§4.6, §5, §6).
+
+**IO shell** (second half): sockets, buffers, refs and loops. It calls the functions above and acts
+on their verdicts; the IO code itself is not verified, so each theorem's docstring says where it is
+called. Every byte that is framed, encrypted, decrypted, parsed or derived goes through `Record`,
+`AEAD`, `KeySchedule` and `Messages`.
 
 **Authentication:** the server's chain is validated against the system roots
 (`X509.validate`: signatures, validity, CA constraints, hostname), its CertificateVerify
-signature is checked with the leaf key, and both Finished MACs are checked. `insecure := true`
-skips the certificate checks (for testing only). Revocation is not checked.
+signature is checked with the leaf key, and the server Finished MAC is checked. `insecure := true`
+skips the certificate and CertificateVerify checks (for testing only). Revocation is not checked.
+The client never sends alerts; RFC 8446 §6.2 allows that ("MUST send alert X if it sends any
+alert"). Its error messages name the alert it would send.
 -/
 namespace LeanTLS
 open Std.Async Std.Net TLS13 Record
 
+/-! ## Pure core: record protection with sequence numbers (RFC 8446 §5.3) -/
+
+/-- One direction of a connection: traffic keys, the traffic secret (for KeyUpdate) and the
+    sequence number of the next record. Reading and writing each have their own `Dir`. -/
 structure Dir where
   keys : TrafficKeys
   secret : ByteArray
   seq : Nat
 
+/-- A fresh direction for a traffic secret: sequence number 0 (§5.3). -/
 def Dir.ofSecret (s : ByteArray) : Dir := { keys := trafficKeys s, secret := s, seq := 0 }
+
+/-- Sequence numbers are 64-bit and MUST NOT wrap (§5.3): `seq` must stay below this. -/
+def seqLimit : Nat := 2 ^ 64
+
+/-- Protect one record with the current sequence number and advance it by one; `none` (terminate)
+    once the 64-bit sequence space is used up. -/
+def Dir.seal (d : Dir) (ty : UInt8) (content : ByteArray) : Option (ByteArray × Dir) :=
+  if d.seq < seqLimit then
+    some (sealRecord d.keys.key d.keys.iv d.seq ty content, { d with seq := d.seq + 1 })
+  else none
+
+/-- Open one protected record with the current sequence number (through `Record.openChecked`)
+    and advance it by one. -/
+def Dir.open (d : Dir) (hdr body : ByteArray) : Except Nat ((ByteArray × UInt8) × Dir) :=
+  if d.seq < seqLimit then
+    match openChecked d.keys.key d.keys.iv d.seq hdr body with
+    | .ok r => .ok (r, { d with seq := d.seq + 1 })
+    | .error a => .error a
+  else .error 80
+
+/-- Seal `data` as consecutive records of at most 2^14 bytes (§5.1) with `Dir.seal`. -/
+def Dir.sealAll (d : Dir) (ty : UInt8) (data : ByteArray) : Option (ByteArray × Dir) :=
+  go (data.size / 16384 + 1) 0 d ByteArray.empty
+where
+  go : Nat → Nat → Dir → ByteArray → Option (ByteArray × Dir)
+    | 0, _, d, acc => some (acc, d)
+    | fuel + 1, off, d, acc =>
+      let n := min 16384 (data.size - off)
+      match d.seal ty (data.extract off (off + n)) with
+      | none => none
+      | some (r, d') =>
+        if off + n ≥ data.size then some (acc ++ r, d') else go fuel (off + n) d' (acc ++ r)
+
+/-! ## Pure core: key exchange -/
+
+/-- X25519 shared secret with the checks of RFC 8446 §7.4.2 / RFC 7748 §6.1: the peer's share is
+    32 bytes, and an all-zero result is rejected. Client and server both use this. -/
+def x25519Shared (priv peer : ByteArray) : Option ByteArray :=
+  if peer.size ≠ 32 then none else
+  let z := X25519.x25519 priv peer
+  if z = zeros 32 then none else some z
+
+/-! ## Pure core: ServerHello and HelloRetryRequest (RFC 8446 §4.1.3, §4.1.4, §4.2) -/
+
+/-- The last 8 bytes of ServerHello.random of a TLS 1.3 server negotiating TLS 1.2 / ≤ 1.1. -/
+def downgradeTLS12 : ByteArray := ofHex "444f574e47524401"
+def downgradeTLS11 : ByteArray := ofHex "444f574e47524400"
+
+/-- Extensions in our ClientHello: server_name, supported_groups, signature_algorithms, ALPN,
+    supported_versions, psk_key_exchange_modes, key_share (and a cookie only to echo one). -/
+def offeredExts : List Nat := [0, 10, 13, 16, 43, 45, 51]
+
+/-- §4.2 extension rules for a received extension block: no type twice (`illegal_parameter`);
+    every type must be allowed in this message; a type we never offered is
+    `unsupported_extension` (110), one we offered but that does not belong here is
+    `illegal_parameter` (47). -/
+def extCheck (offered allowed types : List Nat) : Option Nat :=
+  if !decide types.Nodup then some 47
+  else match types.find? (fun e => !allowed.contains e) with
+    | none => none
+    | some e => if offered.contains e then some 47 else some 110
+
+/-- Checks shared by ServerHello and HelloRetryRequest, in RFC order:
+    App. D.5 (`legacy_version` ≤ 0x0300 → `protocol_version`); §4.2.1 (no supported_versions means
+    TLS ≤ 1.2: the §4.1.3 downgrade sentinel → `illegal_parameter`, otherwise `protocol_version`;
+    a selected version other than 0x0304 → `illegal_parameter`); §4.1.3 (session id echo, cipher
+    suite offered, compression 0 → `illegal_parameter`); §4.2 (`extCheck`). -/
+def checkHelloCommon (sid : ByteArray) (allowed : List Nat) (sh : ServerHello) : Option Nat :=
+  if sh.legacyVersion ≤ 0x0300 then some 70
+  else if !sh.extTypes.contains 43 then
+    let tail := sh.random.extract 24 32
+    if tail = downgradeTLS12 ∨ tail = downgradeTLS11 then some 47 else some 70
+  else if sh.version ≠ 0x0304 then some 47
+  else if sh.sessionIdEcho ≠ sid then some 47
+  else if sh.cipherSuite ≠ TLS_CHACHA20_POLY1305_SHA256 then some 47
+  else if sh.compression ≠ 0 then some 47
+  else extCheck offeredExts allowed sh.extTypes
+
+/-- What to do after a ServerHello-type message. -/
+inductive HelloStep where
+  /-- HelloRetryRequest accepted: send a second ClientHello with a share for `group`
+      (the same share again if `group` is unchanged) and this cookie. -/
+  | retry (group : Nat) (cookie : Option ByteArray)
+  /-- ServerHello accepted. -/
+  | proceed
+  /-- Abort the handshake with this alert. -/
+  | abort (alert : Nat)
+  deriving Inhabited
+
+/-- The client's decision on a ServerHello or HelloRetryRequest `sh`. `sid` is the session id we
+    sent, `group` the group of the key share in our latest ClientHello, `hrr` the
+    HelloRetryRequest already received (if any). `connect` calls this on every ServerHello. -/
+def helloStep (sid : ByteArray) (group : Nat) (hrr : Option ServerHello) (sh : ServerHello) :
+    HelloStep :=
+  if sh.isHRR then
+    if hrr.isSome then .abort 10                          -- §4.1.4: second HelloRetryRequest
+    else match checkHelloCommon sid [43, 51, 44] sh with
+      | some a => .abort a
+      | none =>
+        if sh.extTypes.contains 51 then
+          if ¬(sh.keyShareGroup = GROUP_X25519 ∨ sh.keyShareGroup = GROUP_SECP256R1) then
+            .abort 47                                       -- §4.2.8: not in supported_groups
+          else if sh.keyShareGroup = group then .abort 47   -- §4.2.8: we already sent that share
+          else .retry sh.keyShareGroup sh.cookie
+        else if sh.cookie.isSome then .retry group sh.cookie
+        else .abort 47                                      -- §4.1.4: would not change the ClientHello
+  else
+    match checkHelloCommon sid [43, 51] sh with
+    | some a => .abort a
+    | none =>
+      if !sh.extTypes.contains 51 then .abort 109           -- (EC)DHE needs key_share
+      else if sh.keyShareGroup ≠ group then .abort 47       -- §4.2.8
+      else match hrr with
+        | some h => if sh.cipherSuite ≠ h.cipherSuite then .abort 47 else .proceed   -- §4.1.4
+        | none => .proceed
+
+/-! ## Pure core: the server's encrypted flight (RFC 8446 §4.3, §4.4, Appendix A) -/
+
+/-- Client states while reading the server's encrypted flight (RFC 8446 Appendix A.1,
+    certificate authentication, no PSK). -/
+inductive CState where
+  | waitEE | waitCertCR | waitCV | waitFinished | connected
+  deriving DecidableEq, Repr, Inhabited
+
+/-- Appendix A.1 transitions: EncryptedExtensions (8), Certificate (11), CertificateVerify (15),
+    Finished (20), in that order; anything else is `unexpected_message`. (A CertificateRequest is
+    not accepted: client certificates are not supported.) -/
+def clientStep (st : CState) (ty : Nat) : Option CState :=
+  match st with
+  | .waitEE => if ty = 8 then some .waitCertCR else none
+  | .waitCertCR => if ty = 11 then some .waitCV else none
+  | .waitCV => if ty = 15 then some .waitFinished else none
+  | .waitFinished => if ty = 20 then some .connected else none
+  | .connected => none
+
+/-- Extensions EncryptedExtensions may carry, of those we offer: server_name, supported_groups,
+    ALPN (RFC 8446 §4.2 table). -/
+def eeAllowed : List Nat := [0, 10, 16]
+
+/-- §4.3.1: malformed → `decode_error`; then `extCheck` (forbidden → `illegal_parameter`,
+    unsolicited → `unsupported_extension`). -/
+def checkEncryptedExtensions (body : ByteArray) : Option Nat :=
+  match Parser.run parseEncryptedExtensions body with
+  | .error _ => some 50
+  | .ok types => extCheck offeredExts eeAllowed types
+
+/-- §4.4.2: the server's certificate list; malformed or empty → `decode_error` (§4.4.2.4), a
+    non-empty `certificate_request_context` → `illegal_parameter`. -/
+def certificateChain (body : ByteArray) : Except Nat (List ByteArray) :=
+  match Parser.run parseCertificateCtx body with
+  | .error _ => .error 50
+  | .ok (ctx, certs) =>
+    if ctx.size ≠ 0 then .error 47
+    else if certs.isEmpty then .error 50
+    else .ok certs
+
+/-- §4.4.3: verify the CertificateVerify signature with the leaf key over
+    `X509.certVerifyContent (Transcript-Hash(transcript))`; failure → `decrypt_error` (51). -/
+def checkCertVerify (key : X509.PubKey) (transcript body : ByteArray) : Option Nat :=
+  match Parser.run parseCertVerify body with
+  | .error _ => some 50
+  | .ok (scheme, sig) =>
+    if X509.verifyCertificateVerify key scheme sig (SHA256.hash transcript) then none else some 51
+
+/-- §4.4.4: the peer's Finished must equal `finishedVerify baseKey transcript`; otherwise
+    `decrypt_error` (51). Client and server both use this. -/
+def checkFinished (baseKey transcript body : ByteArray) : Option Nat :=
+  if ctEq body (finishedVerify baseKey transcript) then none else some 51
+
+/-- Progress through the server's encrypted flight. -/
+structure Flight where
+  st : CState := .waitEE
+  /-- Handshake transcript so far (ClientHello … last message processed). -/
+  transcript : ByteArray
+  certs : List ByteArray := []
+  /-- The validated leaf certificate (`none` when insecure). -/
+  leaf : Option X509.Cert := none
+
+/-- Process one handshake message of the server's encrypted flight. `serverHs` is the server
+    handshake traffic secret; `validate` is the chain check (`X509.validate roots · host now`),
+    or `none` when `insecure`. `connect` calls this on every message of the flight. The state
+    changes exactly as `clientStep` says (`Requirements.flightStep_clientStep`). -/
+def flightStep (serverHs : ByteArray) (validate : Option (List ByteArray → Except String X509.Cert))
+    (f : Flight) (ty : Nat) (body : ByteArray) : Except (Nat × String) Flight :=
+  let t := f.transcript ++ hsMsg ty body
+  match f.st with
+  | .waitEE =>
+    if ty ≠ 8 then .error (10, s!"unexpected handshake message {ty}") else
+    match checkEncryptedExtensions body with
+    | some a => .error (a, "bad EncryptedExtensions")
+    | none => .ok { f with st := .waitCertCR, transcript := t }
+  | .waitCertCR =>
+    if ty ≠ 11 then .error (10, s!"unexpected handshake message {ty}") else
+    match certificateChain body with
+    | .error a => .error (a, "bad Certificate message")
+    | .ok certs =>
+      match validate with
+      | none => .ok { f with st := .waitCV, transcript := t, certs }
+      | some v =>
+        match v certs with
+        | .error e => .error (42, s!"certificate verify failed: {e}")
+        | .ok l => .ok { f with st := .waitCV, transcript := t, certs, leaf := some l }
+  | .waitCV =>
+    if ty ≠ 15 then .error (10, s!"unexpected handshake message {ty}") else
+    match validate, f.leaf with
+    | none, _ => .ok { f with st := .waitFinished, transcript := t }
+    | some _, none => .error (80, "CertificateVerify without a validated certificate")
+    | some _, some l =>
+      match checkCertVerify l.key f.transcript body with
+      | some a => .error (a, "CertificateVerify signature invalid")
+      | none => .ok { f with st := .waitFinished, transcript := t }
+  | .waitFinished =>
+    if ty ≠ 20 then .error (10, s!"unexpected handshake message {ty}") else
+    match checkFinished serverHs f.transcript body with
+    | some a => .error (a, "server Finished MAC mismatch")
+    | none => .ok { f with st := .connected, transcript := t }
+  | .connected => .error (10, s!"unexpected handshake message {ty}")
+
+/-- `flightStep` over a list of messages (the IO loop in `connect` is this, one message at a time,
+    stopping at `connected`). -/
+def flightRun (serverHs : ByteArray) (validate : Option (List ByteArray → Except String X509.Cert))
+    (f : Flight) : List (Nat × ByteArray) → Except (Nat × String) Flight
+  | [] => .ok f
+  | (ty, body) :: ms =>
+    match flightStep serverHs validate f ty body with
+    | .error e => .error e
+    | .ok f' => flightRun serverHs validate f' ms
+
+/-! ## Pure core: after the handshake (RFC 8446 §4.6, §5, §6) -/
+
+/-- What one received record means after the handshake. -/
+inductive ReadEvent where
+  /-- Application data, authenticated under the current key and sequence number. -/
+  | data (content : ByteArray) (d : Dir)
+  /-- Post-handshake handshake bytes. -/
+  | handshake (content : ByteArray) (d : Dir)
+  /-- The peer sent close_notify. -/
+  | closeNotify
+  /-- The peer sent an error alert. -/
+  | peerAlert (level desc : Nat)
+  /-- The transport ended without close_notify (§6.1): possible truncation. -/
+  | truncated
+  /-- Terminate the connection with this alert. -/
+  | fatal (alert : Nat)
+
+/-- Classify one record read after the handshake. `r` is `(outer type, header, body)` or `none`
+    on transport EOF; `hsPending` says a partial handshake message is buffered (§5.1: handshake
+    messages must not be interleaved with other record types). `Conn.read` (client) and
+    `Server.Conn.read` call this on every record. -/
+def readStep (d : Dir) (hsPending : Bool) : Option (Nat × ByteArray × ByteArray) → ReadEvent
+  | none => .truncated
+  | some (ty, hdr, body) =>
+    if ty ≠ 23 then .fatal 10      -- §5: no plaintext records (incl. change_cipher_spec) any more
+    else match d.open hdr body with
+      | .error a => .fatal a
+      | .ok ((c, ity), d') =>
+        if ity = 23 then (if hsPending then .fatal 10 else .data c d')
+        else if ity = 22 then .handshake c d'
+        else if ity = 21 then
+          match parseAlert c with
+          | none => .fatal 50
+          | some (lvl, desc) => if desc = 0 then .closeNotify else .peerAlert lvl desc
+        else .fatal 10
+
+/-- What to do with a post-handshake handshake message. -/
+inductive PostHs where
+  | ignore
+  | keyUpdate (updateRequested : Bool)
+  | fatal (alert : Nat)
+
+/-- §4.6.3 KeyUpdate body: exactly one byte, 0 (`update_not_requested`) or 1
+    (`update_requested`); another value → `illegal_parameter`, another length → `decode_error`. -/
+def parseKeyUpdate (body : ByteArray) : Except Nat Bool :=
+  if body.size ≠ 1 then .error 50
+  else if byteAt body 0 = 0 then .ok false
+  else if byteAt body 0 = 1 then .ok true
+  else .error 47
+
+/-- A post-handshake message of type `ty`; `rest` is what follows it in the buffer. A
+    NewSessionTicket (4) is ignored when `acceptTickets` (client); a KeyUpdate (24) must end its
+    record (§5.1, it precedes a key change); everything else (ClientHello, CertificateRequest,
+    EndOfEarlyData, …) is `unexpected_message`. -/
+def postHandshake (acceptTickets : Bool) (ty : Nat) (body rest : ByteArray) : PostHs :=
+  if ty = 4 ∧ acceptTickets then .ignore
+  else if ty = 24 then
+    if rest.size ≠ 0 then .fatal 10
+    else match parseKeyUpdate body with
+      | .ok r => .keyUpdate r
+      | .error a => .fatal a
+  else .fatal 10
+
+/-! ## IO shell -/
 
 structure Conn where
   host : String
@@ -32,7 +343,10 @@ structure Conn where
   hsbuf : IO.Ref ByteArray
   rd : IO.Ref Dir
   wr : IO.Ref Dir
+  /-- close_notify received: reads return `none`. -/
   closed : IO.Ref Bool
+  /-- A fatal error happened: nothing more is sent or received (§6). -/
+  failed : IO.Ref Bool
   /-- DER certificates the server presented (leaf first). -/
   peerCerts : List ByteArray
   /-- Chain validated against the trust store, hostname matched, CertificateVerify checked. -/
@@ -43,13 +357,20 @@ structure Conn where
 
 def alertName : Nat → String
   | 0 => "close_notify" | 10 => "unexpected_message" | 20 => "bad_record_mac"
-  | 40 => "handshake_failure" | 42 => "bad_certificate" | 47 => "illegal_parameter"
-  | 50 => "decode_error" | 51 => "decrypt_error" | 70 => "protocol_version"
+  | 22 => "record_overflow" | 40 => "handshake_failure" | 42 => "bad_certificate" | 47 => "illegal_parameter"
+  | 48 => "unknown_ca" | 50 => "decode_error" | 51 => "decrypt_error" | 70 => "protocol_version"
   | 71 => "insufficient_security" | 80 => "internal_error" | 109 => "missing_extension"
   | 110 => "unsupported_extension" | 112 => "unrecognized_name" | 120 => "no_application_protocol"
   | n => s!"alert {n}"
 
 def tlsError (msg : String) : IO α := throw <| IO.userError s!"TLS: {msg}"
+
+/-- The error `Conn.read` throws when the transport ends without close_notify (RFC 8446 §6.1):
+    the data received so far may be truncated. -/
+def truncationError : String := "TLS: truncated: connection closed without close_notify"
+
+/-- Is this the truncation error of `Conn.read`? -/
+def isTruncation (e : IO.Error) : Bool := toString e == truncationError
 
 /-- Read one raw record `(type, header, body)`; `none` on clean TCP EOF. -/
 partial def readRecord (sock : TCP.Socket.Client) (rbuf : IO.Ref ByteArray) :
@@ -57,7 +378,7 @@ partial def readRecord (sock : TCP.Socket.Client) (rbuf : IO.Ref ByteArray) :
   let buf ← rbuf.get
   if buf.size ≥ 5 then
     let len := rd16 buf 3
-    if len > 16384 + 256 then tlsError "record overflow"
+    if let some a := checkRecordLen (rd8 buf 0) len then tlsError (alertName a)
     if buf.size ≥ 5 + len then
       rbuf.set (buf.extract (5 + len) buf.size)
       return some (rd8 buf 0, buf.extract 0 5, buf.extract 5 (5 + len))
@@ -109,19 +430,31 @@ partial def readPlainHs (sock : TCP.Socket.Client) (rbuf : IO.Ref ByteArray) (hs
   | none =>
     match ← readRecord sock rbuf with
     | none => tlsError "connection closed during handshake"
-    | some (22, _, b) => readPlainHs sock rbuf (hs ++ b)
+    | some (22, _, b) =>
+      if let some a := checkPlainFragment 22 b then tlsError s!"{alertName a}: empty handshake record"
+      readPlainHs sock rbuf (hs ++ b)
     | some (21, _, b) => tlsError s!"server alert: {alertName (rd8 b 1)}"
-    | some (20, _, _) => readPlainHs sock rbuf hs
-    | some (t, _, _) => tlsError s!"unexpected record type {t} before ServerHello"
+    | some (20, _, b) =>
+      unless isCompatCCS b do tlsError "unexpected_message: bad change_cipher_spec"
+      readPlainHs sock rbuf hs
+    | some (t, _, _) => tlsError s!"unexpected_message: record type {t} before ServerHello"
+
+/-- Read a ServerHello-type message; it must end its record (§5.1: it precedes a key change). -/
+def readServerHello (sock : TCP.Socket.Client) (rbuf : IO.Ref ByteArray) :
+    IO (ServerHello × ByteArray) := do
+  let (ty, body, rest) ← readPlainHs sock rbuf ByteArray.empty
+  if ty != 2 then tlsError s!"unexpected_message: expected ServerHello, got handshake type {ty}"
+  if rest.size != 0 then
+    tlsError "unexpected_message: ServerHello does not end its record (RFC 8446 §5.1)"
+  match Parser.run parseServerHello body with
+  | .ok sh => return (sh, body)
+  | .error e => tlsError s!"decode_error: bad ServerHello: {e}"
 
 /-- An ephemeral key for one group: `(group, public share, shared-secret function)`. -/
 def mkShare (group : Nat) : IO (Nat × ByteArray × (ByteArray → Option ByteArray)) := do
   let rnd ← IO.getRandomBytes 32
   if group == GROUP_X25519 then
-    return (group, X25519.publicKey rnd, fun peer =>
-      if peer.size != 32 then none else
-      let z := X25519.x25519 rnd peer
-      if z == zeros 32 then none else some z)
+    return (group, X25519.publicKey rnd, x25519Shared rnd)
   else if group == GROUP_SECP256R1 then
     let (d, pub) := EC.p256Keygen rnd
     return (group, pub, EC.p256Shared d)
@@ -129,7 +462,9 @@ def mkShare (group : Nat) : IO (Nat × ByteArray × (ByteArray → Option ByteAr
 
 /-- Open a TLS 1.3 connection to `host:port`.
     The server must present a certificate chain that `X509.validate` accepts against `trust`
-    (system roots by default) and a valid CertificateVerify signature, unless `insecure`. -/
+    (system roots by default) and a valid CertificateVerify signature, unless `insecure`.
+    Protocol decisions: `helloStep` on each ServerHello, `flightStep` on each message of the
+    encrypted flight, `Dir.open` on each protected record, `Dir.seal` for our Finished. -/
 def connect (host : String) (port : UInt16 := 443) (trust : Option TrustStore := none)
     (insecure : Bool := false) : IO Conn := do
   let store ← if insecure then pure { roots := [] } else match trust with
@@ -144,113 +479,96 @@ def connect (host : String) (port : UInt16 := 443) (trust : Option TrustStore :=
   let mut ch := clientHello random sid (group, pub) host
   sendRaw sock (u8 22 ++ be16 0x0301 ++ be16 ch.size ++ ch)
   let mut transcript := ch
-  let (ty, body, rest) ← readPlainHs sock rbuf ByteArray.empty
-  if ty != 2 then tlsError s!"expected ServerHello, got handshake type {ty}"
-  let mut sh ← match Parser.run parseServerHello body with
-    | .ok sh => pure sh
-    | .error e => tlsError s!"bad ServerHello: {e}"
-  let mut shBody := body
-  let mut leftover := rest
-  -- HelloRetryRequest: one retry with the group the server asked for
-  if sh.isHRR then
-    if sh.keyShareGroup == group then tlsError "HelloRetryRequest for a group we already sent"
-    let (g, p, f) ← mkShare sh.keyShareGroup
-    group := g; pub := p; sharedOf := f
-    transcript := messageHash ch ++ hsMsg 2 body
-    ch := clientHello random sid (group, pub) host sh.cookie
-    sendRaw sock (ofHex "140303000101")   -- middlebox-compat CCS
+  let mut sentCCS := false
+  let (sh1, body1) ← readServerHello sock rbuf
+  let mut sh := sh1
+  let mut shBody := body1
+  match helloStep sid group none sh1 with
+  | .abort a => tlsError s!"{alertName a}: ServerHello rejected"
+  | .proceed => pure ()
+  | .retry g cookie =>
+    -- HelloRetryRequest: one retry, with a new share only if the group changed (§4.1.2)
+    if g != group then
+      let (g', p, f) ← mkShare g
+      group := g'; pub := p; sharedOf := f
+    transcript := messageHash ch ++ hsMsg 2 body1
+    ch := clientHello random sid (group, pub) host cookie
+    sendRaw sock (ofHex "140303000101")   -- middlebox-compat CCS (Appendix D.4)
+    sentCCS := true
     sendRaw sock (u8 22 ++ be16 0x0303 ++ be16 ch.size ++ ch)
     transcript := transcript ++ ch
-    let (ty2, body2, rest2) ← readPlainHs sock rbuf leftover
-    if ty2 != 2 then tlsError s!"expected ServerHello, got handshake type {ty2}"
-    sh ← match Parser.run parseServerHello body2 with
-      | .ok sh2 => pure sh2
-      | .error e => tlsError s!"bad ServerHello: {e}"
-    if sh.isHRR then tlsError "second HelloRetryRequest"
-    shBody := body2; leftover := rest2
-  if sh.version != 0x0304 then tlsError "server did not negotiate TLS 1.3"
-  if sh.cipherSuite != TLS_CHACHA20_POLY1305_SHA256 then
-    tlsError s!"server chose unsupported cipher suite 0x{String.ofList (Nat.toDigits 16 sh.cipherSuite)}"
-  if sh.keyShareGroup != group then tlsError "server key_share group mismatch"
-  let some shared := sharedOf sh.keyShare | tlsError "invalid server key share"
+    let (sh2, body2) ← readServerHello sock rbuf
+    match helloStep sid group (some sh1) sh2 with
+    | .proceed => sh := sh2; shBody := body2
+    | .abort a => tlsError s!"{alertName a}: ServerHello after HelloRetryRequest rejected"
+    | .retry .. => tlsError "unexpected_message: second HelloRetryRequest"
+  let some shared := sharedOf sh.keyShare | tlsError "illegal_parameter: invalid server key share"
   transcript := transcript ++ hsMsg 2 shBody
   let secrets := handshakeSecrets shared transcript
-  let sKeys := trafficKeys secrets.serverHs
-  let cKeys := trafficKeys secrets.clientHs
+  let now ← unixNow
+  let validate : Option (List ByteArray → Except String X509.Cert) :=
+    if insecure then none else some (fun certs => X509.validate store.roots certs host now)
   -- Encrypted server flight: EncryptedExtensions, Certificate, CertificateVerify, Finished
-  let mut buf := leftover
-  let mut seq := 0
-  let mut certs : List ByteArray := []
-  let mut leaf : Option X509.Cert := none
-  let mut cvOk := false
-  let mut done := false
-  while !done do
+  let mut rd := Dir.ofSecret secrets.serverHs
+  let mut buf := ByteArray.empty
+  let mut f : Flight := { transcript }
+  while f.st != .connected do
     match parseHs buf with
     | some (ty, body, rest) =>
-      let msg := hsMsg ty body
       buf := rest
-      match ty with
-      | 8 => transcript := transcript ++ msg
-      | 11 =>
-        certs := (Parser.run parseCertificate body).toOption.getD []
-        unless insecure do
-          match X509.validate store.roots certs host (← unixNow) with
-          | .ok l => leaf := some l
-          | .error e => tlsError s!"certificate verify failed: {e}"
-        transcript := transcript ++ msg
-      | 15 =>
-        unless insecure do
-          let some l := leaf | tlsError "CertificateVerify without a validated certificate"
-          let some (scheme, sig) := (Parser.run parseCertVerify body).toOption
-            | tlsError "malformed CertificateVerify"
-          unless X509.verifyCertificateVerify l.key scheme sig (SHA256.hash transcript) do
-            tlsError s!"CertificateVerify signature invalid (scheme 0x{String.ofList (Nat.toDigits 16 scheme)})"
-          cvOk := true
-        transcript := transcript ++ msg
-      | 20 =>
-        unless insecure || cvOk do tlsError "server did not prove possession of its key"
-        if !ctEq body (finishedVerify secrets.serverHs transcript) then
-          tlsError "server Finished MAC mismatch"
-        transcript := transcript ++ msg
-        done := true
-      | 13 => tlsError "server requested a client certificate (unsupported)"
-      | t => tlsError s!"unexpected handshake message {t}"
+      match flightStep secrets.serverHs validate f ty body with
+      | .ok f' => f := f'
+      | .error (a, msg) =>
+        let hint := if ty == 13 then " (CertificateRequest: client certificates are not supported)"
+          else ""
+        tlsError s!"{alertName a}: {msg}{hint}"
     | none =>
       match ← readRecord sock rbuf with
       | none => tlsError "connection closed during handshake"
-      | some (20, _, _) => pure ()
+      | some (20, _, b) =>
+        unless isCompatCCS b do tlsError "unexpected_message: bad change_cipher_spec"
       | some (21, _, b) => tlsError s!"server alert: {alertName (rd8 b 1)}"
       | some (23, hdr, body) =>
-        match openRecord sKeys.key sKeys.iv seq hdr body with
-        | none => tlsError "handshake record failed to decrypt"
-        | some (content, ity) =>
-          seq := seq + 1
+        match rd.open hdr body with
+        | .error a => tlsError s!"{alertName a} in handshake record"
+        | .ok ((content, ity), rd') =>
+          rd := rd'
           if ity == 22 then buf := buf ++ content
           else if ity == 21 then tlsError s!"server alert: {alertName (rd8 content 1)}"
-          else tlsError s!"unexpected inner type {ity} during handshake"
-      | some (t, _, _) => tlsError s!"unexpected record type {t}"
+          else tlsError s!"unexpected_message: inner type {ity} during handshake"
+      | some (t, _, _) => tlsError s!"unexpected_message: record type {t}"
+  -- §5.1: the Finished precedes a key change, so it must end its record
+  if buf.size != 0 then
+    tlsError "unexpected_message: data after the server Finished in the same record (RFC 8446 §5.1)"
   -- Client: middlebox-compat CCS (unless already sent), then Finished
-  sendRaw sock (ofHex "140303000101")
-  let cfin := hsMsg 20 (finishedVerify secrets.clientHs transcript)
-  sendRaw sock (sealRecord cKeys.key cKeys.iv 0 22 cfin)
-  let (cAp, sAp) := appSecrets secrets.master transcript
+  unless sentCCS do sendRaw sock (ofHex "140303000101")
+  let cfin := hsMsg 20 (finishedVerify secrets.clientHs f.transcript)
+  let some (cfinRec, _) := (Dir.ofSecret secrets.clientHs).seal 22 cfin
+    | tlsError "internal_error"
+  sendRaw sock cfinRec
+  let (cAp, sAp) := appSecrets secrets.master f.transcript
   return {
     host, sock, rbuf
-    hsbuf := ← IO.mkRef buf
+    hsbuf := ← IO.mkRef ByteArray.empty
     rd := ← IO.mkRef (Dir.ofSecret sAp)
     wr := ← IO.mkRef (Dir.ofSecret cAp)
     closed := ← IO.mkRef false
-    peerCerts := certs
+    failed := ← IO.mkRef false
+    peerCerts := f.certs
     verified := !insecure
-    leaf
+    leaf := f.leaf
     group := if group == GROUP_X25519 then "X25519" else "P-256" }
 
 namespace Conn
 
+/-- Protect and send one record (`Dir.seal`); refused after a fatal error (§6). -/
 def sendRecord (c : Conn) (ty : UInt8) (content : ByteArray) : IO Unit := do
+  if ← c.failed.get then tlsError "connection failed; nothing more may be sent"
   let d ← c.wr.get
-  sendRaw c.sock (sealRecord d.keys.key d.keys.iv d.seq ty content)
-  c.wr.set { d with seq := d.seq + 1 }
+  let some (r, d') := d.seal ty content
+    | do c.failed.set true; tlsError "sequence numbers exhausted"
+  sendRaw c.sock r
+  c.wr.set d'
 
 def write (c : Conn) (data : ByteArray) : IO Unit := do
   let mut off := 0
@@ -261,51 +579,60 @@ def write (c : Conn) (data : ByteArray) : IO Unit := do
 
 def writeString (c : Conn) (s : String) : IO Unit := c.write s.toUTF8
 
-/-- Handle post-handshake messages (NewSessionTicket, KeyUpdate). -/
+/-- Handle post-handshake messages (NewSessionTicket, KeyUpdate) through `postHandshake`. -/
 partial def handlePostHandshake (c : Conn) : IO Unit := do
   match parseHs (← c.hsbuf.get) with
   | none => pure ()
   | some (ty, body, rest) =>
     c.hsbuf.set rest
-    match ty with
-    | 4 => pure ()  -- NewSessionTicket: no resumption support, ignore
-    | 24 =>         -- KeyUpdate
+    match postHandshake true ty body rest with
+    | .ignore => pure ()  -- NewSessionTicket: no resumption support, ignore
+    | .keyUpdate requested =>
       c.rd.modify fun d => Dir.ofSecret (nextTrafficSecret d.secret)
-      if rd8 body 0 == 1 then
-        c.sendRecord 22 (hsMsg 24 (u8 0))
+      if requested then
+        c.sendRecord 22 (hsMsg 24 (u8 0))   -- sent under the old key, then switch (§4.6.3)
         c.wr.modify fun d => Dir.ofSecret (nextTrafficSecret d.secret)
-    | t => tlsError s!"unexpected post-handshake message {t}"
+    | .fatal a =>
+      c.failed.set true
+      tlsError s!"{alertName a}: post-handshake message {ty}"
     handlePostHandshake c
 
-/-- Next chunk of application data; `none` once the peer has closed. -/
+/-- Next chunk of application data; `none` once the peer has sent close_notify.
+
+**Contract** (LeanBrowse relies on it): `read` returns `none` ONLY after a real close_notify (an
+authenticated alert record, `readStep` = `closeNotify`; `Requirements.T9_read_contract`). Every
+other end of the stream throws: transport EOF without close_notify (`truncationError`, RFC 8446
+§6.1), bad record MAC, a received alert other than close_notify, a decode error, a too-long
+record, or any other fatal error. After a throw nothing more is read or sent. -/
 partial def read (c : Conn) : IO (Option ByteArray) := do
   if ← c.closed.get then return none
-  match ← readRecord c.sock c.rbuf with
-  | none => c.closed.set true; return none
-  | some (20, _, _) => c.read
-  | some (23, hdr, body) =>
-    let d ← c.rd.get
-    match openRecord d.keys.key d.keys.iv d.seq hdr body with
-    | none => tlsError "bad_record_mac"
-    | some (content, ity) =>
-      c.rd.set { d with seq := d.seq + 1 }
-      match ity with
-      | 23 => if content.size == 0 then c.read else return some content
-      | 22 => c.hsbuf.modify (· ++ content); handlePostHandshake c; c.read
-      | 21 =>
-        if rd8 content 1 == 0 then c.closed.set true; return none
-        tlsError s!"server alert: {alertName (rd8 content 1)}"
-      | t => tlsError s!"unexpected inner content type {t}"
-  | some (t, _, _) => tlsError s!"unexpected record type {t}"
+  if ← c.failed.get then tlsError "connection failed"
+  let r ← try readRecord c.sock c.rbuf catch e => do c.failed.set true; throw e
+  let d ← c.rd.get
+  match readStep d ((← c.hsbuf.get).size != 0) r with
+  | .data content d' =>
+    c.rd.set d'
+    if content.size == 0 then c.read else return some content
+  | .handshake content d' =>
+    c.rd.set d'
+    c.hsbuf.modify (· ++ content)
+    handlePostHandshake c
+    c.read
+  | .closeNotify => c.closed.set true; return none
+  | .peerAlert _ desc => c.failed.set true; tlsError s!"server alert: {alertName desc}"
+  | .truncated => c.failed.set true; throw <| IO.userError truncationError
+  | .fatal a => c.failed.set true; tlsError (alertName a)
 
-/-- Read until the peer closes. -/
+/-- Read until the peer sends close_notify (throws `truncationError` on EOF without it). -/
 partial def readAll (c : Conn) (acc : ByteArray := ByteArray.empty) : IO ByteArray := do
   match ← c.read with
   | some d => c.readAll (acc ++ d)
   | none => return acc
 
+/-- Send close_notify (unless the connection failed) and shut the socket down. -/
 def close (c : Conn) : IO Unit := do
-  try c.sendRecord 21 (ofHex "0100") catch _ => pure ()
+  unless ← c.failed.get do
+    try c.sendRecord 21 (ofHex "0100") catch _ => pure ()
   try (c.sock.shutdown).block catch _ => pure ()
 
 end Conn
