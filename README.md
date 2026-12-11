@@ -171,8 +171,8 @@ Certificates: ECDSA P-256 keys (signed with `ecdsa_secp256r1_sha256`, determinis
 nonces) or RSA keys (`rsa_pss_rsae_sha256`), from PEM (`PRIVATE KEY`, `EC PRIVATE KEY`,
 `RSA PRIVATE KEY`; not encrypted). `Identity.ofPem` checks that the key is a consistent key pair
 (RSA: `n = p·q`, `e·d ≡ 1 mod lcm(p−1, q−1)`; P-256: public point `= d·G`), that its public half
-is the leaf certificate's key, and that a test signature passes the client's verifier. Every
-CertificateVerify is checked with the client's verifier before it is sent. The callback receives
+is the leaf certificate's key, and that a test signature passes LeanTLS's own verifier. Every
+CertificateVerify is checked with LeanTLS's own verifier before it is sent. The callback receives
 the SNI name, so different names can get different certificates. The server's `Conn.read` follows
 the client's close_notify rule: `some none` only after close_notify.
 
@@ -187,15 +187,15 @@ the client's close_notify rule: `some none` only after close_notify.
 | P-256 / P-384 | `EC.lean` | ECDSA verification, P-256 ECDH, fixed-iteration scalar multiplication (`smulFixed`) for secret scalars |
 | RSA verification | `RSA.lean` | PKCS#1 v1.5 and PSS (RFC 8017) |
 | DER / ASN.1 | `ASN1.lean` | offset-based, total, bounds proved |
-| X.509 path validation | `X509.lean` | chain to system roots; validity dates; issuers must be CAs with keyCertSign (where keyUsage is present) and respect pathLenConstraint (RFC 5280 §4.2.1.9); unknown critical extensions rejected; hostname (RFC 6125); at most 8 extra certificates and `9·(8+R)` signature checks per chain; CertificateVerify |
+| X.509 path validation | `X509.lean` | chain to system roots; validity dates; issuers must be CAs with keyCertSign (where keyUsage is present) and respect pathLenConstraint (RFC 5280 §4.2.1.9); unknown critical extensions rejected; hostname (RFC 6125) and IP address (iPAddress entries only); leaf keyUsage must allow digitalSignature; RSASSA-PSS certificate signatures (RFC 4055); at most 8 extra certificates and `9·(8+R)` signature checks per chain; CertificateVerify |
 | Record layer, handshake framing | `Record.lean` | RFC 8446 §5, §4 |
 | Key schedule | `KeySchedule.lean` | RFC 8446 §7 |
-| Handshake messages | `Messages.lean` | ClientHello, ServerHello, HelloRetryRequest, Certificate, CertificateVerify |
+| Handshake messages | `Messages.lean`, `IP.lean` | ClientHello (no SNI for IP literals), ServerHello, HelloRetryRequest, Certificate, CertificateVerify; parsers refuse trailing bytes |
 | Client (pure core + IO) | `Client.lean` | pure decision functions (`helloStep`, `flightStep`, `readStep`, `postHandshake`, `Dir.seal`/`Dir.open`); `Std.Async` TCP/DNS, trust store, KeyUpdate, close_notify |
 | Signing, private keys | `Sign.lean` | ECDSA P-256 with RFC 6979 nonces (blinded inversion), RSA-PSS (base blinding), key-pair checks on load, verify-after-sign, PKCS#8 / SEC1 / PKCS#1 PEM |
-| Server handshake (pure) | `ServerMessages.lean` | ClientHello parsing, negotiation, ServerHello … Finished |
-| Server connection (IO) | `Server.lean` | `Std.Async`, caller-supplied transport, SNI, KeyUpdate, close_notify |
-| RFC 8446 requirements | `Requirements.lean` | T1–T26: MUST-level sentences as theorems about the functions above |
+| Server handshake (pure) | `ServerMessages.lean` | ClientHello parsing, negotiation (accept, HelloRetryRequest or alert), ServerHello … Finished |
+| Server connection (IO) | `Server.lean` | `Std.Async`, caller-supplied transport, SNI, HelloRetryRequest, early data skipped, sealed alerts, KeyUpdate, close_notify |
+| RFC 8446 requirements | `Requirements.lean` | T1–T27: MUST-level sentences as theorems about the functions above |
 | Specs | `LeanTLS/Spec/*.lean` | known-answer vectors (`Kernel`, `Native`, `RFC8448`, `Signatures`, `X509`, `Server`) and general properties (`X509Props`, `KeysProps`) |
 | URL parsing and resolution | `LeanBrowse/Url.lean` | RFC 3986 §5.2 |
 | Chunked transfer coding | `Chunked.lean` | RFC 9112 §7.1 |
@@ -210,17 +210,22 @@ tools that analyse the root package, such as VeriLib, see both.
 The only cipher suite is `TLS_CHACHA20_POLY1305_SHA256`. Key exchange is X25519, or P-256 after a
 HelloRetryRequest. Accepted server signatures:
 - **CertificateVerify:** ECDSA P-256/P-384 and RSA-PSS.
-- **Certificates:** the same, plus RSA PKCS#1 v1.5.
+- **Certificates:** the same, plus RSA PKCS#1 v1.5 and RSASSA-PSS with RFC 4055 parameters
+  (SHA-256/384/512, MGF1 with the same hash, any salt length; RSA keys with the rsaEncryption
+  OID only, so no rsa_pss_pss).
 
 Tested against Cloudflare, Google, GitHub, Wikipedia, Hacker News, example.com and lean-lang.org
 (certificate chains validated against the system roots; lbrowse shows each page complete, including
 Google's, which closes without close_notify). Also tested against `openssl s_server`, with HelloRetryRequest, RSA-PSS, a wrong hostname,
-an expired certificate and an untrusted root (each accepted or rejected as it should be).
+an expired certificate and an untrusted root (each accepted or rejected as it should be). The test
+logs are not in the repository.
 
 The server accepts TLS 1.3 only (a TLS 1.2 client gets `protocol_version`), with ChaCha20-Poly1305
-and an X25519 or P-256 key share; there is no HelloRetryRequest, so a client that sends neither
-share fails. Tested with curl, OpenSSL `s_client` (X25519, P-256, ECDSA and RSA certificates),
-Python's `ssl` and Go's `crypto/tls`.
+and an X25519 or P-256 key share. A client that lists X25519 or P-256 in supported_groups but sent
+no usable share gets a HelloRetryRequest for that group (stateful, no cookie). Offered early data
+is skipped (up to 64 KiB), never accepted. Tested with curl, OpenSSL `s_client` (X25519, P-256,
+`-groups P-384:P-256` through a HelloRetryRequest, ECDSA and RSA certificates), Python's `ssl` and
+Go's `crypto/tls`.
 
 ## What's proved
 
@@ -251,30 +256,44 @@ theorem quantifies over every key, message, byte string, certificate or URL. Unl
 
 ### RFC 8446 requirements (`LeanTLS/Requirements.lean`, for all inputs)
 
-The MUST-level sentences of RFC 8446 that apply to LeanTLS are stated as theorems, T1–T26, about
+The MUST-level sentences of RFC 8446 that apply to LeanTLS are stated as theorems, T1–T27, about
 the pure functions the client and server connection code calls. Each theorem's docstring quotes
 the RFC sentence. The per-sentence table is [`docs/rfc8446-musts.csv`](docs/rfc8446-musts.csv);
 counts and gaps are in [`docs/rfc8446-coverage.md`](docs/rfc8446-coverage.md). Of the 318
-MUST-level sentences, 121 do not apply (PSK, 0-RTT, client certificates, TLS 1.2, ...), 113 are
-proved, 75 are implemented but not proved (mostly because the behaviour is in IO), and 9 are not
-implemented (among them TLS_AES_128_GCM_SHA256 and the server sending a HelloRetryRequest).
+MUST-level sentences, 116 do not apply (PSK, 0-RTT, client certificates, TLS 1.2, ...), 120 are
+proved, 73 are implemented but not proved (mostly because the behaviour is in IO), and 9 are not
+implemented (among them TLS_AES_128_GCM_SHA256, signature_algorithms_cert and the client's empty
+Certificate).
 
 - **Record layer:** the nonce is `iv XOR seq` (T1). Each direction has its own sequence number,
   which starts at 0, increases by one per record and refuses to wrap, so no nonce repeats (T2).
-  Length limits give record_overflow (T3). Plaintext is released only if the Poly1305 tag equals
+  Every write goes through `Dir.sealAll` (`sealAll_spec`), and any sequence of writes on a
+  connection, each keeping the direction the previous one returned, uses strictly increasing
+  sequence numbers with at most 2^14 bytes per record (`T2_writes`, `T7_sent_length`). Length
+  limits give record_overflow (T3). Plaintext is released only if the Poly1305 tag equals
   the recomputed one, byte for byte (T4). Inner-plaintext, change_cipher_spec and empty-fragment
   rules hold (T5–T8).
-- **Closure:** `Conn.read` returns `none` only after an authenticated close_notify; EOF without
-  close_notify is a distinct truncation error (T9, §6.1).
+- **Closure:** both `read`s dispatch on the pure `readOutcome`: end-of-data only after an
+  authenticated close_notify, EOF without close_notify is a distinct truncation error, and while a
+  handshake message is partly received no other record type is accepted (T9, §5.1, §6.1).
+- **Alerts:** the pure steps decide which alert each error gets (`helloStep`, `flightStep`,
+  `checkHsCCS`, `readOutcome_alert`: an alert only for an error this side detected). Both sides
+  send it, best effort: plaintext before keys (the server: before it sent its ServerHello),
+  sealed under the current key afterwards (`T7_alert_sealed`, `T27_alerts`). Sending is IO.
 - **Client handshake:** a ServerHello or HelloRetryRequest is accepted only after the version,
   session id, cipher suite, compression and extension checks, and the downgrade-sentinel and HRR
   rules (T12–T14, T19). The client reaches the connected state only on EncryptedExtensions,
-  Certificate, CertificateVerify, Finished, in that order (T15). On that path the chain was
+  Certificate, CertificateVerify, Finished, in that order (T15). On that path, unless
+  certificate checks are switched off (`--insecure`, `insecure := true`), the chain was
   non-empty and accepted by `X509.validate`; the CertificateVerify verified under the leaf key,
   over the right transcript, with an RSA-PSS or ECDSA scheme; and the Finished equals
   `HMAC(finished_key, transcript hash)` (T15–T18).
 - **Server:** `serverChoice` accepts only a well-formed TLS 1.3 ClientHello whose offer includes
-  our suite, our signature scheme and a usable key share (T23). The flight is
+  our suite, our signature scheme and a usable key share (T23). It answers a HelloRetryRequest
+  exactly when supported_groups lists X25519 or P-256 but no usable share was sent (T23d), and
+  then accepts only a second ClientHello with one share for that group and no early_data (T23e).
+  Records that fail to decrypt while early data was offered are skipped up to 64 KiB (T23f). The
+  flight is
   EncryptedExtensions, Certificate, CertificateVerify, Finished, signed with the negotiated scheme
   (T24, T25). Only a correct client Finished completes the handshake (T26).
 - **Key schedule:** HKDF-Expand-Label and the key schedule match the RFC 8446 §7 formulas
@@ -284,7 +303,8 @@ implemented (among them TLS_AES_128_GCM_SHA256 and the server sending a HelloRet
 
 - `X509.validate_sound`: every chain `validate` accepts is a `ValidPath`. The leaf is the first
   certificate sent; it is inside its validity period, has no unknown critical extension, names
-  the host and allows serverAuth. Above it is a path of at most 8 certificates the server sent,
+  the host (an IP address host only by an iPAddress entry with the same bytes, `nameOk_ip`), allows
+  serverAuth and, if it has keyUsage, digitalSignature. Above it is a path of at most 8 certificates the server sent,
   each one signed by the next one's key with matching names. Every issuer is a CA (`cA=TRUE`,
   `keyCertSign` if `keyUsage` is present), inside its validity period, without unknown critical
   extensions, and with `pathLenConstraint` at least the number of intermediates below it. The top
@@ -295,8 +315,12 @@ implemented (among them TLS_AES_128_GCM_SHA256 and the server sending a HelloRet
 - `X509.hostMatches_iff`: the exact hostname rule. A certificate name matches a host iff, after
   ASCII lowercasing and dropping one trailing dot, either the name has no `*` or empty label and
   equals the host, or the name is `*.rest` with `rest` having at least two labels (none `*` or
-  empty) and the host is one non-empty label, then `.`, then `rest`. No IP-address or IDN rules:
-  an IP host is compared like a DNS name.
+  empty) and the host is one non-empty label, then `.`, then `rest`. No IDN rules. IP hosts do
+  not go through this rule at all (`nameOk_ip`, `nameOk_dns`).
+- `X509.parseExts_unknownCritical`: every critical extension other than basicConstraints,
+  keyUsage, subjectAltName and extendedKeyUsage ends up in `unknownCritical`, so a critical
+  nameConstraints rejects its CA. `X509.bcCA_iff`: `cA` is the value of the BOOLEAN, so an
+  explicit `cA=FALSE` is not a CA.
 - `X509.matchLabels_wild_suffix`, `matchLabels_wild_one`, `matchLabels_wild_not_parent`,
   `matchLabels_wild_tld`: a wildcard stands for exactly one non-empty label, the other labels
   must be the pattern's, it never matches the bare parent domain, and `*.com` matches nothing.
@@ -311,9 +335,9 @@ implemented (among them TLS_AES_128_GCM_SHA256 and the server sending a HelloRet
   consistent key pair (`PrivKey.KeyOk`: RSA `n = p·q`, `3 ≤ e < n`, `1 ≤ d < n`,
   `e·d ≡ 1 mod lcm(p−1, q−1)`; P-256 `1 ≤ d < n` and the public point is `d·G` and on the curve),
   its public half is the leaf certificate's key, a load-time self-test signature verified, and
-  every CertificateVerify the identity produces passes the client's verifier with the leaf key.
-- `Sign.certVerify_verifies`: the server checks each signature with the client's verifier before
-  sending it, so it never sends one the client's verifier would reject (and a faulty computation
+  every CertificateVerify the identity produces passes LeanTLS's own verifier with the leaf key.
+- `Sign.certVerify_verifies`: the server checks each signature with LeanTLS's own verifier before
+  sending it, so it never sends one LeanTLS's own verifier would reject (and a faulty computation
   is never sent out). T24 then fixes where that signature goes in the flight.
 - Side-channel hardening changes nothing functionally:
   - `EC.Curve.smulFixed_eq_smul`: the fixed-iteration scalar multiplication returns exactly the
@@ -322,6 +346,8 @@ implemented (among them TLS_AES_128_GCM_SHA256 and the server sending a HelloRet
     scalar, each one doubling and one addition.
   - `Sign.ecdsaSign_eq_ref`: the hardened ECDSA signer (fixed-iteration `k·G`, blinded `k⁻¹`)
     returns exactly what the unhardened signer returned, for every key and digest.
+    `Sign.ecdsaSign_def` pins the signer's code to `smulFixed` (Lean cannot forbid a call to the
+    variable-time `smul`; this theorem breaks if the signer is changed to use it).
   - `Sign.pssSign_eq_ref`, `blindedPow_eq`: blinded RSA-PSS signing returns the same signature as
     unblinded signing. `RSA.powMod_eq`: `powMod b e m = b ^ e % m`.
 - Signature verification soundness (`Spec/KeysProps.lean`):
@@ -331,9 +357,11 @@ implemented (among them TLS_AES_128_GCM_SHA256 and the server sending a HelloRet
     the curve (P-256 ECDH key shares go through the same `decodePoint`).
   - `vp1_sound`, `verifyPkcs1_sound`: an accepted PKCS#1 v1.5 signature has exactly `k` bytes, is
     `< n`, and `s^e mod n` is exactly the EMSA-PKCS1-v1_5 encoding.
-  - `verifyPss_sound`: an accepted RSA-PSS signature passes every check of RFC 8017 §9.1.2
-    (length, trailer `0xbc`, zero top bits, zero padding then `0x01`,
-    `H = Hash(0⁸ ‖ mHash ‖ salt)`).
+  - `verifyPssSalt_sound`, `verifyPss_sound`: an accepted RSA-PSS signature (any salt length;
+    the hash length for CertificateVerify) passes every check of RFC 8017 §9.1.2 (length,
+    trailer `0xbc`, zero top bits, zero padding then `0x01`, `H = Hash(0⁸ ‖ mHash ‖ salt)`).
+  - `Requirements.cv_scheme_table`: which curve and hash each CertificateVerify scheme uses
+    (0x0403 P-256/SHA-256, 0x0503 P-384/SHA-384, 0x0804/0x0805/0x0806 PSS with SHA-256/384/512).
   - `ctEq_true_eq`: the constant-flow comparison returns `true` only for equal arrays.
 
 ### LeanBrowse (`lbrowse`, for all inputs)
@@ -358,6 +386,10 @@ implemented (among them TLS_AES_128_GCM_SHA256 and the server sending a HelloRet
   - `readLoopStep_broken_incomplete`, `finishRead_broken`: a broken read (TLS: EOF without
     close_notify, bad record, alert, ...) is reported only while the framing does not yet say the
     response is complete, and a broken read is never shown as a page: that is a truncation.
+  - `readLoopStep_failed_complete`: a failed read after the bytes already hold a complete
+    response (a chunked response followed by stray bytes, for example) ends the page as
+    complete. `readResultOf_error`, `readResultOf_closed`: `tlsReadResponse` maps every TLS read
+    error to a failed read, and only `none` (close_notify) to a clean close.
   - `closeDelimited_not_complete`: a body with neither length nor chunking is never complete by
     framing, so it is shown only after a clean end (`ReadEnd.closed`: TLS close_notify, or TCP EOF
     for plain http). `finishRead_ok`: a page is accepted only if `parseResponse` accepts all the
@@ -368,13 +400,15 @@ implemented (among them TLS_AES_128_GCM_SHA256 and the server sending a HelloRet
 - `requestTarget_no_dot_segments` (with `requestTarget_no_dotdot`): for every URL, typed, linked or
   redirected to, the path lbrowse requests has no `.` or `..` segment and no percent-encoded
   spelling of one (`%2e`, `.%2e`, `%2e.`, `%2e%2e` in any case). "Path" means the part of the
-  request-target before the first `?`; the query is sent unchanged. `removeDots_no_dotdot` and
+  request-target before the first `?`; the query is sent unchanged.
+  `requestTarget_no_dot_spellings` lists the spellings explicitly. `removeDots_no_dotdot` and
   `removeDots_no_dot` are facts about the segment-list helper.
 - `requestTarget_no_crlf`, `normalizePath_visible`, `cleanHost_no_crlf`: the request-target is
   visible ASCII (space, CR, LF, controls and non-ASCII are percent-encoded), and the `Host:` value
   contains only letters, digits, `-`, `.` and `_`. Text from a URL cannot add a header line or
   break the request line.
-- `Html.render_no_control`: the rendered title, lines and link targets contain no C0 control,
+- `Html.render_no_control`, `Term.isControl_iff` (the controls are U+0000–U+001F and
+  U+007F–U+009F): the rendered title, lines and link targets contain no C0 control,
   DEL or C1 control (ESC, CSI, OSC, BEL, CR, LF, ...) except TAB. Controls in text are shown as
   visible stand-ins (`␛`, `␇`, `�`, ...), and link targets drop them.
 - `Term.Doc.plain_ok`, `screen_safe`, `dump_safe`: everything lbrowse prints is a `Doc`, a list of
@@ -402,7 +436,11 @@ implemented (among them TLS_AES_128_GCM_SHA256 and the server sending a HelloRet
   flipped signature bit. Chains made with OpenSSL: Root → A(pathLen 0) → B(CA) → leaf is rejected
   and Root → A(pathLen 0) → leaf accepted, in any order and with extra certificates; an issuer
   without the CA bit, an expired intermediate and a root impostor (right name, other key) are
-  rejected; eight mutually issuing CA certificates are rejected quickly. RFC 8448's
+  rejected; eight mutually issuing CA certificates are rejected quickly. A CA with a critical
+  nameConstraints, an explicit `cA=FALSE` issuer, a clientAuth-only leaf, a leaf whose keyUsage
+  lacks digitalSignature, and a dNSName "127.0.0.1" for the host 127.0.0.1 are rejected; iPAddress
+  entries (IPv4 and IPv6) and RSASSA-PSS chains (SHA-256/384/512, salt 20 and hash length) are
+  accepted, a flipped PSS signature bit is not. RFC 8448's
   CertificateVerify verifies. RFC 6125 hostname cases and P-256 key agreement.
 - `LeanTLS/Spec/Server.lean` (kernel-checked): the RFC 6979 §A.2.5 vector for ECDSA P-256 /
   SHA-256 through the hardened signer, and the DER encoding parses back; keys a broken loader
@@ -415,7 +453,7 @@ implemented (among them TLS_AES_128_GCM_SHA256 and the server sending a HelloRet
 - `LeanTLS/Spec/KeysProps.lean` (`native_decide`): OpenSSL-made RSA and P-256 test keys and
   certificates load; an RSA key with one changed byte in `d` and crossed certificate/key pairs are
   rejected; `smulFixed` computes OpenSSL's public point; an RSA-PSS CertificateVerify passes the
-  client's verifier.
+  LeanTLS's own verifier.
 - `LeanBrowse/Spec/Examples.lean`: URL resolution, chunked decoding, HTTP response parsing, the
   read loop's stop rule (Content-Length, chunked, short body, close-delimited) and HTML rendering,
   with one case for each closed hole: a short `Content-Length` body, unterminated chunked bodies,
@@ -432,15 +470,26 @@ work on `String`s, which the kernel does not evaluate.
 
 - **The IO is not verified.** The theorems are about pure functions; that the connection code,
   the server and the browser's read loop call them and act on their answers is visible in the
-  code but not proved. This covers sending the second ClientHello, installing keys, refusing I/O
-  after a fatal error, the alerts the server sends, and that lbrowse prints only through
-  `Term.emit`/`Term.emitErr`.
+  code but not proved. This covers sending the second ClientHello, the server's
+  HelloRetryRequest exchange, installing keys, refusing I/O after a fatal error, sending the
+  alerts the pure steps decide, skipping early data, and that lbrowse prints only through
+  `Term.emit`/`Term.emitErr`. Writes store the state `Dir.sendStep` returns (`T2_writes` covers
+  any sequence of such writes), but that the IO stores it is still by reading.
+- **The parsers** are not specified as a whole: every protocol theorem is about the parsed
+  `ServerHello`, `ClientHello`, extension types or `Cert` fields. `parseServerHello`,
+  `parseClientHello`, `parseCertificateCtx`, `X509.parse`, PEM/base64 and `timeOf` are trusted,
+  apart from the facts proved about them (`run_ok`, `parseServerHello_isHRR`,
+  `parseCertificateCtx_ctx`, `parseExts_unknownCritical`, `bcCA_iff`).
 - **The cryptographic primitives are taken as given** by the protocol theorems. ChaCha20,
   Poly1305, SHA-2, HMAC/HKDF, X25519, P-256/P-384 and RSA are checked by test vectors, not proved
   correct. Not proved: that the X25519 and ECDSA formulas are the curves' group laws, and that a
   valid RSA key always signs (that needs Fermat's little theorem and the CRT, which are not in
   Lean's core library; the load-time self-test checks one message, and primality of `p` and `q`
   is not checked). `X509.validate_sound` treats signature verification as a black box.
+- **Randomness and the clock:** `IO.getRandomBytes` (ephemeral keys, randoms, PSS salts) and
+  `unixNow` (certificate validity) are trusted.
+- **The compiled binary:** the Lean compiler, the C compiler, the Lean runtime and the GMP-backed
+  `Nat` externs are trusted for all running code, not only for `native_decide` specs.
 - **Timing is not expressible in Lean.** The side-channel changes come with functional-equivalence
   proofs only. `Nat` arithmetic is GMP-backed and variable-time.
 - **`native_decide` specs** trust the Lean compiler as well as the kernel (see above).
@@ -456,17 +505,25 @@ work on `String`s, which the kernel does not evaluate.
 ./vd.sh push && ./vd.sh build && ./build-local.sh   # → build-local/lbrowse, build-local/tlsget
 ```
 
+With this path the proofs are checked, and the C is generated, on the remote machine: you then
+trust that machine and the copy back. "Checked on your machine" holds only for `lake build` run
+locally.
+
 ## Security notes
 
 **Holes closed in this version** (each with the theorem or spec that now covers it):
-- RFC 8446: 24 code defects in the client and server, from unchecked session-id echo and missing
-  downgrade-sentinel and HelloRetryRequest checks to EOF without close_notify being reported as
-  a clean end. The list is in [`docs/rfc8446-coverage.md`](docs/rfc8446-coverage.md); the
-  requirements are T1–T26.
+- RFC 8446: 36 code defects in the client and server (numbered in
+  [`docs/rfc8446-coverage.md`](docs/rfc8446-coverage.md); 23 before the re-reviews, 13 after),
+  from unchecked session-id echo and missing downgrade-sentinel and HelloRetryRequest checks to
+  EOF without close_notify being reported as a clean end, a server that never sent a
+  HelloRetryRequest, a client that sent no alerts and a server that sent plaintext alerts after
+  the ServerHello. The requirements are T1–T27.
 - X.509: a pathLenConstraint off-by-one let a pathLen-0 CA have a sub-CA below it
   (`validate_pathLen`); path building could be made to search about n^7 paths with a looping chain
   (now breadth-first over at most 8 certificates, `validate_sigChecks`); wildcard names with an
-  empty label after `*` are rejected (`hostMatches_iff`).
+  empty label after `*` are rejected (`hostMatches_iff`); IP hosts were compared with dNSName
+  entries (now iPAddress only, `nameOk_ip`); a leaf whose keyUsage lacks digitalSignature was
+  accepted (now `LeafValid.digitalSignature`); RSASSA-PSS certificate signatures were refused.
 - Keys: a private key only had to "match" its certificate's public key, so an RSA key with
   private exponent 1 or a changed `d` loaded; now the whole key pair is checked and a test
   signature must verify (`identity_ofPem_matches`).
@@ -500,13 +557,12 @@ nameConstraints extension is rejected), primality of RSA `p` and `q`.
 - `TLS_AES_128_GCM_SHA256`: servers that refuse ChaCha20 fail the handshake.
 - Revocation (CRL / OCSP).
 - Name constraints: a CA with a critical nameConstraints extension is rejected.
-- RSA-PSS and Ed25519 signatures inside certificates.
-- IP-address hosts.
+- Ed25519 signatures inside certificates; RSA keys with the id-RSASSA-PSS key OID (rsa_pss_pss).
+- signature_algorithms_cert (RFC 8446 §9.2): neither sent nor read.
 - Session resumption and client certificates. Client: aborts on a CertificateRequest instead of
   sending an empty Certificate (RFC 8446 §4.4.2).
-- Server: HelloRetryRequest (it answers handshake_failure when the client's key_share has no
-  X25519/P-256 entry, RFC 8446 §4.1.1), `TLS_AES_128_GCM_SHA256`, P-384 and Ed25519 certificate
-  keys, encrypted private keys. Bulk throughput is bounded by pure-Lean ChaCha20 (about 45 MB/s).
+- Server: `TLS_AES_128_GCM_SHA256`, P-384 and Ed25519 certificate keys, encrypted private keys;
+  it does not check its own chain's signature algorithms or keyUsage (§4.4.2.2). Bulk throughput is bounded by pure-Lean ChaCha20 (about 45 MB/s).
 - Constant-time arithmetic (fixed-width limbs).
 - Proofs that valid RSA keys always sign (needs Fermat/CRT) and that the ECDSA and X25519 formulas
   are the curves' group laws.

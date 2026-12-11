@@ -4,7 +4,7 @@ This is our reading of RFC 8446 against the code. It was made on branch `spec/rf
 carried into `integrate/hardening`, which merges it with fix/x509, fix/keys and fix/browse (see the
 last section). It is not an independent formalisation of TLS 1.3. The per-sentence table is
 [`rfc8446-musts.csv`](rfc8446-musts.csv) and the theorems are in
-[`LeanTLS/Requirements.lean`](../LeanTLS/Requirements.lean) (T1–T26).
+[`LeanTLS/Requirements.lean`](../LeanTLS/Requirements.lean) (T1–T27).
 
 ## How the table was made
 
@@ -23,72 +23,107 @@ last section). It is not an independent formalisation of TLS 1.3. The per-senten
   - `implemented-not-proved`: the code does it, but the behaviour lives in IO, or the theorem
     covers only part of the sentence (the notes column says which part).
   - `not-implemented`: the code does not do it.
-- **bug_fixed** = `yes` marks rows the code at `bf4f749` violated; this branch fixes them. The
-  first commit of the branch has the CSV at the bf4f749 baseline.
+- **bug_fixed** = `yes` marks rows the code violated and this branch fixes: at `bf4f749` (the
+  first commit of the branch has the CSV at that baseline), or at `122bf64`, found by the three
+  re-reviews (the notes say "after the re-review").
 
 ## Counts (MUST-level sentences, rows 1–318)
 
 | | count |
 |---|---|
 | total sentences | 318 |
-| N/A | 121 |
-| applicable | 197 |
-| proved | 113 |
-| implemented, not proved | 75 |
+| N/A | 116 |
+| applicable | 202 |
+| proved | 120 |
+| implemented, not proved | 73 |
 | not implemented | 9 |
-| rows that were violated at bf4f749 and are fixed now | 45 |
-| distinct code defects fixed | 24 |
+| rows that were violated and are fixed now (`bug_fixed = yes`) | 54 |
+| distinct code defects fixed (numbered below) | 36 |
 | normative definitions (D1–D5), all proved | 5 |
+
+Since the re-reviews (at `122bf64`): rows 9, 34, 41, 42, 48, 118 and 137 became `proved` (the
+server now sends a HelloRetryRequest and skips early data; rows 41, 42, 48, 118 and 137 were N/A
+because of that), and row 268 became `not-implemented` (signature_algorithms_cert).
 
 Every proof in `Requirements.lean` is kernel-checked. There is no `sorry`, no `native_decide` and
 no new axiom (`#print axioms` on every T-theorem lists only `propext`, `Quot.sound` and `Classical.choice`).
 
 ## Code defects found and fixed (RFC section)
 
+Numbered so the count can be checked. 1–23 were fixed before the re-reviews, 24–36 after.
+
 Client:
-- `legacy_session_id_echo` was not checked (§4.1.3).
-- There was no downgrade-sentinel check (§4.1.3).
-- HelloRetryRequest checks were missing (§4.1.4, §4.2.8):
-  - version, session id, cipher suite and compression;
-  - the HRR group must be ours but not the one already sent;
-  - an HRR that leaves the ClientHello unchanged must be refused;
-  - the suite and group must stay the same in the ServerHello.
-- A cookie-only HelloRetryRequest made the client create a new share or fail (§4.1.2).
-- Unsolicited or forbidden extensions in ServerHello, HelloRetryRequest and EncryptedExtensions
-  were accepted, and so were duplicate extensions (§4.2, §4.3.1).
-- The encrypted server flight was accepted in any order, and EncryptedExtensions could be skipped
-  (§4, Appendix A).
-- An empty or malformed Certificate silently became an empty list (§4.4.2.4), and a non-empty
-  certificate_request_context was accepted (§4.4.2).
-- Handshake bytes after ServerHello or after the server Finished, in the same record, were taken as
-  the next message (§5.1).
+1. `legacy_session_id_echo` was not checked (§4.1.3).
+2. There was no downgrade-sentinel check (§4.1.3).
+3. HelloRetryRequest: version, session id, cipher suite and compression were not checked (§4.1.4).
+4. HelloRetryRequest: the group was not required to be ours and different from the one sent (§4.2.8).
+5. An HelloRetryRequest that leaves the ClientHello unchanged was not refused (§4.1.4).
+6. The suite and group were not required to stay the same in the ServerHello (§4.1.4).
+7. A cookie-only HelloRetryRequest made the client create a new share or fail (§4.1.2).
+8. Unsolicited or forbidden extensions in ServerHello, HelloRetryRequest and EncryptedExtensions
+   were accepted, and so were duplicate extensions (§4.2, §4.3.1).
+9. The encrypted server flight was accepted in any order, and EncryptedExtensions could be skipped
+   (§4, Appendix A).
+10. An empty or malformed Certificate silently became an empty list (§4.4.2.4), and a non-empty
+    certificate_request_context was accepted (§4.4.2).
+11. Handshake bytes after ServerHello or after the server Finished, in the same record, were taken
+    as the next message (§5.1).
 
 Both sides:
-- Plaintext records of up to 2^14+256 bytes were accepted (§5.1), and inner plaintext over
-  2^14+1 bytes was not refused (§5.4).
-- change_cipher_spec content was not checked, and CCS was accepted after the handshake (§5).
-- Empty handshake and alert fragments were accepted (§5.1, §5.4).
-- A KeyUpdate with request_update ≥ 2 was accepted, and data after a KeyUpdate in its record was
-  accepted (§4.6.3, §5.1).
-- Sequence-number wrap was not guarded (§5.3).
-- After a fatal error the connection could still send and read (§6).
-- EOF without close_notify was reported as a clean end of data (§6.1). Now `Conn.read` returns
-  `none` **only** after a real close_notify. Every other end throws: EOF (`truncationError`), bad
-  record MAC, any other alert, a decode error. The server's `read` follows the same rule.
+12. Plaintext records of up to 2^14+256 bytes were accepted (§5.1), and inner plaintext over
+    2^14+1 bytes was not refused (§5.4).
+13. change_cipher_spec content was not checked, and CCS was accepted after the handshake (§5).
+14. Empty handshake and alert fragments were accepted (§5.1, §5.4).
+15. A KeyUpdate with request_update ≥ 2 was accepted, and data after a KeyUpdate in its record was
+    accepted (§4.6.3, §5.1).
+16. Sequence-number wrap was not guarded (§5.3).
+17. After a fatal error the connection could still send and read (§6).
+18. EOF without close_notify was reported as a clean end of data (§6.1). Now `Conn.read` returns
+    `none` **only** after a real close_notify. Every other end throws: EOF (`truncationError`), bad
+    record MAC, any other alert, a decode error. The server's `read` follows the same rule; both
+    dispatch on the pure `readOutcome` (`T9_read_outcome`).
 
 Server:
-- The compression methods were ignored (§4.1.2), and `legacy_version` 0x0300 was accepted (D.5).
-- A missing signature_algorithms, a missing supported_groups or key_share, or one without the
-  other, was not refused with missing_extension (§4.2.3, §9.2).
-- pre_shared_key without psk_key_exchange_modes was not refused (§4.2.9).
-- A share for a group not in supported_groups could be answered (§4.2.8).
-- Data after the ClientHello or the client Finished in the same record was accepted (§5.1).
+19. The compression methods were ignored (§4.1.2), and `legacy_version` 0x0300 was accepted (D.5).
+20. A missing signature_algorithms, a missing supported_groups or key_share, or one without the
+    other, was not refused with missing_extension (§4.2.3, §9.2).
+21. pre_shared_key without psk_key_exchange_modes was not refused (§4.2.9).
+22. A share for a group not in supported_groups could be answered (§4.2.8).
+23. Data after the ClientHello or the client Finished in the same record was accepted (§5.1).
+
+Found by the re-reviews of `122bf64`:
+24. Server: no HelloRetryRequest when supported_groups overlaps but key_share does not (§4.1.1,
+    row 9). Now `T23d_hrr`, `T23e_second_hello`; tested with `openssl s_client -groups P-384:P-256`.
+25. Server: with no group overlap and an ALPN mismatch it answered no_application_protocol, not
+    handshake_failure (§4.1.1, row 7). The group check now comes first (`T23c_no_group`).
+26. Client: it sent no alerts, although row 201 requires unexpected_message (§4.6.2, §6.2). It now
+    sends the decided alert, plaintext before handshake keys, sealed afterwards (`T27_alerts`,
+    `T7_alert_sealed`).
+27. Server: it sent plaintext alerts after the ServerHello and none after the handshake (§5, §6).
+    Alerts are now sealed under the current key (`alertRecord`).
+28. Parsers ignored trailing bytes after a message or extension body (§6 decode_error).
+    `Parser.run` and `Parser.sub` now require exact consumption (`run_ok`).
+29. Server: a legacy_session_id longer than 32 bytes was accepted and echoed (§4.1.2).
+30. Extension lists were cut silently after 64 or 128 entries, so a duplicate beyond the cut was
+    not seen (§4.2, row 55). Lists are now read to their full byte length.
+31. A CCS or alert between fragments of a handshake message was accepted, and after the handshake
+    a close_notify in the middle of a message ended the stream (§5.1, rows 216–217).
+    `T8_hs_ccs`, `T9_no_interleave`.
+32. Server: pre_shared_key not last was not refused with illegal_parameter (§4.2.11, row 137).
+33. Client: extensions in a CertificateEntry, which it never asks for, were ignored, not refused
+    with unsupported_extension (§4.4.2, §4.2). `T18_entry_extension`.
+34. Server: offered early data was answered with bad_record_mac instead of being skipped
+    (§4.2.10, row 118). `T23f_skip_early`.
+35. Client: server_name was sent for IP literals (RFC 6066 §3, which §9.2 requires).
+    `T22_no_sni_for_ip`.
+36. Client: RSASSA-PSS certificate signatures (rsa_pss_rsae_sha256 "for certificates", §9.1,
+    row 266) were not supported. `X509.verifyWith` now verifies them with RFC 4055 parameters.
 
 ## The most important things not proved or not implemented
 
 Not implemented:
-- **§4.1.1 (row 9):** the server never sends a HelloRetryRequest. A client whose key_share holds
-  neither X25519 nor P-256 gets handshake_failure, even when supported_groups overlaps.
+- **§9.2 (row 268):** signature_algorithms_cert is neither sent nor read; the server does not
+  send cookie (its HelloRetryRequest is stateful).
 - **§9.1 (row 265):** TLS_AES_128_GCM_SHA256 is a MUST, but only
   TLS_CHACHA20_POLY1305_SHA256 is implemented.
 - **§4.4.2 (rows 149–151):** when it receives a CertificateRequest, the client aborts instead of
@@ -104,11 +139,19 @@ Implemented but not proved:
     ServerMessages.lean and Server.lean.
 
   That the IO calls them correctly is visible in the code but not proved. This covers:
-  - sending the second ClientHello;
+  - sending the second ClientHello, and the server's HelloRetryRequest exchange;
   - installing keys after Finished and after KeyUpdate;
   - refusing further I/O after a fatal error;
-  - dropping the compatibility CCS;
-  - the alerts the server sends.
+  - dropping the compatibility CCS and skipping early data;
+  - sending the alerts the pure steps decide (`abortWith`, `failWith`, `sendAlert`; best effort).
+  Writes are the exception in part: `Conn.write` stores the direction `Dir.sendStep` returns
+  (`IO.Ref.modifyGet`), and `T2_writes` proves that any sequence of such writes uses strictly
+  increasing sequence numbers; that the IO really stores it is still by reading (a mutant that
+  drops the stored state compiles).
+- **The parsers** (`parseServerHello`, `parseClientHello`, `parseCertificateCtx`, `X509.parse`,
+  PEM/base64, `timeOf`) are not specified as a whole: every protocol theorem is about the parsed
+  value. Facts proved about them: `run_ok` (exact consumption), `parseServerHello_isHRR`,
+  `parseCertificateCtx_ctx`, `parseExts_unknownCritical`, `bcCA_iff`.
 - **The correctness of the cryptographic primitives** (ChaCha20-Poly1305, SHA-256, HMAC/HKDF,
   X25519, P-256, RSA-PSS). They are checked by test vectors elsewhere, not here. The theorems in
   this file treat them as given functions.
@@ -127,11 +170,12 @@ covers it, and none of the theorems below is restated there.
   leaf rejected, Root → A(pathLen 0) → leaf accepted (`Spec/X509.lean`, `native_decide`).
 - **Wildcard host matching:** proved for all inputs: `X509.hostMatches_iff` states the whole
   matcher (one non-empty leftmost label for `*`, at least two labels after it, ASCII lowercasing,
-  one trailing dot dropped; IP hosts are compared like DNS names). Names with an empty label after
-  `*` are now rejected.
+  one trailing dot dropped). Names with an empty label after `*` are now rejected. IP hosts are
+  matched only against iPAddress entries, byte for byte (`nameOk_ip`, `nameOk_dns`; before the
+  re-review they were compared like DNS names).
 - **Certificate chain validation:** proved for all inputs: `X509.validate_sound` (an accepted
-  chain is a `ValidPath`: leaf first, validity, no unknown critical extension, serverAuth, host
-  name, each certificate signed by the next one's key, issuers are CAs with keyCertSign and enough
+  chain is a `ValidPath`: leaf first, validity, no unknown critical extension, serverAuth,
+  digitalSignature if keyUsage is present, host name, each certificate signed by the next one's key, issuers are CAs with keyCertSign and enough
   pathLen, top certificate is or is signed by a trusted root). With T15 this means the client
   connects (unless `insecure`) only to a server whose chain is a `ValidPath`. Still not proved: signature verification
   itself (a black box in `validate_sound`; `Spec/KeysProps.lean` proves that accepted ECDSA,
@@ -144,7 +188,10 @@ covers it, and none of the theorems below is restated there.
   contract above (T9): `parseResponse_content_length`, `parseResponse_chunked`,
   `Chunked.decodeRest_truncated` (a short or unterminated body is an "incomplete page"),
   `finishRead_broken` (a broken read is never a page), and the close_notify rule of the read loop:
-  `framing_complete_shown`, `readLoopStep_broken_incomplete`, `closeDelimited_not_complete`.
+  `framing_complete_shown`, `readLoopStep_broken_incomplete`, `closeDelimited_not_complete`, and
+  `readLoopStep_failed_complete` (a failed read after a complete message, even with stray bytes
+  after it, ends the page as complete). `tlsReadResponse` maps every read result through the pure
+  `readResultOf` (`readResultOf_error`: a TLS error is never a clean close).
   Not proved: that `tlsReadResponse`/`recvAll` (IO) run `readLoopStep` as written.
 - **Terminal escape codes from page content:** fixed and proved: `Html.render_no_control`,
   `Term.Doc.plain_ok`, `Term.Doc.ansi_ok`, `Term.seg_no_newline`, `screen_safe`, `dump_safe`. Not
@@ -152,7 +199,8 @@ covers it, and none of the theorems below is restated there.
   `LBrowse.lean`).
 - **Behaviour for servers that close TCP without close_notify** (www.google.com does): `lbrowse`
   shows the page when its HTTP framing (Content-Length, or the chunked last chunk and trailer
-  section) says it is complete, because it stops reading at that point; an EOF before that point,
+  section) says it is complete, because it stops reading at that point, or when a read fails
+  after such a message (stray bytes after it included); an EOF before that point,
   or for a close-delimited body, is a truncation ("incomplete page"). This is the application's
   decision that RFC 8446 §6.1 and RFC 9112 §9.8 leave open. `tlsget`, which does not parse HTTP,
   prints what arrived and exits with code 3 ("may be complete or truncated").
@@ -160,7 +208,8 @@ covers it, and none of the theorems below is restated there.
   row 107 (§4.2.8.2, P-256 public values on the curve): ECDH decodes the peer's share with
   `EC.Curve.decodePoint`, and `decodePoint_sound` proves it returns only affine points on the
   curve; rows 70 and 266 (key type and signature support): `identity_ofPem_matches`,
-  `Sign.certVerify_verifies` and the verification soundness theorems in `Spec/KeysProps.lean`;
+  `Sign.certVerify_verifies` and the verification soundness theorems in `Spec/KeysProps.lean`
+  (`verifyPssSalt_sound` for PSS with any salt length, used for certificates);
   row 155 (leaf first): `validate_sound` takes the first certificate sent as the leaf. None of
   these proves that the IO calls the function on the right bytes, which is why the rows stay
   `implemented-not-proved`.
