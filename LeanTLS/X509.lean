@@ -3,6 +3,7 @@ import LeanTLS.ECP521
 import LeanTLS.IP
 import LeanTLS.Der.X509Decode
 import LeanTLS.Der.NameMatch
+import LeanTLS.Pem
 /-!
 # X.509 certificates (RFC 5280): parsing, signatures, hostname matching, path validation
 
@@ -632,34 +633,18 @@ def verifyCertificateVerify (key : PubKey) (scheme : Nat) (sig transcriptHash : 
 
 /-! ## PEM -/
 
-def b64val (c : UInt8) : Option Nat :=
-  if 65 ≤ c ∧ c ≤ 90 then some (c.toNat - 65)
-  else if 97 ≤ c ∧ c ≤ 122 then some (c.toNat - 71)
-  else if 48 ≤ c ∧ c ≤ 57 then some (c.toNat + 4)
-  else if c == 43 then some 62 else if c == 47 then some 63 else none
+/-- All `CERTIFICATE` blocks of a PEM bundle, DER bytes, in file order; an error if the file is
+not valid strict PEM (`Pem.parse`, RFC 7468: a damaged block or a stray boundary line fails the
+whole file instead of being skipped). Blocks with other labels are checked and ignored. -/
+def pemCertsE (pem : String) : Except String (List ByteArray) :=
+  match Pem.blocksWith "CERTIFICATE" pem with
+  | some ds => .ok ds
+  | none => .error "malformed PEM (RFC 7468): every block must be -----BEGIN L----- / base64 in 64-character lines / -----END L-----, and no other line may contain -----"
 
-/-- Base64 decode (whitespace ignored, stops at `=`). -/
-def base64Decode (s : ByteArray) : ByteArray := Id.run do
-  let mut out := ByteArray.empty
-  let mut acc := 0
-  let mut nbits := 0
-  for c in s.toList do
-    if c == 61 then break
-    match b64val c with
-    | some v =>
-      acc := (acc * 64 + v) % 2 ^ 24
-      nbits := nbits + 6
-      if nbits ≥ 8 then
-        nbits := nbits - 8
-        out := out.push ((acc / 2 ^ nbits) % 256).toUInt8
-    | none => pure ()
-  return out
-
-/-- All `CERTIFICATE` blocks of a PEM bundle, DER-decoded. -/
+/-- `pemCertsE`, with `[]` for an invalid file. -/
 def pemCerts (pem : String) : List ByteArray :=
-  ((pem.splitOn "-----BEGIN CERTIFICATE-----").drop 1).filterMap fun blk =>
-    match blk.splitOn "-----END CERTIFICATE-----" with
-    | body :: _ => some (base64Decode body.toUTF8)
-    | [] => none
+  match pemCertsE pem with
+  | .ok ds => ds
+  | .error _ => []
 
 end LeanTLS.X509

@@ -3,6 +3,8 @@ import LeanTLS.Server
 import LeanTLS.Spec.X509Parse
 import LeanTLS.Spec.SHA2Props
 import LeanTLS.Spec.SigSound
+import LeanTLS.Spec.PemProps
+import LeanTLS.Spec.PrivKeyProps
 /-!
 # RFC 8446 requirements as theorems
 
@@ -2267,6 +2269,72 @@ theorem T64_ecdsa (pub : ByteArray) (h : RSA.Hash) (msg sig : ByteArray) :
   · rw [Curve.verifyDer_P256, X509.octets_digest]; exact Iff.rfl
   · rw [Curve.verifyDer_P384, X509.octets_digest]; exact Iff.rfl
   · rw [Curve.verifyDer_P521 hn, X509.octets_digest]; exact Iff.rfl
+
+/-! ## PEM, base64 and private keys (T65, T67) -/
+
+/-- **T65 — PEM bundles and base64 (RFC 7468 §2–3, §5.2; RFC 4648 §4).**
+"Data is encoded as described in Section 4 of [RFC4648]" (RFC 7468 §2); "the encapsulation
+boundaries … `-----BEGIN` label `-----` … `-----END` label `-----` … labels must match" and the
+strict form: base64 in lines of exactly 64 characters, the last one shorter (§3,
+`stricttextualmsg`); "Implementations … MUST ignore … explanatory text" outside the boundaries
+(§5.2). Proved, with no hypotheses: base64 decoding (`Pem.decode`) accepts exactly the
+canonical padded encodings of RFC 4648 §4 (`Spec.Pem.encode`, written from the RFC: alphabet
+Table 1, `=` padding, zero unused bits): no whitespace, no `=` before the end, no non-zero pad
+bits. The bundle parser used by `X509.pemCertsE` / `pemCerts` (trust stores, `Identity.ofPem`)
+and by `Sign.pemBlocks` / `parsePrivateKeyPem` accepts a file exactly when its lines (cut at LF,
+one final CR dropped from each; `splitLF_spec`, `stripCR_spec`) are explanatory text lines that
+do not contain `-----` and well-formed blocks (BEGIN and END lines with the same RFC 7468 label,
+no whitespace on them, non-empty contents in 64-character lines), and returns the contents of
+the `CERTIFICATE` blocks in file order. A damaged block, an END with another label, a boundary
+line with trailing whitespace, or a stray `-----` line makes the whole file invalid
+(`TrustStore.load` reports it); nothing is skipped. Deviations: explanatory text is allowed
+between blocks (§5.2; macOS's `/etc/ssl/cert.pem` has an `openssl x509 -text` dump before
+every certificate) but never containing `-----`; bare CR line endings and the RFC 1421
+`Proc-Type` headers are refused. -/
+theorem T65_pem (pem : String) (ds : List ByteArray) :
+    (∀ s b : List UInt8, Pem.decode s = some b ↔ s = Spec.Pem.encode b) ∧
+    (X509.pemCertsE pem = .ok ds ↔
+      ∃ segs : List Spec.Pem.Seg, (∀ x ∈ segs, x.WF) ∧
+        (Pem.splitLF pem.toUTF8.toList).map Pem.stripCR = segs.flatMap Spec.Pem.Seg.lines ∧
+        ds = ((Spec.Pem.blocksOf segs).filter (·.1 == "CERTIFICATE".toUTF8.toList)).map
+          fun p => ⟨p.2.toArray⟩) ∧
+    Spec.Pem.joinLF (Pem.splitLF pem.toUTF8.toList) = pem.toUTF8.toList :=
+  ⟨Spec.Pem.decode_iff, X509.pemCertsE_iff pem ds, (Spec.Pem.splitLF_spec _).1⟩
+
+/-- **T67 — private keys (RFC 8017 A.1.2, RFC 5915 §3, RFC 5208 §5 / RFC 5958 §2).**
+"RSAPrivateKey ::= SEQUENCE { version Version, modulus INTEGER, publicExponent INTEGER,
+privateExponent INTEGER, prime1 INTEGER, prime2 INTEGER, … }" (RFC 8017 A.1.2);
+"ECPrivateKey ::= SEQUENCE { version INTEGER { ecPrivkeyVer1(1) }, privateKey OCTET STRING,
+parameters [0] ECParameters {{ NamedCurve }} OPTIONAL, publicKey [1] BIT STRING OPTIONAL }"
+(RFC 5915 §3); "PrivateKeyInfo ::= SEQUENCE { version Version, privateKeyAlgorithm …,
+privateKey PrivateKey, attributes [0] IMPLICIT Attributes OPTIONAL }" (RFC 5208 §5). Proved:
+the server's key loaders read keys only through the proved DER decoder. An accepted PKCS#1 key
+is the DER encoding (X.690, no trailing octets) of a two-prime `RSAPrivateKey` whose
+`(n, e, d, p, q)` is the key; an accepted SEC 1 key is the DER encoding of an `ECPrivateKey`
+with a 32-octet private key, curve P-256 or absent, scalar = the big-endian value of those
+octets, public point `d·G` (`KeyOk`), and an embedded public key, if any, equal to it; an
+accepted PKCS#8 key is the DER encoding of a `PrivateKeyInfo` (version 0 or 1, no attributes,
+no `[1] publicKey`) for `rsaEncryption` with NULL parameters or `id-ecPublicKey` with
+`secp256r1`, whose inner key is accepted as above; a PEM key file is valid strict PEM (T65)
+with exactly one private-key block. Every loaded key is a consistent key pair
+(`PrivKey.KeyOk`). Not covered: multi-prime RSA keys and encrypted keys are refused; the CRT
+values are read but not used or checked; primality of `p`, `q` is not checked (the load-time
+self-test signature of T53 catches keys that do not work). -/
+theorem T67_private_keys (b : ByteArray) (pem : String) (k : Sign.PrivKey) :
+    (Sign.parseRsa b = .ok k → ∃ v : Der.RsaPriv, (Der.rsaPrivV v).WF ∧
+      Der.octets b = (Der.rsaPrivV v).encode ∧ k = .rsa v.n v.e v.d v.p v.q ∧ k.KeyOk) ∧
+    (Sign.parseSec1 b = .ok k → ∃ (v : Der.EcPriv) (q : ByteArray), v.WF ∧ (Der.ecPrivV v).WF ∧
+      Der.octets b = (Der.ecPrivV v).encode ∧ v.key.length = 32 ∧
+      (v.curve = none ∨ v.curve = some Der.oidP256) ∧ k = .ec (Der.valB 256 v.key) q ∧
+      k.KeyOk ∧ (v.pub = none ∨ v.pub = some ⟨0, Der.octets q⟩)) ∧
+    (Sign.parsePkcs8 b = .ok k → ∃ v : Der.Pkcs8, v.WF ∧ (Der.pkcs8V v).WF ∧
+      Der.octets b = (Der.pkcs8V v).encode ∧
+      ((v.alg = Der.rsaAlg ∧ Sign.rsaKeyOfDer v.key = .ok k) ∨
+       (v.alg = Der.ecP256Alg ∧ Sign.ecKeyOfDer v.key = .ok k))) ∧
+    (Sign.parsePrivateKeyPem pem = .ok k → ∃ bs, Pem.parse pem.toUTF8.toList = some bs ∧
+      bs.filterMap (fun p => Sign.keyOfBlock p.1 ⟨p.2.toArray⟩) = [.ok k]) :=
+  ⟨Sign.parseRsa_ok b k, Sign.parseSec1_ok b k, Sign.parsePkcs8_ok b k,
+    Sign.parsePrivateKeyPem_ok pem k⟩
 
 /-- **T66 — distinguished-name matching and name constraints along the path (RFC 5280 §7.1,
 §6.1.3 (b),(c), §4.2.1.10).** "Two distinguished names DN1 and DN2 match if they have the same
