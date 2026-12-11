@@ -36,6 +36,7 @@ import LeanTLS.Spec.KeysProps
 import LeanTLS.Spec.IOModel
 import LeanTLS.Spec.IOPaths
 import LeanTLS.Spec.IOHandshake
+import LeanTLS.Spec.IODispatch
 import LeanTLS.Spec.AESGCM
 import LeanTLS.Requirements
 import LeanTLS.Requirements.Srv
