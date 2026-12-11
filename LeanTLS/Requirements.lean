@@ -1440,14 +1440,17 @@ certificates the server sent to a trust anchor, in which every certificate that 
 present) inside its validity period, without unknown critical extensions, with serverAuth or
 anyExtendedKeyUsage if it has extendedKeyUsage, and whose name constraints (dNSName and
 iPAddress, permitted and excluded, critical or not) the leaf's names satisfy (`CaValid`,
-`NcOk`); `ValidPath` adds pathLenConstraint and the leaf's own checks. -/
+`NcOk`); a signing trust anchor's name constraints hold for every certificate of the path
+(see T66 for the intermediates' own names and the name-matching rule); `ValidPath` adds
+pathLenConstraint and the leaf's own checks. -/
 theorem T40_path (roots : List X509.Cert) (chain : List ByteArray) (host : String) (now : Int)
     (leaf : X509.Cert) (h : X509.validate roots chain host now = .ok leaf) :
     X509.ValidPath roots now host chain leaf ∧
     ∃ ints : List X509.Cert, (∀ i ∈ ints, X509.CaValid now leaf i) ∧
       ∃ r ∈ roots, r.der = (ints.getLast?.getD leaf).der ∨
-        (r.subject = (ints.getLast?.getD leaf).issuer ∧
-          X509.signedBy (ints.getLast?.getD leaf) r.key = true ∧ X509.CaValid now leaf r) :=
+        (Der.NameMatch r.subjectName (ints.getLast?.getD leaf).issuerName ∧
+          X509.signedBy (ints.getLast?.getD leaf) r.key = true ∧ X509.CaValid now leaf r ∧
+          ∀ x ∈ ints.reverse ++ [leaf], X509.NcOk r x) :=
   ⟨X509.validate_sound roots chain host now leaf h, X509.validate_cas roots chain host now leaf h⟩
 
 /-- **T40b — bounded work.** Whatever the server sends, path building does at most
