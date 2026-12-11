@@ -447,6 +447,20 @@ theorem requestTarget_no_dot_segments (u : Url) :
     ∀ seg ∈ requestPathSegs (requestTarget u), isDotSeg seg = false ∧ isDotDotSeg seg = false :=
   normalizePath_segs u.path
 
+/-- **No dot segment, in any spelling**, listed explicitly (not through `isDotSeg`/`isDotDotSeg`):
+no segment of the request path is `.`, or (case-insensitively) `%2e`, `..`, `.%2e`, `%2e.` or
+`%2e%2e`. -/
+theorem requestTarget_no_dot_spellings (u : Url) :
+    ∀ seg ∈ requestPathSegs (requestTarget u), seg ≠ ['.'] ∧
+      seg.map Char.toLower ∉ [['%', '2', 'e'], ['.', '.'], ['.', '%', '2', 'e'], ['%', '2', 'e', '.'],
+        ['%', '2', 'e', '%', '2', 'e']] := by
+  intro seg hseg
+  have h := requestTarget_no_dot_segments u seg hseg
+  obtain ⟨h1, h2⟩ := h
+  refine ⟨fun he => by simp [he, isDotSeg] at h1, fun hm => ?_⟩
+  simp only [List.mem_cons, List.not_mem_nil, or_false] at hm
+  rcases hm with h | h | h | h | h <;> simp_all [isDotSeg, isDotDotSeg]
+
 theorem requestTarget_no_dotdot (u : Url) : ['.', '.'] ∉ requestPathSegs (requestTarget u) :=
   fun h => absurd (requestTarget_no_dot_segments u _ h).2 (by decide)
 

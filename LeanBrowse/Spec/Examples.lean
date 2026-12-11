@@ -7,7 +7,9 @@ import LeanBrowse.Screen
 Former unit tests, stated as theorems. General properties are proved next to the code:
 `Chunked.decode_encode`, `Chunked.decodeRest_truncated`, `parseResponse_content_length`,
 `parseResponse_chunked`, `finishRead_broken`, `framing_complete_shown`,
-`readLoopStep_broken_incomplete`, `closeDelimited_not_complete`, `nextHop_no_downgrade`, `requestTarget_no_dot_segments`,
+`readLoopStep_broken_incomplete`, `readLoopStep_failed_complete`, `readResultOf_closed`,
+`closeDelimited_not_complete`, `nextHop_no_downgrade`, `requestTarget_no_dot_segments`,
+`requestTarget_no_dot_spellings`, `Term.isControl_iff`,
 `requestTarget_no_crlf`, `cleanHost_no_crlf`, `Html.render_no_control`, `Term.Doc.plain_ok`,
 `removeDots_no_dotdot`, `removeDots_no_dot`, and the totality of the HTML tokenizer (structural
 recursion, no `partial`).
@@ -230,6 +232,25 @@ theorem redirect_https_to_http_refused :
 
 theorem redirect_https_to_https_followed :
     nextHop base (redirectTo "/z") = .follow { base with path := "/z" } := by
+  native_decide
+
+/-! ## A failed read after a complete message -/
+
+/-- A complete chunked response followed by a stray byte is complete by its framing; a TCP EOF
+without close_notify after it (a failed read) ends the page as complete, and the page is the
+decoded body (`readLoopStep_failed_complete`). -/
+theorem chunked_then_stray_complete :
+    let raw := "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\n\r\nX".toUTF8
+    messageComplete raw = true ∧
+      readLoopStep raw (.failed "TLS: connection closed without close_notify") = (raw, some .complete) ∧
+      (finishRead raw .complete).toOption.map (·.body.toList) = some [0x61] := by
+  native_decide
+
+/-- The same response cut inside the body is still a truncation. -/
+theorem chunked_cut_broken :
+    let raw := "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n".toUTF8
+    messageComplete raw = false ∧
+      readLoopStep raw (.failed "eof") = (raw, some (.broken "eof")) := by
   native_decide
 
 end LeanBrowse.Spec

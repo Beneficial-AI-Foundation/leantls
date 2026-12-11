@@ -131,6 +131,14 @@ def responseComplete (raw : ByteArray) : Bool :=
     else if r.isChunked && !(r.status == 204 || r.status == 304) && !endsWithBlankLine rest then false
     else (finishBody r rest).toOption.isSome
 
+/-- The bytes read hold a complete response by its framing, whatever follows it (stray bytes
+after a complete chunked body included). Unlike `responseComplete` this decodes the whole body,
+so the read loop asks it only once, when a read fails. -/
+def messageComplete (raw : ByteArray) : Bool :=
+  match finalHead 8 raw with
+  | none => false
+  | some (r, rest) => !r.closeDelimited && (finishBody r rest).toOption.isSome
+
 /-! ## What is proved about response framing -/
 
 theorem finishBody_headers {r r' : Response} {rest : ByteArray} (h : finishBody r rest = .ok r') :
@@ -295,9 +303,11 @@ truncation. The rule here, for every byte stream:
   TCP EOF without it, a bad record, an alert) is never read, so it cannot change the page
   (`readLoopStep_complete`), and that page is shown (`responseComplete_accepted`,
   `framing_complete_shown`).
-* A broken read (TLS: TCP EOF without close_notify, bad record, alert, ...) is reported only while
-  the framing does not yet say the response is complete (`readLoopStep_broken_incomplete`), and
-  it is never shown as a page (`finishRead_broken`): that is a truncation.
+* A broken read (TLS: TCP EOF without close_notify, bad record, alert, ...) ends the page as
+  complete if the bytes read already hold a complete response by its framing, even with stray
+  bytes after it (`messageComplete`, `readLoopStep_failed_complete`); otherwise it is reported
+  (`readLoopStep_broken_incomplete`) and never shown as a page (`finishRead_broken`): that is a
+  truncation.
 * A close-delimited body (no `Content-Length`, not chunked, not 204/304) is never complete by
   framing (`closeDelimited_not_complete`), so it is shown only after a clean end: TLS
   close_notify, or TCP EOF for plain http. Over TLS, an EOF without close_notify is a truncation.
@@ -321,7 +331,7 @@ def readLoopStep (acc : ByteArray) : ReadResult → ByteArray × Option ReadEnd
     else if acc.size > maxResponseSize then (acc, some (.broken "response too large"))
     else (acc, none)
   | .closed => (acc, some .closed)
-  | .failed e => (acc, some (.broken e))
+  | .failed e => if messageComplete acc then (acc, some .complete) else (acc, some (.broken e))
 
 /-- `finalHead` and `parseResponseAux` skip the same interim responses. -/
 theorem parseResponseAux_finalHead : ∀ (fuel : Nat) (raw : ByteArray) (r : Response) (rest : ByteArray),
@@ -389,7 +399,9 @@ theorem readLoopStep_continue (acc raw : ByteArray) (ev : ReadResult)
         obtain ⟨rfl, -⟩ := h
         simpa using hc
   | closed => simp [readLoopStep] at h
-  | failed e => simp [readLoopStep] at h
+  | failed e =>
+    simp only [readLoopStep] at h
+    split at h <;> simp at h
 
 /-- **A truncation is reported only before the framing says the response is complete**: if the
 bytes read so far are not a complete response and a step ends the loop as broken, the bytes are
@@ -410,9 +422,54 @@ theorem readLoopStep_broken_incomplete (acc raw : ByteArray) (ev : ReadResult) (
       · simp at h
   | closed => simp [readLoopStep] at h
   | failed e =>
-    simp only [readLoopStep, Prod.mk.injEq] at h
-    obtain ⟨rfl, -⟩ := h
-    exact hacc
+    simp only [readLoopStep] at h
+    split at h
+    · simp at h
+    · simp only [Prod.mk.injEq] at h
+      obtain ⟨rfl, -⟩ := h
+      exact hacc
+
+theorem messageComplete_accepted (raw : ByteArray) (h : messageComplete raw = true) :
+    ∃ r, finishRead raw .complete = .ok r := by
+  unfold messageComplete at h
+  split at h
+  · cases h
+  · rename_i r rest hf
+    have hp := parseResponseAux_finalHead 8 raw r rest hf
+    simp only [Bool.and_eq_true] at h
+    cases hb : finishBody r rest with
+    | error e => simp [hb, Except.toOption] at h
+    | ok r' => exact ⟨r', by simp [finishRead, parseResponse, hp, hb]⟩
+
+/-- **A failed read after a complete message is not a truncation** (the reviewer's case: a
+complete chunked response, then stray bytes, then TCP EOF without close_notify). If the bytes
+read hold a complete response by its framing, a failed read ends the loop as complete and that
+response is shown; otherwise it is a broken read and no page is shown (`finishRead_broken`). -/
+theorem readLoopStep_failed_complete (acc : ByteArray) (e : String) :
+    (messageComplete acc = true →
+      readLoopStep acc (.failed e) = (acc, some .complete) ∧ ∃ r, finishRead acc .complete = .ok r) ∧
+    (messageComplete acc = false → readLoopStep acc (.failed e) = (acc, some (.broken e))) :=
+  ⟨fun h => ⟨by simp [readLoopStep, h], messageComplete_accepted acc h⟩,
+   fun h => by simp [readLoopStep, h]⟩
+
+/-- How a TLS read result is seen by the read loop: data, a clean end (`none` from `Conn.read`
+after close_notify), or a failure (anything `Conn.read` threw: LeanTLS's `truncationError` for a
+TCP EOF without close_notify, a bad record, an alert). Used by `tlsReadResponse`. -/
+def readResultOf : Except String (Option ByteArray) → ReadResult
+  | .ok (some d) => .data d
+  | .ok none => .closed
+  | .error e => .failed e
+
+/-- **A TLS read error is never a clean end**: every error `Conn.read` throws (the truncation
+error included) becomes `.failed`, which `readLoopStep` turns into a broken read unless the bytes
+already hold a complete response; only `none` (close_notify) is `.closed`. -/
+theorem readResultOf_error (e : String) : readResultOf (.error e) = .failed e := rfl
+
+theorem readResultOf_closed (r : Except String (Option ByteArray)) :
+    readResultOf r = .closed ↔ r = .ok none := by
+  cases r with
+  | error e => simp [readResultOf]
+  | ok o => cases o <;> simp [readResultOf]
 
 /-- **A close-delimited body is never complete by framing**: it is shown only after a clean end
 (`ReadEnd.closed`: TLS close_notify, or TCP EOF for plain http). -/
@@ -455,10 +512,8 @@ read: `finishRead` reports the page as incomplete. -/
 partial def tlsReadResponse (c : LeanTLS.Conn) (acc : ByteArray := .empty) :
     IO (ByteArray × ReadEnd) := do
   let ev ← try
-      match ← c.read with
-      | some d => pure (ReadResult.data d)
-      | none => pure .closed
-    catch e => pure (.failed (toString e))
+      pure (readResultOf (.ok (← c.read)))
+    catch e => pure (readResultOf (.error (toString e)))
   match readLoopStep acc ev with
   | (acc, some e) => return (acc, e)
   | (acc, none) => tlsReadResponse c acc

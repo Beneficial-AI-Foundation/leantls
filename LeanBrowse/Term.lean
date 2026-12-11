@@ -19,6 +19,12 @@ namespace LeanBrowse.Term
 /-- C0 controls, DEL and C1 controls: U+0000–U+001F, U+007F–U+009F. -/
 def isControl (c : Char) : Bool := c.toNat < 0x20 || (0x7F ≤ c.toNat && c.toNat ≤ 0x9F)
 
+/-- **The control characters, as code point ranges**: C0 (U+0000–U+001F), DEL (U+007F) and C1
+(U+0080–U+009F). -/
+theorem isControl_iff (c : Char) :
+    isControl c = true ↔ c.toNat < 0x20 ∨ (0x7F ≤ c.toNat ∧ c.toNat ≤ 0x9F) := by
+  simp [isControl]
+
 /-- A character that may reach the terminal: not a control, or a newline or tab. -/
 def okChar (c : Char) : Bool := !isControl c || c == '\n' || c == '\t'
 
