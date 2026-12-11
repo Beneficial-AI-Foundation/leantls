@@ -10,7 +10,7 @@ What a TLS *server* needs to prove possession of its certificate key in Certific
 * RSA-PSS takes its salt as an argument (the IO layer passes fresh random bytes).
 * Loading a key checks that it is a consistent key pair (`PrivKey.KeyOk`), that its public half
   is the certificate's key, and that a test signature verifies (`PrivKey.matches`).
-* `certVerify` checks every signature it makes with the client's verifier before returning it
+* `certVerify` checks every signature it makes with the LeanTLS's own verifier (`X509.verifyCertificateVerify`, the one the client uses) before returning it
   (`certVerify_verifies`), so the server never sends a CertificateVerify a client would reject,
   and a faulty computation is not sent out.
 
@@ -143,6 +143,19 @@ def ecdsaSign (c : EC.Curve) (d : Nat) (digest : ByteArray) : Option (Nat × Nat
   let e := bits2int c digest
   let s := invBlinded c.n k (nonceBlind c d k digest) * ((e + r * d) % c.n) % c.n
   if r == 0 || s == 0 then none else some (r, s)
+
+/-- **The signer multiplies the nonce with `smulFixed`** (by definition). Lean's type system
+cannot forbid calling the variable-time `EC.Curve.smul` on a secret, so this theorem pins the
+code: any change of `ecdsaSign` to another multiplication (e.g. `smul`) breaks it. (`ecPub`,
+`EC.p256Keygen` and `EC.p256Shared` also use `smulFixed`; that is checked by reading.) -/
+theorem ecdsaSign_def (c : EC.Curve) (d : Nat) (digest : ByteArray) :
+    ecdsaSign c d digest = (do
+      let k ← rfc6979 c d digest
+      let (x, _) ← c.toAffine (c.smulFixed k c.G)
+      let r := x % c.n
+      let e := bits2int c digest
+      let s := invBlinded c.n k (nonceBlind c d k digest) * ((e + r * d) % c.n) % c.n
+      if r == 0 || s == 0 then none else some (r, s)) := rfl
 
 /-- **Side-channel hardening changes nothing functionally**: for every curve, key and digest,
 the hardened signer returns exactly what the old variable-time signer returned. -/
@@ -348,7 +361,7 @@ def certVerify (k : PrivKey) (transcriptHash salt : ByteArray) : Option (Nat × 
     if X509.verifyCertificateVerify k.pubKey sc sig transcriptHash then some (sc, sig) else none
   | none => none
 
-/-- **Every CertificateVerify the server produces passes the client's verifier** under the
+/-- **Every CertificateVerify the server produces passes the LeanTLS's own verifier** under the
 key's public half, for every transcript hash and salt. -/
 theorem certVerify_verifies (k : PrivKey) (th salt : ByteArray) (sc : Nat) (sig : ByteArray)
     (h : certVerify k th salt = some (sc, sig)) :
@@ -369,7 +382,7 @@ def selfTestSalt : ByteArray := zeros 32
 
 /-- Does the private key belong to this certificate key? The key pair is consistent
 (`PrivKey.KeyOk`), its public half equals the certificate's key, and a test CertificateVerify
-signature is produced and passes the client's verifier (`matches_sound`). -/
+signature is produced and passes the LeanTLS's own verifier (`matches_sound`). -/
 def PrivKey.matches (k : PrivKey) (pub : X509.PubKey) : Bool :=
   k.consistent && pubKeyEq k.pubKey pub && (certVerify k selfTestHash selfTestSalt).isSome
 

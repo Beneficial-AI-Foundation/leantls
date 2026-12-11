@@ -2,7 +2,10 @@
 # Byte utilities
 
 Big/little-endian encoders and decoders, XOR, constant-shape equality.
-Every encoder here comes with a decode-after-encode theorem.
+The fixed-width encoders `u8`, `be16`, `be24` come with decode-after-encode theorems
+(`rd8_u8`, `rd16_be16`, `rd24_be24`); for `beN` there are `beN_size`, `Record.byteAt_beN` and
+`Record.beN_inj` (injective below `256 ^ n`); `leN`, `decodeLE` and `decodeBE` have no
+round-trip theorem.
 -/
 namespace LeanTLS
 

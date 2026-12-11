@@ -4,8 +4,9 @@ import LeanTLS.AEAD
 # Specs checked by compiled evaluation (`native_decide`)
 
 Multi-block known-answer vectors too heavy for kernel reduction on the VD box.
-**Trust note:** `native_decide` trusts Lean's compiler (axiom `Lean.ofReduceBool`), in addition
-to the kernel. Run `#print axioms` on any of these to see it.
+**Trust note:** `native_decide` trusts Lean's compiler in addition to the kernel. In Lean 4.36
+each such proof adds its own auxiliary axiom, named `<theorem>._native.native_decide.ax_1_1`,
+which `#print axioms` lists (older Lean versions showed `Lean.ofReduceBool` instead).
 -/
 namespace LeanTLS.Spec
 open LeanTLS
