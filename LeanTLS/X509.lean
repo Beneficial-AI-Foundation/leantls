@@ -56,7 +56,8 @@ What is proved (in `LeanTLS.Spec.X509Props`, kernel-checked, no `native_decide`)
   `validate_cas`: every CA in the path, the signing trust anchor included, is `CaValid`
   (name constraints `NcOk` among it);
 * `hostMatches_iff`: the exact hostname rule; `validate_sigChecks`: the work bound.
-Signature verification itself (`signedBy`) is trusted here, not proved.
+Signature verification itself (`signedBy`) is proved against RFC 8017 / SEC 1 / FIPS 180-4 in
+`LeanTLS.Spec.SigSound` (`signedBy_sound`, T68).
 -/
 namespace LeanTLS.X509
 open Der
@@ -322,6 +323,20 @@ def curveOf : String → Option EC.Curve
   | "1.3.132.0.35" => some EC.P521
   | _ => none
 
+/-- The hash of a PKCS#1 v1.5 signature algorithm OID (RFC 4055 §5). -/
+def rsaSigHash : String → Option RSA.Hash
+  | "1.2.840.113549.1.1.11" => some .sha256
+  | "1.2.840.113549.1.1.12" => some .sha384
+  | "1.2.840.113549.1.1.13" => some .sha512
+  | _ => none
+
+/-- The hash of an ECDSA signature algorithm OID (RFC 5758 §3.2). -/
+def ecSigHash : String → Option RSA.Hash
+  | "1.2.840.10045.4.3.2" => some .sha256
+  | "1.2.840.10045.4.3.3" => some .sha384
+  | "1.2.840.10045.4.3.4" => some .sha512
+  | _ => none
+
 /-- Verify `sig` over `msg` with `key` for an X.509 signature algorithm OID; `pss` are the
     RSASSA-PSS parameters (hash, salt length) when `sigAlg` is id-RSASSA-PSS. -/
 def verifyWith (key : PubKey) (sigAlg : String) (pss : Option (RSA.Hash × Nat)) (msg sig : ByteArray) :
@@ -331,17 +346,7 @@ def verifyWith (key : PubKey) (sigAlg : String) (pss : Option (RSA.Hash × Nat))
     | .rsa pk, some (h, sLen) => RSA.verifyPssSalt pk h sLen msg sig
     | _, _ => false
   else
-  let rsaHash : Option RSA.Hash := match sigAlg with
-    | "1.2.840.113549.1.1.11" => some .sha256
-    | "1.2.840.113549.1.1.12" => some .sha384
-    | "1.2.840.113549.1.1.13" => some .sha512
-    | _ => none
-  let ecHash : Option RSA.Hash := match sigAlg with
-    | "1.2.840.10045.4.3.2" => some .sha256
-    | "1.2.840.10045.4.3.3" => some .sha384
-    | "1.2.840.10045.4.3.4" => some .sha512
-    | _ => none
-  match key, rsaHash, ecHash with
+  match key, rsaSigHash sigAlg, ecSigHash sigAlg with
   | .rsa pk, some h, _ => RSA.verifyPkcs1 pk h msg sig
   | .ec curve pt, _, some h =>
     match curveOf curve with

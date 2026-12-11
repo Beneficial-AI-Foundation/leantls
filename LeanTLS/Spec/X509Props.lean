@@ -31,8 +31,9 @@ import LeanTLS.X509
 * `validate_nc`: every CA's name constraints hold for every certificate below it in the path
   (RFC 5280 §6.1.3 (b),(c)), and the signing trust anchor's for the whole path.
 
-Signature verification (`signedBy`) is used as a black box: these theorems say *which*
-signatures were checked, not that RSA/ECDSA verification is correct.
+These theorems say *which* signatures were checked (`signedBy`); what `signedBy` accepts is
+proved in `LeanTLS.Spec.SigSound` (`signedBy_sound`: RSASSA-PSS, RSASSA-PKCS1-v1_5 or ECDSA
+on P-256/P-384/P-521 against their specifications).
 -/
 namespace LeanTLS.X509
 

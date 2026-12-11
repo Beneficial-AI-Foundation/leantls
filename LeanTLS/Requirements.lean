@@ -1,6 +1,8 @@
 import LeanTLS.Client
 import LeanTLS.Server
 import LeanTLS.Spec.X509Parse
+import LeanTLS.Spec.SHA2Props
+import LeanTLS.Spec.SigSound
 /-!
 # RFC 8446 requirements as theorems
 
@@ -2187,5 +2189,133 @@ theorem T27_alerts (a : Nat) (ha : a < 256) (body rest : ByteArray) :
     postHandshake true 13 body rest = .fatal 10 ∧
     readOutcome (.fatal a) = .fail s!"TLS: {alertName a}" (some a) :=
   ⟨alertBody_fields a ha, rfl, by simp [postHandshake], rfl⟩
+
+/-! ## Signature primitives: SHA-2 (FIPS 180-4), RSA verification (RFC 8017) (T62–T63) -/
+
+/-- **T62 — SHA-256, SHA-384 and SHA-512 are FIPS 180-4's (FIPS 180-4 §5, §6.2, §6.4, §6.5).**
+"SHA-256 … SHA-384 … SHA-512 … the final hash value H(N) is the message digest" (FIPS 180-4
+§6.2.2, §6.4.2, §6.5). Proved: for every message `m`, `SHA256.hash`, `SHA512.hash384` and
+`SHA512.hash512` (what HMAC/HKDF, the transcript hash and every signature check call) return the
+octets of the specification in `Spec.SHA2Spec`, written from FIPS 180-4 independently of the
+code (padding §5.1, parsing §5.2, functions §4.1.2/§4.1.3, schedule and rounds §6.2.2/§6.4.2,
+SHA-384 truncation §6.5). The round constants and initial hash values are not copied: the spec
+computes them from their definition (fractional parts of square / cube roots of the first 80
+primes, integer root proved correct by `iroot_spec`), and the code's tables are checked against
+that by the kernel (`K_eq`, `K512_eq`, `H0_eq`, `H512_eq`, `H384_eq`). Messages longer than
+`2^61` octets are outside FIPS 180-4; there the spec takes the length field mod `2^64` / `2^128`
+as the code does. -/
+theorem T62_sha2 (m : ByteArray) :
+    (SHA256.hash m).data.toList = Spec.SHA2.sha256 m.data.toList ∧
+    (SHA512.hash384 m).data.toList = Spec.SHA2.sha384 m.data.toList ∧
+    (SHA512.hash512 m).data.toList = Spec.SHA2.sha512 m.data.toList :=
+  ⟨Spec.SHA2Props.sha256_eq m, Spec.SHA2Props.sha384_eq m, Spec.SHA2Props.sha512_eq m⟩
+
+/-- **T63 — RSA signature verification is RFC 8017's (§8.1.2, §8.2.2, §9.1, §9.2, §B.2.1).**
+RSASSA-PKCS1-V1_5-VERIFY: "1. Length checking: If the length of the signature S is not k
+octets, output 'invalid signature' … 2. RSA verification: … m = RSAVP1 ((n, e), s) … EM =
+I2OSP (m, k) … 3. EMSA-PKCS1-v1_5 encoding … 4. Compare the encoded message EM and the second
+encoded message EM'. If they are the same, output 'valid signature'". RSASSA-PSS-VERIFY:
+"… EM = I2OSP (m, emLen) … Result = EMSA-PSS-VERIFY (M, EM, modBits - 1)". Proved, for every
+public key, hash, message and signature (no hypotheses): `RSA.verifyPkcs1` accepts exactly the
+signatures that RSASSA-PKCS1-V1_5-VERIFY calls valid (`PKCS1.Pkcs1Valid`, with RSAVP1 as
+`s < n ∧ m = s^e mod n` and the DigestInfo built by the DER encoder, so the code's fixed prefixes
+are proved: `digestInfoPrefix_eq`); `RSA.verifyPssSalt` accepts exactly the signatures `S` of
+`k` octets with `OS2IP(S) < n` such that `I2OSP(S^e mod n, ⌈(modBits−1)/8⌉)` is
+EMSA-PSS-ENCODE(M, modBits − 1) for some salt of `sLen` octets (`PKCS1.PssValid`). The RFC's
+step-by-step EMSA-PSS-VERIFY (`PKCS1.emsaPssVerify`, incl. the salt-length, trailer `0xbc`,
+top-bits and `PS ‖ 0x01` checks and MGF1) is what the code computes (`emsaPssVerify_eq`), and it
+accepts exactly those encodings (`emsaPssVerify_iff`). Hashes are T62's specification.
+Not covered: the hash input-length limits (§9.1.1 step 1) and MGF1's `maskLen ≤ 2^32·hLen`
+(§B.2.1 step 1); masks here are shorter than the modulus. -/
+theorem T63_rsa_verify (pk : RSA.PublicKey) (h : RSA.Hash) (sLen : Nat) (msg sig : ByteArray) :
+    (RSA.verifyPkcs1 pk h msg sig = true ↔
+      Spec.PKCS1.Pkcs1Valid pk.n pk.e (Spec.RSAProps.hashAlg h) msg.data.toList sig.data.toList) ∧
+    (RSA.verifyPssSalt pk h sLen msg sig = true ↔
+      Spec.PKCS1.PssValid pk.n pk.e (Spec.RSAProps.hashAlg h) sLen msg.data.toList sig.data.toList) :=
+  ⟨Spec.RSAProps.verifyPkcs1_iff pk h msg sig, Spec.RSAProps.verifyPssSalt_iff pk h sLen msg sig⟩
+
+/-- **T64 — ECDSA verification on P-256, P-384 and P-521 (SEC 1 §4.1.4, FIPS 186-5 §6.4.2,
+SEC 1 §2.2.1, §2.3.3–2.3.4, RFC 5480 §2.2, RFC 3279 §2.2.3).** "1. If r and s are not both
+integers in the interval [1, n − 1], output 'invalid' … 2. Use the hash function … H = Hash(M)
+… 3. Derive an integer e from H … 4. Compute: u1 = e·s⁻¹ mod n and u2 = r·s⁻¹ mod n.
+5. Compute: R = (xR, yR) = u1G + u2QU. If R = O, output 'invalid'. … 7. Set v = xR mod n.
+8. Compare v and r — if v = r, output 'valid'" (SEC 1 §4.1.4). Proved, for every key, hash,
+message and signature: `EC.verifyDer` on each curve accepts exactly when the key octets are
+`04 ‖ X ‖ Y` (SEC 1 §2.3.3, `len` octets each) of an affine point on the curve with coordinates
+below `p` (SEC 1 §3.2.2.1 partial validation; cofactor 1), the signature octets are the DER
+`ECDSA-Sig-Value ::= SEQUENCE { r INTEGER, s INTEGER }` (RFC 3279 §2.2.3, through the proved DER
+decoder; no BER, no trailing bytes), and `CurveSpec.Verify` holds on the digest. The
+specification (`LeanTLS.Curve.Spec`) is written from SEC 1 independently of the code: the field is
+`Fin p`, the group law is SEC 1 §2.2.1 in affine coordinates, `smul` is binary double-and-add,
+`e` is the leftmost `⌈log₂ n⌉` bits of the hash, `w = s⁻¹ mod n`. The code's Jacobian
+arithmetic, scalar multiplication and `toAffine` are proved to compute it (`double_rep`,
+`add_rep`, `smul_rep`, `toAffine_rep`); `p`, `n` of P-256 and P-384 and `p` of P-521 are proved
+prime by kernel-checked Pratt certificates (`Curve.Primes`). Trusted, not proved: the
+associativity of the group law (used only to identify binary scalar multiplication with repeated
+addition, `smul_eq_smulRep`; not needed for the statements here, which use the binary
+definition, SEC 1 §3.2's own) and, for P-521 only, the primality of the order `n` (taken as the
+hypothesis `Fermat EC.P521.n`; its certificate is not generated). -/
+theorem T64_ecdsa (pub : ByteArray) (h : RSA.Hash) (msg sig : ByteArray) :
+    (EC.verifyDer EC.P256 pub h msg sig = true ↔
+      X509.EcdsaValid CurveSpec.P256 32 pub sig (X509.hashOf h msg)) ∧
+    (EC.verifyDer EC.P384 pub h msg sig = true ↔
+      X509.EcdsaValid CurveSpec.P384 48 pub sig (X509.hashOf h msg)) ∧
+    (Pratt.Fermat EC.P521.n →
+      (EC.verifyDer EC.P521 pub h msg sig = true ↔
+        X509.EcdsaValid CurveSpec.P521 66 pub sig (X509.hashOf h msg))) := by
+  refine ⟨?_, ?_, fun hn => ?_⟩
+  · rw [Curve.verifyDer_P256, X509.octets_digest]; exact Iff.rfl
+  · rw [Curve.verifyDer_P384, X509.octets_digest]; exact Iff.rfl
+  · rw [Curve.verifyDer_P521 hn, X509.octets_digest]; exact Iff.rfl
+
+/-- **T66 — distinguished-name matching and name constraints along the path (RFC 5280 §7.1,
+§6.1.3 (b),(c), §4.2.1.10).** "Two distinguished names DN1 and DN2 match if they have the same
+number of RDNs, for each RDN in DN1 there is a matching RDN in DN2, and the matching RDNs appear
+in the same order in both DNs." "(b) If permitted_subtrees is not NULL, verify that the subject
+name is within the permitted_subtrees for X.500 distinguished names, and verify that each of the
+alternative names in the subjectAltName extension (critical or non-critical) is within the
+permitted_subtrees for that name type. (c) … is not within the excluded_subtrees". Proved: the
+code's name comparison is `Der.NameMatch` (`nameMatch_iff`), a strict subset of §7.1 (see
+`LeanTLS.Der.NameMatch`: SET OF order inside an RDN is ignored, `rdnMatch_perm`;
+PrintableString/UTF8String values compared after ASCII case folding and space folding, no
+Unicode normalisation; other values octet for octet; every name matches itself,
+`nameMatch_refl`). Chaining uses it: each issuer's subject name matches the issuer name of the
+certificate it signs (`IssuerValid.name`, `Anchored`). Name constraints of every CA in an
+accepted path hold for every certificate below it, intermediates included, and those of the
+signing trust anchor for the whole path (`validate_nc`). Subject DNs never violate a
+constraint, because a constraint of a form other than dNSName/iPAddress rejects the CA (so the
+directoryName and rfc822Name checks of (b),(c) have nothing to check). Self-issued
+intermediates are checked too (stricter than the RFC). -/
+theorem T66_names (roots : List X509.Cert) (chain : List ByteArray) (host : String) (now : Int)
+    (leaf : X509.Cert) (h : X509.validate roots chain host now = .ok leaf) :
+    (∀ n₁ n₂ : Der.Name, Der.nameMatch n₁ n₂ = true ↔ Der.NameMatch n₁ n₂) ∧
+    ∃ ints : List X509.Cert, X509.PathUp roots now leaf [] leaf 0 ints ∧
+      ∀ (k : Nat) (hk : k < ints.length), ∀ x ∈ (ints.take k).reverse ++ [leaf],
+        X509.NcOk ints[k] x :=
+  ⟨Der.nameMatch_iff, X509.validate_nc roots chain host now leaf h⟩
+
+/-- **T68 — every certificate signature path building accepts is a valid signature (RFC 5280
+§6.1.3 (a)(1), RFC 8017 §8.1.2, §8.2.2, SEC 1 §4.1.4, RFC 4055 §5, RFC 5758 §3.2).** "(a) Verify
+the basic certificate information. The certificate MUST satisfy each of the following: (1) The
+signature on the certificate can be verified using working_public_key_algorithm, the
+working_public_key, and the working_public_key_parameters." Proved: `X509.signedBy` (the only
+signature check of path building, T40) accepts a certificate only when, for the issuer's key,
+the signature value over the to-be-signed octets is a valid RSASSA-PSS (T63), RSASSA-PKCS1-v1_5
+(T63, with the hash its OID names) or ECDSA P-256/P-384/P-521 (T64, with the hash its OID
+names) signature, over the FIPS 180-4 hash (T62). For P-521 the statement holds under the
+primality of its order (T64). -/
+theorem T68_cert_signatures (c : X509.Cert) (k : X509.PubKey) (h : X509.signedBy c k = true) :
+    (∃ pk hh sLen, k = .rsa pk ∧ c.sigAlg = X509.OID_RSA_PSS ∧ c.pss = some (hh, sLen) ∧
+      Spec.PKCS1.PssValid pk.n pk.e (Spec.RSAProps.hashAlg hh) sLen
+        (Spec.RSAProps.toL c.tbs) (Spec.RSAProps.toL c.signature)) ∨
+    (∃ pk hh, k = .rsa pk ∧ (c.sigAlg, hh) ∈ X509.rsaSigAlgs ∧
+      Spec.PKCS1.Pkcs1Valid pk.n pk.e (Spec.RSAProps.hashAlg hh)
+        (Spec.RSAProps.toL c.tbs) (Spec.RSAProps.toL c.signature)) ∨
+    (∃ cv pt hh, k = .ec cv pt ∧ (c.sigAlg, hh) ∈ X509.ecSigAlgs ∧
+      ((cv = X509.OID_P256 ∧ X509.EcdsaValid CurveSpec.P256 32 pt c.signature (X509.hashOf hh c.tbs)) ∨
+       (cv = X509.OID_P384 ∧ X509.EcdsaValid CurveSpec.P384 48 pt c.signature (X509.hashOf hh c.tbs)) ∨
+       (cv = X509.OID_P521 ∧ (Pratt.Fermat EC.P521.n →
+          X509.EcdsaValid CurveSpec.P521 66 pt c.signature (X509.hashOf hh c.tbs))))) :=
+  X509.signedBy_sound h
 
 end LeanTLS.Requirements

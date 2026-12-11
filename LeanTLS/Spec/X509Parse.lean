@@ -405,12 +405,13 @@ theorem verifyWith_alg {k : PubKey} {a : String} {p : Option (RSA.Hash × Nat)} 
   unfold verifyWith at h
   split at h
   · rename_i ha; simp only [beq_iff_eq] at ha; subst ha; simp [sigAlgNames, OID_RSA_PSS]
-  · simp only at h
-    simp only [sigAlgNames, List.map_cons, List.map_nil, List.mem_cons, List.not_mem_nil, or_false]
+  · simp only [sigAlgNames, List.map_cons, List.map_nil, List.mem_cons, List.not_mem_nil, or_false]
     split at h
     · rename_i heq
+      unfold rsaSigHash at heq
       split at heq <;> simp_all
     · rename_i heq
+      unfold ecSigHash at heq
       split at heq <;> simp_all
     · simp at h
 
