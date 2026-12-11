@@ -137,6 +137,16 @@ theorem alertRecord_wire (wr : Option Dir) (a : Nat) (r : ByteArray) (wr' : Opti
       simp only [hs, Option.map_some, Option.some.injEq, Prod.mk.injEq] at h
       exact h.1 ▸ seal_wire d 21 _ p.1 p.2 (by simp [alertBody_pos]) hs
 
+theorem plainRecords_ch (v : Nat) (hv : v = 0x0303 ∨ v = 0x0301) (r sid : ByteArray) (sh : Nat × ByteArray)
+    (host : String) (c : Option ByteArray) : Wire (plainRecords 22 v (clientHello r sid sh host c)) :=
+  plainRecords_hs v 1 _ hv
+
+theorem plainRecords_sh (r sid : ByteArray) (g : Nat) (pub : ByteArray) :
+    Wire (plainRecords 22 0x0303 (serverHello r sid g pub)) := plainRecords_hs _ 2 _ (by decide)
+
+theorem plainRecords_hrr (sid : ByteArray) (g : Nat) :
+    Wire (plainRecords 22 0x0303 (helloRetryRequest sid g)) := plainRecords_hs _ 2 _ (by decide)
+
 /-! ## The path predicate -/
 
 /-- A receive of at most `ms` milliseconds is allowed: with no deadline always; with deadline `d`
@@ -247,6 +257,9 @@ macro_rules | `(tactic| wire_step) => `(tactic| first
   | with_reducible exact ccsRecord_wire
   | with_reducible exact Wire.nil
   | with_reducible exact plainRecords_hs _ _ _ (by decide)
+  | with_reducible exact plainRecords_ch _ (by decide) _ _ _ _ _
+  | with_reducible exact plainRecords_sh _ _ _ _
+  | with_reducible exact plainRecords_hrr _ _
   | (with_reducible apply sendStep_wire; assumption)
   | (with_reducible apply alertRecord_wire; assumption)
   | with_reducible apply Wire.append
@@ -324,5 +337,205 @@ theorem readOp_good (t : Bool) (ms : Nat) (total : Option Nat) (l) : Good none l
   unfold readOp; split
   · exact readLoop_good t ms _ _
   · exact good_clock_bind fun _ => (readLoop_good t ms _ _).forget
+
+/-! ## The client handshake -/
+
+section client
+variable {dl : Int}
+
+theorem clientAbort_good (a : Nat) (m : String) (l) : Good (some dl) l (clientAbort a m : Prog α) := by
+  unfold clientAbort; good_tac
+macro_rules | `(tactic| good_lemma) => `(tactic| apply clientAbort_good)
+
+theorem readPlainHs_good (ms : Nat) : ∀ n hs l, Good (some dl) l (readPlainHs ms dl n hs)
+  | 0, _, _ => by unfold readPlainHs; good_tac
+  | n + 1, hs, l => by
+    have ih := readPlainHs_good ms n
+    unfold readPlainHs; good_tac
+    all_goals exact ih _ _
+macro_rules | `(tactic| good_lemma) => `(tactic| apply readPlainHs_good)
+
+theorem readServerHello_good (ms : Nat) (l) : Good (some dl) l (readServerHello ms dl) := by
+  unfold readServerHello; good_tac
+macro_rules | `(tactic| good_lemma) => `(tactic| apply readServerHello_good)
+
+theorem flightLoop_good (ms : Nat) (hs : ByteArray) (v) : ∀ n buf f l, Good (some dl) l (flightLoop ms dl hs v n buf f)
+  | 0, _, _, _ => by unfold flightLoop; good_tac
+  | n + 1, buf, f, l => by
+    have ih := flightLoop_good ms hs v n
+    unfold flightLoop; good_tac
+    all_goals exact ih _ _ _
+macro_rules | `(tactic| good_lemma) => `(tactic| apply flightLoop_good)
+
+theorem clientKeys_good (host roots ins ms g so tr sc sh shb) (l) :
+    Good (some dl) l (clientKeys host roots ins ms dl g so tr sc sh shb) := by
+  unfold clientKeys; good_tac
+macro_rules | `(tactic| good_lemma) => `(tactic| apply clientKeys_good)
+
+theorem clientRetry_good (host roots ins ms random sid ch share sh1 body1 g cookie) (l) :
+    Good (some dl) l (clientRetry host roots ins ms dl random sid ch share sh1 body1 g cookie) := by
+  unfold clientRetry; good_tac
+macro_rules | `(tactic| good_lemma) => `(tactic| apply clientRetry_good)
+
+theorem clientHello1_good (host roots ins ms random sid share) (l) :
+    Good (some dl) l (clientHello1 host roots ins ms dl random sid share) := by
+  unfold clientHello1; good_tac
+
+/-- **The whole client handshake** (`clientConnect` = fresh state, clock reading `t0`, then
+`clientStart … (t0 + total)`): every byte string it sends is well-formed records (§5.1), and
+every receive happens right after a clock reading `t` before the deadline and waits at most until
+the deadline. -/
+theorem clientStart_good (host roots ins ms) (l) : Good (some dl) l (clientStart host roots ins ms dl) := by
+  unfold clientStart; good_tac
+  all_goals exact clientHello1_good _ _ _ _ _ _ _ _
+
+end client
+
+theorem clientConnect_eq (host : String) (roots : List X509.Cert) (ins : Bool) (ms total : Nat) :
+    clientConnect host roots ins ms total =
+      (do setSt {}; let t0 ← clock; clientStart host roots ins ms (t0 + total)) := rfl
+
+theorem clientConnect_good (host roots ins ms total) (l) : Good none l (clientConnect host roots ins ms total) :=
+  good_setSt_bind (good_clock_bind fun _ => (clientStart_good _ _ _ _ _).forget)
+
+/-! ## The server handshake (no deadline: `Server.accept` gets a per-receive timeout) -/
+
+theorem sFail_good (a : Option Nat) (m : String) (l) : Good none l (sFail a m) := by unfold sFail; good_tac
+macro_rules | `(tactic| good_lemma) => `(tactic| apply sFail_good)
+
+theorem readClientHello_good (ms : Nat) (c : Bool) : ∀ n hs l, Good none l (readClientHello ms c n hs)
+  | 0, hs, l => by unfold readClientHello; good_tac
+  | n + 1, hs, l => by
+    have ih := readClientHello_good ms c n
+    unfold readClientHello; good_tac
+    all_goals exact ih _ _
+macro_rules | `(tactic| good_lemma) => `(tactic| apply readClientHello_good)
+
+theorem readFirstHello_good (ms : Nat) (c : Bool) (l) : Good none l (readFirstHello ms c) := by
+  unfold readFirstHello; good_tac
+macro_rules | `(tactic| good_lemma) => `(tactic| apply readFirstHello_good)
+
+theorem finishedLoop_good (chs tr : ByteArray) (e : Bool) (ms : Nat) :
+    ∀ n cbuf sk l, Good none l (finishedLoop chs tr e ms n cbuf sk)
+  | 0, _, _, _ => by unfold finishedLoop; good_tac
+  | n + 1, cbuf, sk, l => by
+    have ih := finishedLoop_good chs tr e ms n
+    unfold finishedLoop; good_tac
+    all_goals exact ih _ _ _
+macro_rules | `(tactic| good_lemma) => `(tactic| apply finishedLoop_good)
+
+theorem serverFinish_good (ident ms ch pre c g pub sh alpn) (l) :
+    Good none l (serverFinish ident ms ch pre c g pub sh alpn) := by
+  unfold serverFinish; good_tac
+macro_rules | `(tactic| good_lemma) => `(tactic| apply serverFinish_good)
+
+theorem serverKeys_good (ident ms ch pre c g peer alpn) (l) :
+    Good none l (serverKeys ident ms ch pre c g peer alpn) := by
+  unfold serverKeys; good_tac
+macro_rules | `(tactic| good_lemma) => `(tactic| apply serverKeys_good)
+
+theorem serverRetry_good (ident ms b ch g) (l) : Good none l (serverRetry ident ms b ch g) := by
+  unfold serverRetry; good_tac
+macro_rules | `(tactic| good_lemma) => `(tactic| apply serverRetry_good)
+
+theorem good_recvBytes_none (ms : Nat) (l) : Good none l (recvBytes ms) := .recv _ _ _ trivial fun _ => .pure _ _
+macro_rules | `(tactic| good_lemma) => `(tactic| apply good_recvBytes_none)
+
+/-- **The whole server handshake**: every byte string `serverAccept` sends is well-formed records. -/
+theorem serverAccept_good (pick ms) (l) : Good none l (serverAccept pick ms) := by
+  unfold serverAccept; good_tac
+
+/-! ## What `Good` means for a run -/
+
+/-- **Only well-formed records are sent**: running a `Good` program appends to the output only
+byte strings that are sequences of well-formed records. -/
+theorem Good.run_out {dl l : Option Int} {p : Prog α} (h : Good dl l p) (w : World) :
+    ∃ new, (run p w).2.out = w.out ++ new ∧ ∀ b ∈ new, Wire b := by
+  induction h generalizing w with
+  | pure => exact ⟨[], by simp [run]⟩
+  | fail => exact ⟨[], by simp [run]⟩
+  | send b k l hb _ ih =>
+    obtain ⟨n, h1, h2⟩ := ih { w with out := w.out ++ [b] }
+    exact ⟨b :: n, by simp [run, h1], by simp only [List.mem_cons]; rintro x (rfl | hx); exact hb; exact h2 x hx⟩
+  | trySend b k l hb _ ih =>
+    obtain ⟨n, h1, h2⟩ := ih { w with out := w.out ++ [b] }
+    exact ⟨b :: n, by simp [run, h1], by simp only [List.mem_cons]; rintro x (rfl | hx); exact hb; exact h2 x hx⟩
+  | recv ms k l _ _ ih => exact ih _ _
+  | random n k l _ ih => exact ih _ _
+  | now k l _ ih => exact ih _ _
+  | get k l _ ih => exact ih _ _
+  | set s k l _ ih => exact ih _
+
+/-- **Nothing is received once the deadline has passed**: if every clock reading from now on is
+at least `d` (and the last reading, if any, too), a program `Good` for deadline `d` receives
+nothing more. -/
+theorem Good.run_no_recv {d : Int} {l : Option Int} {p : Prog α} (h : Good (some d) l p) (w : World)
+    (hc : ∀ i, w.ticks ≤ i → d ≤ w.clock i) (hl : ∀ t, l = some t → d ≤ t) :
+    (run p w).2.recvs = w.recvs := by
+  induction h generalizing w with
+  | pure => rfl
+  | fail => rfl
+  | send b k l _ _ ih => exact ih _ hc hl
+  | trySend b k l _ _ ih => exact ih _ hc hl
+  | recv ms k l hr _ _ =>
+    obtain ⟨t, ht, hlt, _⟩ := hr
+    have := hl t ht; omega
+  | random n k l _ ih => exact ih _ _ hc hl
+  | now k l _ ih =>
+    exact ih _ { w with ticks := w.ticks + 1 } (fun i hi => hc i (by simp at hi; omega))
+      (fun t ht => by simp at ht; subst ht; exact hc _ (Nat.le_refl _))
+  | get k l _ ih => exact ih _ _ hc hl
+  | set s k l _ ih => exact ih _ hc hl
+
+/-- **A receive waits at most until the deadline** (log form): each receive of a `Good` program
+for deadline `d` happens at a clock reading `t < d` and asks for at most `d - t` milliseconds. -/
+theorem recvBefore_spec (ms : Nat) (d : Int) (w : World) :
+    run (recvBefore ms (some d)) w =
+      if d ≤ w.clock w.ticks then (.ok none, { w with ticks := w.ticks + 1 })
+      else (.ok (recvOf w.input).1, { w with
+        ticks := w.ticks + 1
+        input := (recvOf w.input).2
+        recvs := w.recvs ++ [min ms (d - w.clock w.ticks).toNat] }) := by
+  show run (Prog.bind (Prog.now Prog.pure) _) w = _
+  simp only [Prog.bind, run]
+  split <;> rfl
+
+/-- Past the deadline with no complete record buffered, `readRecord` gives a timeout without
+receiving. -/
+theorem readRecord_timeout (ms : Nat) (d : Int) (n : Nat) (w : World) (hb : takeRecord w.st.rbuf = none)
+    (hc : d ≤ w.clock w.ticks) :
+    run (readRecord ms (some d) (n + 1)) w = (.ok .timeout, { w with ticks := w.ticks + 1 }) := by
+  simp only [readRecord, run_getSt_bind, hb]
+  rw [run_bind, recvBefore_spec, if_pos hc]
+  rfl
+
+/-- **The handshake ends when its deadline has passed** (client): if the clock is past the
+deadline when `readPlainHs` (reading the ServerHello) or `flightLoop` (reading the server's
+encrypted flight) needs another record, the handshake fails ("handshake timed out"), the
+connection is marked failed, and nothing is received. -/
+theorem readPlainHs_timeout (ms : Nat) (d : Int) (n : Nat) (hs : ByteArray) (w : World)
+    (hp : parseHs hs = none) (hb : takeRecord w.st.rbuf = none) (hc : d ≤ w.clock w.ticks) :
+    (run (readPlainHs ms d (n + 1) hs) w).1 = .error "TLS: handshake timed out" ∧
+    (run (readPlainHs ms d (n + 1) hs) w).2.st.failed = true ∧
+    (run (readPlainHs ms d (n + 1) hs) w).2.recvs = w.recvs := by
+  simp only [readPlainHs, hp]
+  rw [run_bind, show recvFuel = (recvFuel - 1) + 1 from rfl, readRecord_timeout ms d _ w hb hc]
+  simp only [failConn_run]
+  have := markFailed_quiet none { w with ticks := w.ticks + 1 } (Or.inr rfl)
+  refine ⟨by simp, this.2.1, ?_⟩
+  simp [markFailed, run_getSt_bind]
+
+theorem flightLoop_timeout (ms : Nat) (d : Int) (shs : ByteArray) (v) (n : Nat) (buf : ByteArray) (f : Flight)
+    (w : World) (hf : f.st ≠ .connected) (hp : parseHs buf = none) (hb : takeRecord w.st.rbuf = none)
+    (hc : d ≤ w.clock w.ticks) :
+    (run (flightLoop ms d shs v (n + 1) buf f) w).1 = .error "TLS: handshake timed out" ∧
+    (run (flightLoop ms d shs v (n + 1) buf f) w).2.st.failed = true ∧
+    (run (flightLoop ms d shs v (n + 1) buf f) w).2.recvs = w.recvs := by
+  simp only [flightLoop, hf, if_false, hp]
+  rw [run_bind, show recvFuel = (recvFuel - 1) + 1 from rfl, readRecord_timeout ms d _ w hb hc]
+  simp only [failConn_run]
+  have := markFailed_quiet none { w with ticks := w.ticks + 1 } (Or.inr rfl)
+  refine ⟨by simp, this.2.1, ?_⟩
+  simp [markFailed, run_getSt_bind]
 
 end LeanTLS.Model
