@@ -531,7 +531,7 @@ theorem flightLoop_timeout (ms : Nat) (d : Int) (shs : ByteArray) (v) (n : Nat) 
     (run (flightLoop ms d shs v (n + 1) buf f) w).1 = .error "TLS: handshake timed out" ∧
     (run (flightLoop ms d shs v (n + 1) buf f) w).2.st.failed = true ∧
     (run (flightLoop ms d shs v (n + 1) buf f) w).2.recvs = w.recvs := by
-  simp only [flightLoop, hf, if_false, hp]
+  simp only [flightLoop, hf, ite_false, hp]
   rw [run_bind, show recvFuel = (recvFuel - 1) + 1 from rfl, readRecord_timeout ms d _ w hb hc]
   simp only [failConn_run]
   have := markFailed_quiet none { w with ticks := w.ticks + 1 } (Or.inr rfl)

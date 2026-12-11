@@ -624,7 +624,7 @@ theorem sendStep_small (ty : UInt8) (data sec : ByteArray) (n : Nat) (h1 : data.
   have hm : min 16384 (data.size - 0) = data.size := by
     rw [show maxPlaintextLen = 16384 from rfl] at h1; omega
   simp only [Dir.sendStep, Dir.sealAll, Dir.sealAll.go, hm, Nat.zero_add, ByteArray.extract_zero_size,
-    Dir.seal, seqLimit, show (dirAt sec n).seq = n from rfl, hn, if_true, ge_iff_le, Nat.le_refl,
+    Dir.seal, seqLimit, show (dirAt sec n).seq = n from rfl, hn, ite_true, ge_iff_le, Nat.le_refl,
     ByteArray.empty_append]
   simp [sealedRun, dirAt]
 
@@ -637,7 +637,7 @@ theorem markFailed_alert (a : Nat) (sec : ByteArray) (n : Nat) (w : World) (hf :
       out := w.out ++ [sealedRun sec n [(21, alertBody a)]]
       st := { w.st with failed := true, wr := some (dirAt sec (n + 1)) } }) := by
   simp only [markFailed, run_getSt_bind, hf, hwr, alertRecord, Dir.seal, seqLimit,
-    show (dirAt sec n).seq = n from rfl, hn, if_true, Option.map_some, run_setSt_bind, run_emitTry]
+    show (dirAt sec n).seq = n from rfl, hn, ite_true, Option.map_some, run_setSt_bind, run_emitTry]
   simp [sealedRun, dirAt, ByteArray.append_empty]
 
 /-- After a failure, or without an alert, `markFailed` sends nothing. -/
@@ -665,7 +665,7 @@ theorem closeOp_sends (sec : ByteArray) (n : Nat) (w : World) (hf : w.st.failed 
     run closeOp w = (.ok (), { w with
       out := w.out ++ [sealedRun sec n [(21, alertBody 0)]]
       st := { w.st with wr := some (dirAt sec (n + 1)) } }) := by
-  simp only [closeOp, run_getSt_bind, hf, hwr, Bool.false_eq_true, if_false,
+  simp only [closeOp, run_getSt_bind, hf, hwr, Bool.false_eq_true, ite_false,
     sendStep_small 21 (alertBody 0) sec n (by simp [alertBody_size, maxPlaintextLen]) hn,
     run_setSt_bind, run_emitTry]
 
@@ -683,7 +683,7 @@ theorem failed_silent (w : World) (hf : w.st.failed = true) (data : ByteArray) (
       run (readLoop t ms dl readFuel) w' = (.error "TLS: connection failed", w') := by
     intro dl w' hw
     have hk : ∀ k, run (readLoop t ms dl (k + 1)) w' = (.error "TLS: connection failed", w') := by
-      intro k; simp only [readLoop, run_getSt_bind, hw, hf, if_true, run_abort]
+      intro k; simp only [readLoop, run_getSt_bind, hw, hf, ite_true, run_abort]
     exact hk 1048575
   have hr : (run (readOp t ms total) w).2.out = w.out ∧ (run (readOp t ms total) w).2.st.failed = true := by
     unfold readOp; split
@@ -709,7 +709,7 @@ theorem sendSealed_small (ty : UInt8) (data sec : ByteArray) (n : Nat) (w : Worl
     run (sendSealed ty data) w = (.ok (), { w with
       out := w.out ++ [sealedRun sec n [(ty, data)]]
       st := { w.st with wr := some (dirAt sec (n + 1)) } }) := by
-  simp only [sendSealed, run_getSt_bind, hf, hwr, Bool.false_eq_true, if_false,
+  simp only [sendSealed, run_getSt_bind, hf, hwr, Bool.false_eq_true, ite_false,
     sendStep_small ty data sec n hs hn, run_setSt_bind, run_emit]
 
 /-- **Sending a KeyUpdate** (§4.6.3, §7.2): `keyUpdateOp` sends one record, the KeyUpdate message,
@@ -743,7 +743,7 @@ theorem onKeyUpdate_spec (req : Bool) (sec : ByteArray) (n : Nat) (w : World) (h
   simp only [onKeyUpdate, run_modifySt_bind]
   cases req
   · simp [hwr]
-  · simp only [if_true]
+  · simp only [ite_true]
     rw [keyUpdateOp_sends false sec n { w with st := { w.st with rd := w.st.rd.next } } hf hwr hn]
     simp
 
@@ -800,7 +800,7 @@ theorem onKeyUpdate_closed (c : Bool) (req : Bool) : Pres (ClosedIs c) (onKeyUpd
   have h' : ClosedIs c { w with st := { w.st with rd := w.st.rd.next } } := by unfold ClosedIs; exact h
   simp only [onKeyUpdate, run_modifySt_bind]
   cases req
-  · simp only [Bool.false_eq_true, if_false, run_pure]; exact h'
+  · simp only [Bool.false_eq_true, ite_false, run_pure]; exact h'
   · exact (ops_keep_closed c ByteArray.empty false).2.1 _ h'
 
 theorem handlePost_closed (c : Bool) (t : Bool) : ∀ n, Pres (ClosedIs c) (handlePost t n)
