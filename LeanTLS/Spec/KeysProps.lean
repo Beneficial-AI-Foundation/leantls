@@ -230,14 +230,14 @@ theorem ctEq_true_eq (a b : ByteArray) (h : ctEq a b = true) : a = b := by
     have e : byteAt a i = byteAt b i := UInt8.xor_eq_zero_iff.1 hx
     rwa [byteAt_eq _ _ h1, byteAt_eq _ _ h2] at e
 
-/-- RSASSA-PSS verification (RFC 8017 §8.1.2, EMSA-PSS-VERIFY §9.1.2 with `sLen = hLen`):
+/-- RSASSA-PSS verification (RFC 8017 §8.1.2, EMSA-PSS-VERIFY §9.1.2 with salt length `sLen`):
 accepted only if every check of the RFC holds, in its order:
 RSAVP1 length and range (§8.1.2 step 1–2); `m` fits in `emLen` bytes and
 `emLen ≥ hLen + sLen + 2` (step 3); trailer byte `0xbc` (step 4); the top `8·emLen − emBits`
 bits of `maskedDB` are zero (step 6); `PS` is all zeros followed by `0x01` (step 10); and
-`H = Hash(0x00⁸ ‖ Hash(M) ‖ salt)` with `salt` the last `hLen` bytes of `DB` (steps 11–14). -/
-theorem verifyPss_sound (pk : RSA.PublicKey) (h : RSA.Hash) (msg sig : ByteArray)
-    (hv : RSA.verifyPss pk h msg sig = true) :
+`H = Hash(0x00⁸ ‖ Hash(M) ‖ salt)` with `salt` the last `sLen` bytes of `DB` (steps 11–14). -/
+theorem verifyPssSalt_sound (pk : RSA.PublicKey) (h : RSA.Hash) (sLen : Nat) (msg sig : ByteArray)
+    (hv : RSA.verifyPssSalt pk h sLen msg sig = true) :
     let emBits := Nat.log2 pk.n + 1 - 1
     let emLen := (emBits + 7) / 8
     let m := decodeBE sig ^ pk.e % pk.n
@@ -248,14 +248,14 @@ theorem verifyPss_sound (pk : RSA.PublicKey) (h : RSA.Hash) (msg sig : ByteArray
     let topMask : UInt8 := (0xff : UInt8) >>> topBits.toUInt8
     let db0 := xorWith maskedDB (RSA.mgf1 h H (emLen - h.len - 1))
     let db := db0.set! 0 (byteAt db0 0 &&& topMask)
-    let psLen := emLen - h.len - h.len - 2
+    let psLen := emLen - h.len - sLen - 2
     sig.size = pk.k ∧ decodeBE sig < pk.n ∧
-    m < 2 ^ (8 * emLen) ∧ h.len + h.len + 2 ≤ emLen ∧
+    m < 2 ^ (8 * emLen) ∧ h.len + sLen + 2 ≤ emLen ∧
     byteAt em (emLen - 1) = 0xbc ∧
     (0 < topBits → byteAt maskedDB 0 &&& ~~~topMask = 0) ∧
     (∀ i < psLen, byteAt db i = 0) ∧ byteAt db psLen = 1 ∧
-    H = h.digest (zeros 8 ++ h.digest msg ++ db.extract (db.size - h.len) db.size) := by
-  unfold RSA.verifyPss at hv
+    H = h.digest (zeros 8 ++ h.digest msg ++ db.extract (db.size - sLen) db.size) := by
+  unfold RSA.verifyPssSalt at hv
   split at hv
   · cases hv
   · rename_i m hm
@@ -278,6 +278,28 @@ theorem verifyPss_sound (pk : RSA.PublicKey) (h : RSA.Hash) (msg sig : ByteArray
       ne_eq, Decidable.not_not, Bool.and_eq_true, not_and, List.any_eq_true, List.mem_range,
       not_exists] at c1 c2 c3 c4
     refine ⟨h1, h2, c1.1, c1.2, c2, c3, fun i hi => c4.1 i hi, c4.2, c5⟩
+
+/-- `verifyPss` (CertificateVerify, `sLen = hLen`) is `verifyPssSalt` with the hash length. -/
+theorem verifyPss_sound (pk : RSA.PublicKey) (h : RSA.Hash) (msg sig : ByteArray)
+    (hv : RSA.verifyPss pk h msg sig = true) :
+    let emBits := Nat.log2 pk.n + 1 - 1
+    let emLen := (emBits + 7) / 8
+    let m := decodeBE sig ^ pk.e % pk.n
+    let em := beN emLen m
+    let maskedDB := em.extract 0 (emLen - h.len - 1)
+    let H := em.extract (emLen - h.len - 1) (emLen - 1)
+    let topBits := 8 * emLen - emBits
+    let topMask : UInt8 := (0xff : UInt8) >>> topBits.toUInt8
+    let db0 := xorWith maskedDB (RSA.mgf1 h H (emLen - h.len - 1))
+    let db := db0.set! 0 (byteAt db0 0 &&& topMask)
+    let psLen := emLen - h.len - h.len - 2
+    sig.size = pk.k ∧ decodeBE sig < pk.n ∧
+    m < 2 ^ (8 * emLen) ∧ h.len + h.len + 2 ≤ emLen ∧
+    byteAt em (emLen - 1) = 0xbc ∧
+    (0 < topBits → byteAt maskedDB 0 &&& ~~~topMask = 0) ∧
+    (∀ i < psLen, byteAt db i = 0) ∧ byteAt db psLen = 1 ∧
+    H = h.digest (zeros 8 ++ h.digest msg ++ db.extract (db.size - h.len) db.size) :=
+  verifyPssSalt_sound pk h h.len msg sig hv
 
 /-! ## Known-answer tests: key loading (`native_decide`)
 
@@ -333,7 +355,7 @@ theorem ec_test_key_matches :
     (Sign.PrivKey.ec ecD ecPubBytes).matches (.ec X509.OID_P256 ecPubBytes) = true := by
   native_decide
 
-/-- The RSA-PSS signature the server makes for one transcript passes the client's verifier and
+/-- The RSA-PSS signature the server makes for one transcript passes LeanTLS's own verifier and
 equals the unblinded signature (all inputs: `Sign.pssSign_eq_ref`, `Sign.certVerify_verifies`). -/
 theorem rsa_certVerify_kat :
     (match Sign.certVerify (.rsa rsaN 65537 rsaD rsaP rsaQ) (SHA256.hash (ofString "transcript"))

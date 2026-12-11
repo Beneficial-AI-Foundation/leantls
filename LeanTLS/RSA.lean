@@ -104,8 +104,8 @@ def mgf1 (h : Hash) (seed : ByteArray) (len : Nat) : ByteArray :=
   let blocks := (len + h.len - 1) / h.len
   ((List.range blocks).foldl (fun acc c => acc ++ h.digest (seed ++ beN 4 c)) ByteArray.empty).extract 0 len
 
-/-- EMSA-PSS verification (RFC 8017 §9.1.2) with salt length = hash length (as TLS 1.3 requires). -/
-def verifyPss (pk : PublicKey) (h : Hash) (msg sig : ByteArray) : Bool :=
+/-- EMSA-PSS verification (RFC 8017 §9.1.2) with salt length `sLen`. -/
+def verifyPssSalt (pk : PublicKey) (h : Hash) (sLen : Nat) (msg sig : ByteArray) : Bool :=
   match vp1 pk sig with
   | none => false
   | some m =>
@@ -113,7 +113,6 @@ def verifyPss (pk : PublicKey) (h : Hash) (msg sig : ByteArray) : Bool :=
     let emBits := modBits - 1
     let emLen := (emBits + 7) / 8
     let hLen := h.len
-    let sLen := hLen
     if m ≥ 2 ^ (8 * emLen) || emLen < hLen + sLen + 2 then false else
     let em := beN emLen m
     if byteAt em (emLen - 1) != 0xbc then false else
@@ -129,5 +128,10 @@ def verifyPss (pk : PublicKey) (h : Hash) (msg sig : ByteArray) : Bool :=
     let salt := db.extract (db.size - sLen) db.size
     let h' := h.digest (zeros 8 ++ h.digest msg ++ salt)
     ctEq hh h'
+
+/-- EMSA-PSS verification with salt length = hash length (as TLS 1.3 requires for
+    CertificateVerify, RFC 8446 §4.2.3). -/
+def verifyPss (pk : PublicKey) (h : Hash) (msg sig : ByteArray) : Bool :=
+  verifyPssSalt pk h h.len msg sig
 
 end LeanTLS.RSA

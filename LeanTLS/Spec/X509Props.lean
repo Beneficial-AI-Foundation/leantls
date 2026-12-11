@@ -8,11 +8,12 @@ import LeanTLS.X509
   - the name has no `*` label and no empty label, and both normalise to the same characters; or
   - the name is `*.rest`, `rest` has at least two labels, none of them `*` or empty, and the
     host is one non-empty label (no `.`) followed by `.rest`.
-  There is no IP-address or IDN special case: an IP host is compared like a DNS name, and
-  A-labels (`xn--…`) are compared as ASCII.
+  There is no IDN special case: A-labels (`xn--…`) are compared as ASCII. IP hosts are not
+  compared with dNSName entries at all (`nameOk`, `NameOk`): an IP address host matches only an
+  iPAddress entry with the same bytes.
 * `ValidPath roots now host chain leaf`: RFC 5280 §6.1 as implemented. The leaf is the first
   certificate sent, parses, is in its validity period, has no unknown critical extension,
-  names the host and allows serverAuth; and there are intermediates `i₁ … iₖ` (k ≤ 8), each one
+  names the host (`NameOk`), allows serverAuth and, if it has keyUsage, digitalSignature; and there are intermediates `i₁ … iₖ` (k ≤ 8), each one
   of the certificates the server sent, such that every certificate is signed by the next one's
   key with matching names, every `iⱼ` is a CA (`cA=TRUE`, `keyCertSign` if `keyUsage` is present)
   in its validity period without unknown critical extensions and with
@@ -215,13 +216,33 @@ def PathUp (roots : List Cert) (now : Int) : Cert → Nat → List Cert → Prop
   | c, _, [] => Anchored roots c
   | c, d, i :: is => IssuerValid now c i d ∧ PathUp roots now i (d + 1) is
 
+/-- The leaf names the host: an IP address host (`IP.hostIP host = some ip`) by an iPAddress
+    entry with exactly those bytes; any other host is not an IP literal and matches a dNSName
+    entry by the RFC 6125 rule (`NameMatches`). -/
+def NameOk (leaf : Cert) (host : String) : Prop :=
+  (∀ ip, IP.hostIP host = some ip → ip ∈ leaf.ipAddrs) ∧
+  (IP.hostIP host = none → IP.isIPLiteral host = false ∧ ∃ n ∈ leaf.dnsNames, NameMatches n host)
+
+theorem nameOk_sound (leaf : Cert) (host : String) (h : nameOk leaf host = true) :
+    NameOk leaf host := by
+  unfold nameOk at h
+  split at h
+  · rename_i ip hip
+    refine ⟨fun ip' h' => ?_, fun hn => by rw [hip] at hn; cases hn⟩
+    rw [hip] at h'; cases h'; simpa using h
+  · rename_i hip
+    simp only [Bool.and_eq_true, Bool.not_eq_true', List.any_eq_true] at h
+    obtain ⟨h1, n, hn, hm⟩ := h
+    refine ⟨fun ip' h' => (by rw [hip] at h'; cases h'), fun _ => ⟨h1, n, hn, (hostMatches_iff n host).1 hm⟩⟩
+
 /-- What the leaf itself must satisfy. -/
 structure LeafValid (now : Int) (host : String) (leaf : Cert) : Prop where
   notBefore : leaf.notBefore ≤ now
   notAfter : now ≤ leaf.notAfter
   noUnknownCritical : leaf.unknownCritical = []
-  host : ∃ n ∈ leaf.dnsNames, NameMatches n host
+  host : NameOk leaf host
   serverAuth : leaf.ekuServerAuth ≠ some false
+  digitalSignature : ∀ ku, leaf.keyUsage = some ku → ku &&& KU_DIGITAL_SIGNATURE ≠ 0
 
 /-- **RFC 5280 §6.1 path validation as implemented** (see the module docstring). -/
 def ValidPath (roots : List Cert) (now : Int) (host : String) (chain : List ByteArray)
@@ -352,42 +373,40 @@ theorem mem_poolOf {chain : List ByteArray} {x : Cert} (h : x ∈ poolOf chain) 
 /-- The checks `validate` makes, unfolded. -/
 theorem validate_ok {roots : List Cert} {chain : List ByteArray} {host : String} {now : Int}
     {leaf : Cert} (h : validate roots chain host now = .ok leaf) :
-    ∃ leafDer, chain.head? = some leafDer ∧ parse leafDer = .ok leaf ∧ timeOk leaf now = true ∧
-      leaf.unknownCritical.isEmpty = true ∧ leaf.dnsNames.any (hostMatches · host) = true ∧
-      leaf.ekuServerAuth.getD true = true ∧ chainOk roots (poolOf chain) now leaf = true := by
+    ∃ leafDer, chain.head? = some leafDer ∧ parse leafDer = .ok leaf ∧
+      leafProblem leaf host now = none ∧ chainOk roots (poolOf chain) now leaf = true := by
   unfold validate at h
-  revert h
-  cases chain.head? with
-  | none => intro h; cases h
-  | some leafDer =>
-    simp only [bind, Except.bind]
-    cases hp : parse leafDer with
-    | error e => intro h; cases h
-    | ok l =>
-      simp only
-      by_cases h1 : timeOk l now <;> by_cases h2 : l.unknownCritical.isEmpty <;>
-        by_cases h3 : l.dnsNames.any (hostMatches · host) <;>
-        by_cases h4 : l.ekuServerAuth.getD true <;>
-        by_cases h5 : chainOk roots (poolOf chain) now l <;>
-        simp_all [pure, Except.pure, throw, throwThe, MonadExceptOf.throw] <;>
-        (try (intro he; subst he; exact ⟨h1, h2, h3, h4, h5⟩)) <;>
-        (intro he; split at he <;> simp_all)
+  split at h
+  · cases h
+  · rename_i leafDer hd
+    split at h
+    · cases h
+    · rename_i l hp
+      split at h
+      · cases h
+      · rename_i hl
+        split at h
+        · rename_i hc
+          cases h
+          exact ⟨leafDer, hd, hp, hl, hc⟩
+        · cases h
 
 /-- **Soundness of path validation.** Every chain `validate` accepts is a `ValidPath`: signed
     up to a trusted root, every issuer a CA with `keyCertSign` (where present) inside its
-    validity period, pathLen respected, no unknown critical extension, leaf names `host`. -/
+    validity period, pathLen respected, no unknown critical extension, leaf names `host` (an IP
+    host by an iPAddress entry only), allows serverAuth and digitalSignature. -/
 theorem validate_sound (roots : List Cert) (chain : List ByteArray) (host : String) (now : Int)
     (leaf : Cert) (h : validate roots chain host now = .ok leaf) :
     ValidPath roots now host chain leaf := by
-  obtain ⟨leafDer, hd, hp, h1, h2, h3, h4, h5⟩ := validate_ok h
-  obtain ⟨full, hl, hm, hpath⟩ := chainOk_sound roots (poolOf chain) now leaf h5
-  refine ⟨leafDer, hd, hp, ?_, full, Nat.le_trans hl (poolOf_length chain),
+  obtain ⟨leafDer, hd, hp, hl, h5⟩ := validate_ok h
+  obtain ⟨h1, h2, h3, h4, h6⟩ := leafProblem_none leaf host now hl
+  obtain ⟨full, hlen, hm, hpath⟩ := chainOk_sound roots (poolOf chain) now leaf h5
+  refine ⟨leafDer, hd, hp, ?_, full, Nat.le_trans hlen (poolOf_length chain),
     fun x hx => mem_poolOf (hm x hx), hpath⟩
-  simp only [timeOk, Bool.and_eq_true, decide_eq_true_eq, List.isEmpty_iff,
-    List.any_eq_true] at h1 h2 h3
-  obtain ⟨n, hn, hm⟩ := h3
-  refine ⟨h1.1, h1.2, h2, ⟨n, hn, (hostMatches_iff n host).1 hm⟩, ?_⟩
-  intro hf; rw [hf] at h4; simp at h4
+  simp only [timeOk, Bool.and_eq_true, decide_eq_true_eq, List.isEmpty_iff] at h1 h2
+  refine ⟨h1.1, h1.2, h2, nameOk_sound leaf host h3, ?_, ?_⟩
+  · intro hf; rw [hf] at h4; simp at h4
+  · intro ku hku; rw [hku] at h6; simpa using h6
 
 /-- **pathLen in accepted chains**: if `validate` accepts, there is a path whose CA at
     position `k` (k intermediates below it) has `pathLen ≥ k` whenever it has a pathLen. -/
