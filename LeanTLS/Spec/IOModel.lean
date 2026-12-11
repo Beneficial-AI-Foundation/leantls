@@ -555,6 +555,14 @@ theorem readRecord_pres (I : World → Prop) (hI : SendOnly I) (ms : Nat) (dl : 
   rw [hr]
   exact hI w _ ho (by rw [hs]) h
 
+theorem onKeyUpdate_pres (pre : ByteArray) (req : Bool) : Pres (SealInv pre) (onKeyUpdate req) := by
+  intro w h
+  simp only [onKeyUpdate, run_modifySt_bind]
+  have h1 := SealInv_sendOnly pre w { w with st := { w.st with rd := w.st.rd.next } } rfl rfl h
+  split
+  · exact keyUpdateOp_pres pre false _ h1
+  · exact h1
+
 theorem handlePost_pres (pre : ByteArray) (t : Bool) : ∀ n, Pres (SealInv pre) (handlePost t n)
   | 0 => Pres.pure ()
   | n + 1 => by
@@ -567,13 +575,8 @@ theorem handlePost_pres (pre : ByteArray) (t : Bool) : ∀ n, Pres (SealInv pre)
         SealInv_sendOnly pre w _ rfl rfl h
       split
       · exact handlePost_pres pre t n _ h1
-      · simp only [run_modifySt_bind]
-        split
-        · refine Pres.bind (sendSealed_pres pre 22 _ (by simp))
-            (fun _ => Pres.bind (fun w h => by simp only [run_modifySt]; exact SealInv_next pre w h)
-              (fun _ => handlePost_pres pre t n)) _ ?_
-          exact SealInv_sendOnly pre w _ rfl rfl h
-        · exact handlePost_pres pre t n _ (SealInv_sendOnly pre w _ rfl rfl h)
+      · refine Pres.bind (onKeyUpdate_pres pre _) (fun _ => handlePost_pres pre t n) _ ?_
+        exact SealInv_sendOnly pre w _ rfl rfl h
       · exact failConn_pres pre _ _ _ h1
 
 theorem readLoop_pres (pre : ByteArray) (t : Bool) (ms : Nat) (dl : Option Int) :
@@ -725,6 +728,33 @@ theorem keyUpdateOp_sends (req : Bool) (sec : ByteArray) (n : Nat) (w : World) (
 theorem parseKeyUpdate_u8 (b : Nat) (hb : b = 0 ∨ b = 1) : parseKeyUpdate (u8 b) = .ok (b = 1) := by
   rcases hb with rfl | rfl <;> rfl
 
+
+/-- **Receiving a KeyUpdate** (§4.6.3): `onKeyUpdate` (what `handlePost` runs for every KeyUpdate,
+`handlePost_keyUpdate`) switches the receiving direction to the next generation; if the peer
+asked, it sends exactly one KeyUpdate (`update_not_requested`) under the old sending key and then
+sends under the next generation from sequence number 0; otherwise it sends nothing. -/
+theorem onKeyUpdate_spec (req : Bool) (sec : ByteArray) (n : Nat) (w : World) (hf : w.st.failed = false)
+    (hwr : w.st.wr = some (dirAt sec n)) (hn : n < 2 ^ 64) :
+    run (onKeyUpdate req) w = (.ok (), { w with
+      out := w.out ++ (if req then [sealedRun sec n [(22, hsMsg 24 (u8 0))]] else [])
+      st := { w.st with
+        rd := w.st.rd.next
+        wr := some (if req then dirAt (nextTrafficSecret sec) 0 else dirAt sec n) } }) := by
+  simp only [onKeyUpdate, run_modifySt_bind]
+  cases req
+  · simp [hwr]
+  · simp only [if_true]
+    rw [keyUpdateOp_sends false sec n { w with st := { w.st with rd := w.st.rd.next } } hf hwr hn]
+    simp
+
+/-- `handlePost` hands every KeyUpdate to `onKeyUpdate`, after taking it out of the buffer
+(the decision `postHandshake`, T20, says when a message is a valid KeyUpdate). -/
+theorem handlePost_keyUpdate (t : Bool) (k : Nat) (w : World) (body rest : ByteArray) (req : Bool)
+    (hp : parseHs w.st.hsbuf = some (24, body, rest)) (hk : postHandshake t 24 body rest = .keyUpdate req) :
+    run (handlePost t (k + 1)) w =
+      run (onKeyUpdate req >>= fun _ => handlePost t k) { w with st := { w.st with hsbuf := rest } } := by
+  simp only [handlePost, run_getSt_bind, hp, run_setSt_bind, hk]
+
 /-! ## Reading: end-of-data only after close_notify (T33) -/
 
 /-- The state's `closed` flag. -/
@@ -747,6 +777,32 @@ theorem sendSealed_closed (c : Bool) (ty : UInt8) (d : ByteArray) : Pres (Closed
       · simp only [run_setSt_bind, run_emit]; exact h
       · exact failConn_closed c _ _ w h
 
+/-- Only `readLoop` sets `closed`: writing, closing and KeyUpdate leave it alone. -/
+theorem ops_keep_closed (c : Bool) (data : ByteArray) (req : Bool) :
+    Pres (ClosedIs c) (writeOp data) ∧ Pres (ClosedIs c) (keyUpdateOp req) ∧ Pres (ClosedIs c) closeOp := by
+  refine ⟨?_, ?_, ?_⟩
+  · unfold writeOp; split
+    · exact Pres.pure ()
+    · exact sendSealed_closed c 23 data
+  · exact Pres.bind (sendSealed_closed c 22 _) (fun _ w h => by simp only [run_modifySt]; exact h)
+  · intro w h
+    simp only [closeOp, run_getSt_bind]
+    split
+    · exact h
+    · split
+      · exact h
+      · split
+        · simp only [run_setSt_bind, run_emitTry]; exact h
+        · simp only [run_setSt]; exact h
+
+theorem onKeyUpdate_closed (c : Bool) (req : Bool) : Pres (ClosedIs c) (onKeyUpdate req) := by
+  intro w h
+  have h' : ClosedIs c { w with st := { w.st with rd := w.st.rd.next } } := by unfold ClosedIs; exact h
+  simp only [onKeyUpdate, run_modifySt_bind]
+  cases req
+  · simp only [Bool.false_eq_true, if_false, run_pure]; exact h'
+  · exact (ops_keep_closed c ByteArray.empty false).2.1 _ h'
+
 theorem handlePost_closed (c : Bool) (t : Bool) : ∀ n, Pres (ClosedIs c) (handlePost t n)
   | 0 => Pres.pure ()
   | n + 1 => by
@@ -757,12 +813,7 @@ theorem handlePost_closed (c : Bool) (t : Bool) : ∀ n, Pres (ClosedIs c) (hand
     · simp only [run_setSt_bind]
       split
       · exact handlePost_closed c t n _ h
-      · simp only [run_modifySt_bind]
-        split
-        · exact Pres.bind (sendSealed_closed c 22 _)
-            (fun _ => Pres.bind (fun w h => by simp only [run_modifySt]; exact h)
-              (fun _ => handlePost_closed c t n)) _ h
-        · exact handlePost_closed c t n _ h
+      · exact Pres.bind (onKeyUpdate_closed c _) (fun _ => handlePost_closed c t n) _ h
       · exact failConn_closed c _ _ _ h
 
 theorem readOutcome_endOfData (ev : ReadEvent) (h : readOutcome ev = .endOfData) : ev = .closeNotify := by
@@ -827,22 +878,5 @@ theorem readLoop_after_close (t : Bool) (ms : Nat) (dl : Option Int) (n : Nat) (
     run (readLoop t ms dl (n + 1)) w = (.ok .eod, w) := by
   simp [readLoop, hf, hc]
 
-/-- Only `readLoop` sets `closed`: writing, closing and KeyUpdate leave it alone. -/
-theorem ops_keep_closed (c : Bool) (data : ByteArray) (req : Bool) :
-    Pres (ClosedIs c) (writeOp data) ∧ Pres (ClosedIs c) (keyUpdateOp req) ∧ Pres (ClosedIs c) closeOp := by
-  refine ⟨?_, ?_, ?_⟩
-  · unfold writeOp; split
-    · exact Pres.pure ()
-    · exact sendSealed_closed c 23 data
-  · exact Pres.bind (sendSealed_closed c 22 _) (fun _ w h => by simp only [run_modifySt]; exact h)
-  · intro w h
-    simp only [closeOp, run_getSt_bind]
-    split
-    · exact h
-    · split
-      · exact h
-      · split
-        · simp only [run_setSt_bind, run_emitTry]; exact h
-        · simp only [run_setSt]; exact h
 
 end LeanTLS.Model

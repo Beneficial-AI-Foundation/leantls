@@ -649,6 +649,13 @@ def keyUpdateOp (requestPeer : Bool) : Prog Unit := do
   sendSealed 22 (hsMsg 24 (u8 (if requestPeer then 1 else 0)))
   modifySt fun s => { s with wr := s.wr.map Dir.next }
 
+/-- A received KeyUpdate (§4.6.3): switch the receiving direction to the next generation; if the
+peer asked (`update_requested`), send a KeyUpdate (`update_not_requested`) under the old sending key
+and then switch the sending direction (`keyUpdateOp false`). -/
+def onKeyUpdate (requested : Bool) : Prog Unit := do
+  modifySt fun s => { s with rd := s.rd.next }
+  if requested then keyUpdateOp false
+
 /-- Handle the complete post-handshake messages buffered in `hsbuf` (`postHandshake`): a
 NewSessionTicket is ignored (client); a KeyUpdate switches the receiving direction and, if
 the peer asked, sends a KeyUpdate under the old sending key and then switches it (§4.6.3). -/
@@ -663,10 +670,7 @@ def handlePost (tickets : Bool) : Nat → Prog Unit
       match postHandshake tickets ty body rest with
       | .ignore => handlePost tickets fuel
       | .keyUpdate req => do
-        modifySt fun s => { s with rd := s.rd.next }
-        if req then do
-          sendSealed 22 (hsMsg 24 (u8 0))
-          modifySt fun s => { s with wr := s.wr.map Dir.next }
+        onKeyUpdate req
         handlePost tickets fuel
       | .fatal a => failConn (some a) s!"TLS: {alertName a}: post-handshake message {ty}"
 
