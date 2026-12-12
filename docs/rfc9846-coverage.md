@@ -108,6 +108,46 @@ octets and digits, range-checked with a mask, and the signer the server calls is
 (T82_digits). P-384 and P-521 are only used to verify public signatures: nothing to move onto
 digits.
 
+## Mutation testing (integrate/p3)
+
+91 mutants, each applied alone to a copy of the built tree, then `lake build LeanTLS LeanTLSMath
+LeanBrowse` until the first error; the first failing declaration is recorded. All 91 fail to
+build. They are the earlier sets ported to the merged code (fix/hardening F1–F38 without F6,
+which was dropped before, and F7, whose `Conn.sendRecord` no longer exists and is covered by IO7;
+io IO7, IO101–IO110; ct C1–C9 and C4b; spec S1–S14) and 20 new ones for the RFC 9846 items and the private keys:
+
+| mutant | change | first failure |
+|---|---|---|
+| N1a | T93 client key share from the client random (a value sent in clear, reused) | `clientStart_eq` (IOHandshake.lean) |
+| N1b | T93 server key share from the client random instead of a fresh draw | `serverKeys_tls` (IODispatch.lean) |
+| N2a | T94 server accepts legacy_version 0x0301/0x0302 (TLS 1.0/1.1) | `checkClientHello_none` (Requirements.lean) |
+| N2b | T94 client accepts a ServerHello with legacy_version TLS 1.0/1.1 | `checkHelloCommon_none` (Requirements.lean) |
+| N3 | T95 NewSessionTicket not ignored (connection fails) | `T42_cert_request` (Srv.lean) |
+| N4a | T96 automatic KeyUpdate one record late (no record to spare) | `T96_key_usage` (Rfc9846.lean) |
+| N4b | T96 Dir.seal protects one record more than keyRecordLimit | `seal_dirAt` (IOModel.lean) |
+| N5 | T97 one KeyUpdate past the limit | `keyUpdateOp_sends` (IOModel.lean) |
+| N6 | T97 update_requested sent again before the peer's KeyUpdate | `keyUpdateOp_sends` (IOModel.lean) |
+| N7 | T98 close_notify sent at level fatal | `application_records` (AESGCM.lean) |
+| N8 | T98 user_canceled (plaintext) without the following close_notify | `alertRecord_wire` (IOPaths.lean) |
+| N9 | T98 received user_canceled treated as an error alert | `T98_closure_alerts` (Rfc9846.lean) |
+| N10 | T99 general_error (117) unknown | `T99_error_alerts` (Rfc9846.lean) |
+| N11 | T100 ClientHello extension block of 6 bytes accepted | `T100_length_bounds` (Rfc9846.lean) |
+| N12 | T102 second HelloRetryRequest answered with illegal_parameter | `clientRetry_keys` (IODispatch.lean) |
+| N13 | T102 compression byte not checked | `checkHelloCommon_none` (Requirements.lean) |
+| N14 | T104 key check: e·d ≡ 1 mod λ replaced by e·d ≢ 0 mod φ | `consistent_keyOk` (Sign.lean) |
+| N15 | T104 CRT dP not checked | `T104_rsa_key` (Rfc9846.lean) |
+| N16 | T105 EC key check drops 1 ≤ d < n | `ecKeyOk_eq` (Sign.lean) |
+| N17 | T105 GMP Nat on the long-term key digits in the key-digit signer | `p256TailD_eq` (Sign.lean) |
+
+Caveats: C4 (a branch on a secret inside the generic digit code) does not compile, because the
+digit code is generic over a word type with no comparison; C4b puts the branch into the word
+select itself (`selW`: `if mask == 0 then b else a`, the same value for masks) and fails only
+because a proof rewrites with `selW`'s definition, not because a statement becomes false: a
+branch inside one machine instruction is outside the operation-trace model (instruction timing is
+trusted). F2, F15, C1, C3, C6, N1a and N1b fail by a heartbeat or recursion limit in the first
+proof reached, not by a false statement in that proof; each changes a value a later theorem
+states (T4, T15, T88, T90, T93), which the build does not reach once the first error stops it.
+
 ## History: RFC 8446 coverage (RFC 8446 section numbers)
 
 This is our reading of RFC 8446 against the code. It was made on branch `spec/rfc8446`, carried
