@@ -1,4 +1,114 @@
-# RFC 8446 coverage of LeanTLS
+# RFC 9846 coverage of LeanTLS
+
+RFC 9846 obsoletes RFC 8446. This is our reading of RFC 9846 against the code, made on
+`integrate/p3`. It is not an independent formalisation of TLS 1.3. The per-sentence table is
+[`rfc9846-musts.csv`](rfc9846-musts.csv); the theorems are in
+[`LeanTLS/Requirements.lean`](../LeanTLS/Requirements.lean),
+[`Requirements/Srv.lean`](../LeanTLS/Requirements/Srv.lean) (T42–T48),
+[`Requirements/Engine.lean`](../LeanTLS/Requirements/Engine.lean) (T69–T75),
+[`Requirements/Prim.lean`](../LeanTLS/Requirements/Prim.lean) (T76–T79, T84, T85),
+[`Requirements/CT.lean`](../LeanTLS/Requirements/CT.lean) (T86–T92),
+[`Requirements/Rfc9846.lean`](../LeanTLS/Requirements/Rfc9846.lean) (T93–T105) and
+[`LeanTLSMath/Requirements.lean`](../LeanTLSMath/Requirements.lean) (T80–T83); the index is
+[`requirements-index.md`](requirements-index.md). The RFC 8446 table
+[`rfc8446-musts.csv`](rfc8446-musts.csv) and the history below are kept; they use RFC 8446's
+section numbers.
+
+## How the table was made
+
+- Every sentence of the RFC 9846 text containing MUST, MUST NOT, REQUIRED, SHALL or SHALL NOT,
+  extracted from the text again (not from the RFC 8446 table): 331 rows, numbered in order, with
+  RFC 9846's section numbers (8446's §4.1.x is §4.2.x, §4.2.x is §4.3.x, §4.3 is §4.4, §4.4.x is
+  §4.5.x, §4.5 is §4.6, §4.6.x is §4.7.x; Appendix D is E, E is F; the new §4.1 is the transcript
+  hash). D1–D5 (normative formulas without a MUST keyword) are carried over.
+- Each row was matched to the RFC 8446 row with the same requirement (`rfc8446_row`) and marked
+  `change_vs_8446`: `unchanged` (same sentence), `editorial` (reworded, same requirement), `new`
+  (no 8446 counterpart) or `changed` (the requirement differs). Unchanged and editorial rows keep
+  the 8446 row's status and theorems; new and changed rows were read and proved again.
+- **role**, **applicability** and **status** mean what they meant for RFC 8446 (below).
+
+## Counts (rows 1–331)
+
+| | count |
+|---|---|
+| total sentences | 331 |
+| N/A | 111 |
+| applicable | 220 |
+| proved | 219 |
+| implemented, not proved | 1 (row 57, client side) |
+| not implemented | 0 |
+| unchanged / editorial / new / changed vs RFC 8446 | 261 / 45 / 18 / 7 |
+| normative definitions (D1–D5), all proved | 5 |
+
+RFC 8446 rows with no RFC 9846 row: 37 (TLS 1.1 downgrade sentinel; TLS 1.1 is now forbidden),
+165, 170, 171 (merged into §4.5.2.2's single list for certificates sent by client or server),
+181 (no longer a MUST sentence of its own; RSASSA-PSS is the only RSA CertificateVerify scheme
+LeanTLS offers or accepts, T17), 250, 291 (duplicates in 8446), 290 (IANA), 306 (merged into
+row 319).
+
+## New and changed sentences
+
+| row | § | change | status | how |
+|---|---|---|---|---|
+| 1 | 1 | new | n/a | N/A (addressed to application protocols) |
+| 2 | 1.2 | new | n/a | N/A (summary of changes; the requirement itself is row 256) |
+| 19 | 4.2.2 | new | proved | `checkClientHello` now refuses any legacy_version other than 0x0303 with protocol_version (was: refuse ≤ 0x0300); T94, T45_legacy_version |
+| 30 | 4.2.3 | new | proved | `checkHelloCommon` refuses a ServerHello legacy_version other than 0x0303 with protocol_version; T94 |
+| 36 | 4.2.3 | new | proved | ServerHello compression ≠ 0 → illegal_parameter (already in the code); T102 |
+| 42 | 4.2.3 | changed | n/a | N/A (TLS 1.2 downgrade sentinel; LeanTLS refuses TLS 1.2) |
+| 56 | 4.3 | new | proved | senders: every extension LeanTLS builds is exactly its structure (T22, T25, T25b, T24) |
+| 57 | 4.3 | new | implemented-not-proved | server: every ClientHello extension body goes through `Parser.run`, which refuses leftovers (`chExt_parsed`, `parser_leftover`, `applyCHExts_error`, T70); client: ServerHello/EncryptedExtensions bodies by reading → implemented-not-proved |
+| 101 | 4.3.7 | new | proved | supported_groups is exactly [X25519, P-256]; T103 |
+| 107 | 4.3.8 | new | proved | key shares come from fresh random draws, nothing is kept between connections; T93 |
+| 108 | 4.3.8 | new | proved | no state between connections, so a repeated peer share cannot be refused; T93 |
+| 158 | 4.4.2 | changed | n/a | N/A (client certificates) |
+| 180 | 4.5.1.2 | changed | proved | reworded SHA-1 fallback rule; T43_server_identity, T43_refuse unchanged |
+| 198 | 4.7.1 | new | proved | the client ignores NewSessionTicket (`postHandshake true 4 = .ignore`); T95 |
+| 217 | 4.7.3 | new | proved | new `kuRequested` flag: update_requested is not sent again until the peer's KeyUpdate; T97 |
+| 220 | 4.7.3 | new | proved | new `kuSent` counter and `maxKeyUpdates` = 2^48 − 4: `keyUpdateOp` aborts at the limit; T97 |
+| 221 | 4.7.3 | new | proved | KeyUpdate epoch counted in `kuSent`; T97, T32 |
+| 222 | 4.7.3 | new | proved | an update_requested KeyUpdate is answered once, below the limit; T97 |
+| 256 | 5.5 | changed | proved | new `keyRecordLimit` = 2^24: `Dir.seal` refuses beyond it and `writeOp` sends a KeyUpdate before a write would reach it; T96 proves no key protects more than 2^24 records |
+| 257 | 5.5 | new | n/a | N/A (0-RTT) |
+| 265 | 6.1 | new | proved | `alertBody` sends close_notify (and user_canceled) at level warning (1), every other alert fatal; T98 |
+| 266 | 6.1 | new | proved | `alertRecord` appends close_notify after user_canceled; a received user_canceled is ignored (`readStep` → `userCanceled`); T98 |
+| 319 | E.5 | changed | proved | TLS 1.0/1.1 now MUST NOT be negotiated: only TLS 1.3 is offered and accepted; T94 |
+| 322 | E.5 | changed | proved | 0x0303 sent in ClientHello and ServerHello (unchanged code); T22, T25 |
+| 323 | E.5 | changed | proved | other legacy versions refused with protocol_version; T94 |
+
+Also new in RFC 9846 without a row of their own: `general_error` (117) is known (`alertName`,
+T99); the ClientHello extension block must be at least 7 bytes (the server's parser refuses a
+shorter one, T100) and a CertificateRequest's may be empty (T100); the transcript hash after a
+HelloRetryRequest (§4.1, T101: only SHA-256 suites, no PSK, so the PSK/HRR hash question does
+not arise); a second HelloRetryRequest is answered with unexpected_message (T102). Exporters
+(§7.5) are N/A: LeanTLS has no exporter interface.
+
+Behaviour changed for RFC 9846, and the theorems about it restated to the new behaviour (none
+weakened to make a proof go through): the server and client refuse legacy_version ≠ 0x0303
+(T23b, T45_legacy_version, T47_missing_extension now take or state the 0x0303 rule instead of
+"above 0x0300"); `Dir.seal` refuses at `keyRecordLimit` = 2^24 instead of 2^64 (T2_seal,
+T2_seal_none, T2_writes, T7_alert_sealed, T32, T33 state `seq < keyRecordLimit`; T2_no_nonce_reuse
+is unchanged); a received KeyUpdate is answered only below the KeyUpdate limit and clears the
+outstanding request (T32 takes `kuSent < maxKeyUpdates`; `onKeyUpdate_eq`, T75 state the new
+program); a sent user_canceled is followed by close_notify (T7_alert_sealed and T33 take
+`a ≠ 90`; `T7_alert_sealed_user_canceled` and T98 cover 90).
+
+Not proved by a whole-program invariant: that `kuSent` changes only in `keyUpdateOp` (by reading
+the code; T97 is about `keyUpdateOp` itself). user_canceled is sent at level warning (RFC 9846
+§6.1 says it is "generally" a warning alert).
+
+## Private keys (T104, T105)
+
+T104: the RSA key loader's check is sound (`n = p·q`, `p ≠ q`, `e·d ≡ 1 mod lcm(p−1, q−1)`, CRT
+values consistent), and every signature is verified before it is sent. T83 still assumes that
+`p` and `q` are prime; proving primality at load time is not feasible (a Pratt certificate needs
+the factorisation of `p − 1`, which the key file does not carry; an ECPP certificate would need
+an external tool; a probabilistic test proves nothing). T105: the long-term P-256 key is held as
+octets and digits, range-checked with a mask, and the signer the server calls is the proved one
+(T82_digits). P-384 and P-521 are only used to verify public signatures: nothing to move onto
+digits.
+
+## History: RFC 8446 coverage (RFC 8446 section numbers)
 
 This is our reading of RFC 8446 against the code. It was made on branch `spec/rfc8446`, carried
 into `integrate/hardening` (fix/x509, fix/keys, fix/browse, see the last section) and into
@@ -12,7 +122,7 @@ the theorems are in [`LeanTLS/Requirements.lean`](../LeanTLS/Requirements.lean),
 [`LeanTLSMath/Requirements.lean`](../LeanTLSMath/Requirements.lean) (T80–T83, proof-only, with
 Mathlib); the index of T1–T85 is [`requirements-index.md`](requirements-index.md).
 
-## How the table was made
+### How the table was made
 
 - Every sentence of RFC 8446 containing MUST, MUST NOT, SHALL, SHALL NOT or REQUIRED: 318 rows.
   Row 250 repeats row 249 and row 291 repeats row 290, because the RFC says them twice. Some rows
@@ -33,7 +143,7 @@ Mathlib); the index of T1–T85 is [`requirements-index.md`](requirements-index.
   first commit of the branch has the CSV at that baseline), or at `122bf64`, found by the three
   re-reviews (the notes say "after the re-review").
 
-## Counts (MUST-level sentences, rows 1–318)
+### Counts (MUST-level sentences, rows 1–318)
 
 | | count |
 |---|---|
@@ -133,7 +243,7 @@ cite them.
 Every proof in `Requirements.lean` is kernel-checked. There is no `sorry`, no `native_decide` and
 no new axiom (`#print axioms` on every T-theorem lists only `propext`, `Quot.sound` and `Classical.choice`).
 
-## Code defects found and fixed (RFC section)
+### Code defects found and fixed (RFC section)
 
 Numbered so the count can be checked. 1–23 were fixed before the re-reviews, 24–36 after.
 
@@ -216,7 +326,7 @@ Found by the re-reviews of `122bf64`:
     signature_algorithms and signature_algorithms_cert, else illegal_parameter (§4.1.2).
     `T48_compat`.
 
-## The most important things not proved or not implemented
+### The most important things not proved or not implemented
 
 Not implemented:
 - Client certificates: the client has none, so it always answers a CertificateRequest with an
@@ -252,7 +362,7 @@ Implemented but not proved:
   theorems treat the primitives as given functions.
 - **KeyUpdate** is tested live against `openssl s_client` (`sc_keyupdate`: three KeyUpdates, echo intact).
 
-## Gaps owned by the other branches, after the merge
+### Gaps owned by the other branches, after the merge
 
 The branch listed these gaps in files it did not own. `integrate/hardening` merges fix/x509,
 fix/keys and fix/browse; this is what is now proved and what is still only tested. The counts and

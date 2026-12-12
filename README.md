@@ -10,7 +10,8 @@ terminal web browser built on it (`LeanBrowse`). The server side powers HTTPS in
 > check revocation and nobody has audited it. The secret-key operations of ECDH (X25519, P-256),
 > P-256 key generation and ECDSA P-256 signing run on fixed-width 32-bit digits with masks instead
 > of branches (`LeanTLS/CT`), proved equal to the reference code, with an operation list proved
-> the same for every secret (T86–T92). RSA private-key operations still use GMP-backed `Nat`
+> the same for every secret (T86–T92); the server's long-term P-256 key is held as its octets and
+> digits, never as a `Nat` (T105). RSA private-key operations still use GMP-backed `Nat`
 > arithmetic (blinded, fixed schedule), which is **not constant-time**. Lean cannot state time:
 > what is proved is a statement in an operation-trace model (`LeanTLS/Leak.lean`), and the
 > compilers and the CPU are trusted (see [Security notes](#security-notes)).
@@ -110,7 +111,7 @@ complete.
 | 0 | the server ended with close_notify; everything it sent was printed |
 | 1 | error: connection, handshake or certificate failure, or a TLS error (bad record MAC, alert, ...) after the bytes printed |
 | 2 | usage error, invalid host name or port |
-| 3 | the server closed TCP without close_notify (RFC 8446 §6.1). The bytes printed may be the whole response or a truncated one; tlsget cannot tell. `www.google.com` ends this way. Use `lbrowse`, which decides by HTTP framing |
+| 3 | the server closed TCP without close_notify (RFC 9846 §6.1). The bytes printed may be the whole response or a truncated one; tlsget cannot tell. `www.google.com` ends this way. Use `lbrowse`, which decides by HTTP framing |
 
 ## Use LeanTLS as a library
 
@@ -141,7 +142,7 @@ def main : IO Unit := do
 `connect` throws an `IO.userError` with the reason if the handshake fails, the chain does not lead
 to a trusted root, the certificate is expired or doesn't name the host, or the CertificateVerify
 signature is invalid. `c.read` returns `none` only after the server's close_notify; a connection
-closed without one throws `LeanTLS.truncationError` (RFC 8446 §6.1), and every other failure
+closed without one throws `LeanTLS.truncationError` (RFC 9846 §6.1), and every other failure
 throws too (`Requirements.T9_read_contract`). `connect` takes `timeoutMs` (each read, default
 30000) and `handshakeMs` (the whole handshake, default 30000): past the deadline the handshake
 fails with "handshake timed out" and `c.read` throws "read timed out" (`Requirements.T33_deadline`). Whether data that ended without close_notify is
@@ -195,14 +196,14 @@ the client's close_notify rule: `some none` only after close_notify.
 | RSA verification | `RSA.lean` | PKCS#1 v1.5 and PSS (RFC 8017) |
 | DER / ASN.1 | `ASN1.lean` | offset-based, total, bounds proved |
 | X.509 path validation | `X509.lean` | chain to system roots; validity dates; issuers must be CAs with keyCertSign (where keyUsage is present) and respect pathLenConstraint (RFC 5280 §4.2.1.9); unknown critical extensions rejected; hostname (RFC 6125) and IP address (iPAddress entries only); leaf keyUsage must allow digitalSignature; RSASSA-PSS certificate signatures (RFC 4055); at most 8 extra certificates and `9·(8+R)` signature checks per chain; CertificateVerify |
-| Record layer, handshake framing | `Record.lean` | RFC 8446 §5, §4 |
-| Key schedule | `KeySchedule.lean` | RFC 8446 §7 |
+| Record layer, handshake framing | `Record.lean` | RFC 9846 §5, §4 |
+| Key schedule | `KeySchedule.lean` | RFC 9846 §7 |
 | Handshake messages | `Messages.lean`, `IP.lean` | ClientHello (no SNI for IP literals), ServerHello, HelloRetryRequest, Certificate, CertificateVerify; parsers refuse trailing bytes |
 | Client (pure core + IO) | `Client.lean` | pure decision functions (`helloStep`, `flightStep`, `readStep`, `postHandshake`, `Dir.seal`/`Dir.open`); `Std.Async` TCP/DNS, trust store, KeyUpdate, close_notify |
 | Signing, private keys | `Sign.lean` | ECDSA P-256 with RFC 6979 nonces (blinded inversion), RSA-PSS (base blinding), key-pair checks on load, verify-after-sign, PKCS#8 / SEC1 / PKCS#1 PEM |
 | Server handshake (pure) | `ServerMessages.lean` | ClientHello parsing, negotiation (accept, HelloRetryRequest or alert), ServerHello … Finished |
 | Server connection (IO) | `Server.lean` | `Std.Async`, caller-supplied transport, SNI, HelloRetryRequest, early data skipped, sealed alerts, KeyUpdate, close_notify |
-| RFC 8446 requirements | `Requirements.lean`, `Requirements/Srv.lean`, `Requirements/Engine.lean` | T1–T75 (index in [`docs/requirements-index.md`](docs/requirements-index.md)): MUST-level sentences as theorems about the functions above and about whole connections in the engine model |
+| RFC 9846 requirements | `Requirements.lean`, `Requirements/Srv.lean`, `Requirements/Engine.lean`, `Requirements/Rfc9846.lean` | T1–T75, T93–T105 (index in [`docs/requirements-index.md`](docs/requirements-index.md)): MUST-level sentences as theorems about the functions above and about whole connections in the engine model |
 | Specs | `LeanTLS/Spec/*.lean` | known-answer vectors (`Kernel`, `Native`, `RFC8448`, `Signatures`, `X509`, `Server`) and general properties (`X509Props`, `KeysProps`) |
 | URL parsing and resolution | `LeanBrowse/Url.lean` | RFC 3986 §5.2 |
 | Chunked transfer coding | `Chunked.lean` | RFC 9112 §7.1 |
@@ -266,21 +267,35 @@ theorem quantifies over every key, message, byte string, certificate or URL. Unl
 - Output sizes: `hash_size`, `hmac_size`, `expand_size`, `expandLabel_size`, `trafficKeys_sizes`,
   `pad_size_mod`.
 
-### RFC 8446 requirements (`LeanTLS/Requirements.lean`, `Requirements/Srv.lean`, `Requirements/Engine.lean`, for all inputs)
+### RFC 9846 requirements (`LeanTLS/Requirements.lean`, `Requirements/Srv.lean`, `Requirements/Engine.lean`, `Requirements/Rfc9846.lean`, for all inputs)
 
-The MUST-level sentences of RFC 8446 that apply to LeanTLS are stated as theorems about the
+The MUST-level sentences of RFC 9846 that apply to LeanTLS are stated as theorems about the
 functions the client and server connection code calls, and (T28–T34, T69–T75) about whole
 connections run by the engine; T76–T83 prove the cryptographic primitives against their RFCs.
-The index of T1–T85 (file and topic of each) is
+The index of T1–T105 (file and topic of each) is
 [`docs/requirements-index.md`](docs/requirements-index.md). Each theorem's docstring quotes
-the RFC sentence. The per-sentence table is [`docs/rfc8446-musts.csv`](docs/rfc8446-musts.csv);
-counts and gaps are in [`docs/rfc8446-coverage.md`](docs/rfc8446-coverage.md). Of the 318
-MUST-level sentences, 113 do not apply (features LeanTLS does not have); of the 205 that apply,
-all 205 are proved (row 156, extra certificates in any order: T84; row 209, KeyUpdate before the
-new keys over a whole read: T85). None is missing.
+the RFC sentence; section numbers are RFC 9846's (RFC 9846 obsoletes RFC 8446 and renumbers
+§4: 8446's §4.1.x is 9846's §4.2.x, …, §4.6.x is §4.7.x; Appendices D, E are E, F). The
+per-sentence table is [`docs/rfc9846-musts.csv`](docs/rfc9846-musts.csv), made from the RFC 9846
+text; counts, the sentences new or changed since RFC 8446, and gaps are in
+[`docs/rfc9846-coverage.md`](docs/rfc9846-coverage.md) (the RFC 8446 table
+[`docs/rfc8446-musts.csv`](docs/rfc8446-musts.csv) is kept as history). Of the 331 MUST-level
+sentences of RFC 9846, 111 do not apply (features LeanTLS does not have); of the 220 that apply,
+219 are proved and one is implemented but not proved (row 57, extension bodies with data left
+over: proved for the server's ClientHello reader, by reading for the client's ServerHello and
+EncryptedExtensions). None is missing. The 18 new and 7 changed sentences are covered by T93–T103
+(key shares never reused, only TLS 1.3 with legacy_version 0x0303, NewSessionTicket ignored, the
+§5.5 key usage limits with an automatic KeyUpdate, the KeyUpdate limits, close_notify at level
+warning, user_canceled followed by close_notify and ignored on receipt, general_error, the
+corrected length bounds, a second HelloRetryRequest answered with unexpected_message).
 
 - **Record layer:** the nonce is `iv XOR seq` (T1). Each direction has its own sequence number,
   which starts at 0, increases by one per record and refuses to wrap, so no nonce repeats (T2).
+  A key protects at most `keyRecordLimit` = 2^24 records (RFC 9846 §5.5: 2^24.5 full-size records
+  for AES-GCM; `Dir.seal` refuses the next one), and a write that would reach the limit first
+  sends a KeyUpdate and continues under the next key, so no key encrypts more than the limit
+  (T96). A KeyUpdate asks for the peer's update only once until the peer's KeyUpdate arrives, at
+  most 2^48 − 4 KeyUpdates are sent (§4.7.3, T97).
   Every write goes through `Dir.sealAll` (`sealAll_spec`), and any sequence of writes on a
   connection, each keeping the direction the previous one returned, uses strictly increasing
   sequence numbers with at most 2^14 bytes per record (`T2_writes`, `T7_sent_length`). Length
@@ -325,7 +340,7 @@ new keys over a whole read: T85). None is missing.
   `Server.acceptWith` chooses among the identities the application lists for the SNI name with
   `serverDecide`: the key's scheme must be offered and its leaf must allow digitalSignature; a
   chain signed only with advertised algorithms (signature_algorithms_cert, else
-  signature_algorithms) is preferred, a SHA-1 chain is used only as RFC 8446 §4.4.2.2 allows,
+  signature_algorithms) is preferred, a SHA-1 chain is used only as RFC 9846 §4.5.2.2 allows,
   otherwise handshake_failure (T43). After a HelloRetryRequest the second ClientHello must keep
   server_name and the signature algorithm lists (T48).
 - **CertificateRequest, ignored fields, records sent:** the client accepts one CertificateRequest
@@ -333,7 +348,7 @@ new keys over a whole read: T85). None is missing.
   suites, unknown extensions and legacy_version do not change the server's decisions (T45);
   fragments, alerts, record types and versions sent (T46); missing_extension, certificate entries
   and server_name (T47); middlebox CCS and SSL 2.0 hellos (T48).
-- **Key schedule:** HKDF-Expand-Label and the key schedule match the RFC 8446 §7 formulas
+- **Key schedule:** HKDF-Expand-Label and the key schedule match the RFC 9846 §7 formulas
   (T10, T11).
 - **The engine acts on the decisions (T69–T75, in the engine model):** both sides' handshake
   readers drop a compatibility change_cipher_spec and abort with unexpected_message on any other
@@ -572,7 +587,7 @@ work on `String`s, which the kernel does not evaluate.
   time. T69–T75 prove that the handshake readers act on the proved decisions and the shape of a
   successful server and client handshake. Still by reading: that lbrowse prints only through
   `Term.emit`/`Term.emitErr`.
-- **Key erasure (RFC 8446 §6, row 244).** Lean cannot state it: values are immutable and freed by
+- **Key erasure (RFC 9846 §6, row 244).** Lean cannot state it: values are immutable and freed by
   reference counting, and the language has no notion of a memory location being overwritten, so
   "the key bytes are gone from memory" is not a proposition about a Lean program. What Lean can
   state is proved: after a failure every operation refuses before touching the keys and sends
@@ -597,13 +612,19 @@ work on `String`s, which the kernel does not evaluate.
   separately against specifications written from their standards (octet lists and natural
   numbers, independent of the code): SHA-256/384/512 (FIPS 180-4, T62), AES-128 and GCM (T49,
   T50), ChaCha20, Poly1305 and the AEAD (RFC 8439, T76), HMAC, HKDF, the key schedule, traffic
-  keys and Finished (RFC 2104, RFC 5869, RFC 8446 §7, T77), X25519 (RFC 7748 §5, T78), P-256 ECDH
-  (RFC 8446 §7.4.2, T79), RSASSA-PKCS1-v1_5 and RSASSA-PSS verification (RFC 8017, T63), ECDSA
+  keys and Finished (RFC 2104, RFC 5869, RFC 9846 §7, T77), X25519 (RFC 7748 §5, T78), P-256 ECDH
+  (RFC 9846 §7.4.2, T79), RSASSA-PKCS1-v1_5 and RSASSA-PSS verification (RFC 8017, T63), ECDSA
   verification (SEC 1 §4.1.4, T64), and every certificate signature path building accepts (T68).
   Signing: every ECDSA signature the server makes on P-256, P-384 or P-521 verifies (T82), and
   every RSASSA-PSS signature verifies (T83). Still assumed: that the RSA key's `p` and `q` are
-  prime (T83 has it as a hypothesis; the key loader checks `n = p·q`, `e·d ≡ 1 mod
-  lcm(p−1, q−1)` and a test signature, not primality).
+  prime (T83 has it as a hypothesis). The key loader's check is proved sound (T104): a key is
+  accepted only with `n = p·q`, `p ≠ q`, `e·d ≡ 1 mod lcm(p−1, q−1)` (λ(n) for prime `p`, `q`)
+  and the file's CRT values equal to `d mod (p−1)`, `d mod (q−1)` and `q⁻¹ mod p`, and every
+  signature the server sends passes the verifier before it is sent. Primality is not checked at
+  load time: a Pratt certificate needs the factorisation of `p − 1`, which the key file does not
+  carry, an ECPP certificate for a 1024-bit prime would have to come from an external tool, and a
+  probabilistic test proves nothing; a composite `p` or `q` can only make signing fail, never
+  send a wrong signature.
 - **Mathlib, proof-only.** The elliptic-curve group law (associativity), `k·P` as repeated
   addition, the P-521 group order's primality and the two signing theorems are in the library
   `LeanTLSMath`, which imports Mathlib (v4.36.0, the same Lean toolchain). No executable imports
@@ -646,8 +667,8 @@ locally.
 ## Security notes
 
 **Holes closed in this version** (each with the theorem or spec that now covers it):
-- RFC 8446: 40 code defects in the client and server (numbered in
-  [`docs/rfc8446-coverage.md`](docs/rfc8446-coverage.md); 23 before the re-reviews, 17 after),
+- RFC 9846: 40 code defects in the client and server (numbered in
+  [`docs/rfc9846-coverage.md`](docs/rfc9846-coverage.md), history section; 23 before the re-reviews, 17 after),
   from unchecked session-id echo and missing downgrade-sentinel and HelloRetryRequest checks to
   EOF without close_notify being reported as a clean end, a server that never sent a
   HelloRetryRequest, a client that sent no alerts and a server that sent plaintext alerts after
@@ -728,11 +749,15 @@ curves run on fixed-width digits (`LeanTLS/CT`):
   limb counts, which differ only when a blinded intermediate has leading zero limbs
   (probability about 2⁻⁶⁴ per value), and on GMP's own code paths, which are not documented as
   constant-time.
-- Where secrets are still `Nat`: the long-term ECDSA key `d` (stored as `Nat` in `PrivKey.ec`)
-  is converted with `Nat` operations (`beN` for RFC 6979, `d mod n` and digits for `s`, digits
-  for `ecPub`); their cost depends only on `d`, the same at every signature. HMAC-DRBG output
-  (RFC 6979) is bytes; the nonce never becomes a `Nat` on P-256. Other curves keep the `Nat`
-  signer (`ecdsaSignNat`, blinded inverse); the binaries sign only with P-256 keys.
+- The long-term ECDSA key is no longer a `Nat` (T105): `PrivKey.ec` holds its 32 octets; the
+  load check converts them to eight 32-bit digits, checks `1 ≤ d < n` with a digit mask (the old
+  `d mod n` is gone: `d ≥ n` is refused) and computes the public point with the digit ladder;
+  signing passes the digits to the Montgomery field and the octets themselves to RFC 6979's
+  HMAC (`int2octets(d)`). Still on `Nat`: the DER and PEM decoding of the key file (once, at
+  load). HMAC-DRBG output (RFC 6979) is bytes; the nonce never becomes a `Nat` on P-256. Other
+  curves keep the `Nat` signer (`ecdsaSignNat`, blinded inverse) as a specification; the
+  binaries sign only with P-256 keys. P-384 and P-521 are used only to verify public
+  signatures, so there is no secret of theirs to move onto digits.
 - Branches that remain, on values that are not secret or not secret any more: the RFC 6979 loop
   branches on the candidate mask (it shows only that a candidate was rejected, probability below
   2⁻³²); the result's "∞" mask (`k·G = ∞` cannot happen for `1 ≤ k < n`); `r = 0`/`s = 0` on the
@@ -759,7 +784,7 @@ CA's constraints), primality of RSA `p` and `q` (T83 assumes it).
   CA that has one is rejected.
 - Ed25519 signatures inside certificates; RSA keys with the id-RSASSA-PSS key OID (rsa_pss_pss).
 - Session resumption and client certificates. The client has no certificate: it answers a
-  CertificateRequest with an empty Certificate (RFC 8446 §4.4.2, `T42_final`); the server never
+  CertificateRequest with an empty Certificate (RFC 9846 §4.5.2, `T42_final`); the server never
   requests one.
 - Server: P-384 and Ed25519 certificate keys, encrypted private keys. Bulk throughput is bounded
   by pure-Lean ChaCha20 (about 30–45 MB/s).
