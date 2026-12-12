@@ -359,7 +359,7 @@ theorem ofAffD_len (x y : Nat) : PLen FP256 (ofAffD x y : Rec _).val := by
     and_self]
 
 /-- The events of `p256MulD` (`k·Q` and the conversion to affine). -/
-def p256MulEvs : List Ev := (p256MulD (List.replicate 8 (0 : UInt32)) 0 0 : Rec _).evs
+noncomputable def p256MulEvs : List Ev := (p256MulD (List.replicate 8 (0 : UInt32)) 0 0 : Rec _).evs
 
 theorem ofAffD_evs (x y : Nat) :
     (ofAffD x y : Rec (JP UInt32)).evs = montMulEvs FP256.n 8 ++ montMulEvs FP256.n 8 := by
@@ -421,7 +421,7 @@ theorem packLE_shape : ∀ (k : Nat) (l : List UInt32), l.length = 4 * k →
   | k + 1, [_, _, _], hl => by simp at hl; omega
 
 /-- The events of the secp256r1 scalar derivation from the random bytes. -/
-def keyScalarEvs : List Ev := (keyScalar (List.replicate 32 (0 : UInt32)) : Rec _).evs
+noncomputable def keyScalarEvs : List Ev := (keyScalar (List.replicate 32 (0 : UInt32)) : Rec _).evs
 
 theorem keyScalar_evs (bs : List UInt32) (h : bs.length = 32) :
     (keyScalar bs : Rec _).evs = keyScalarEvs := by

@@ -404,7 +404,7 @@ theorem sigM_spec (kd xd : List UInt32) (e d : Nat) (hk : kd.length = 8) (hkv : 
 /-! #### Events of the P-256 signer's secret arithmetic -/
 
 /-- The events of `sigM` (the same for every nonce, `x`, key and digest). -/
-def sigEvs : List Leak.Ev :=
+noncomputable def sigEvs : List Leak.Ev :=
   (sigM (m := Leak.Rec) (List.replicate 8 (0 : UInt32)) (List.replicate 8 (0 : UInt32)) 0 0).evs
 
 set_option maxRecDepth 100000 in

@@ -297,7 +297,7 @@ theorem xr_add_len (a b : List UInt32) (h : a.length = 8) : (fadd F25519 a b : R
   simp [cswapRow, selRow_evs]
 
 /-- Events of one step on a state of 8-digit registers (all steps report the same). -/
-def lstepEvs : List Ev :=
+noncomputable def lstepEvs : List Ev :=
   let z : List UInt32 := List.replicate 8 0
   (lstep z ⟨z, z, z, z, 0⟩ 0 : Rec _).evs
 
@@ -338,7 +338,7 @@ theorem ladderLoop_evs (kb x1 : List UInt32) (h1 : x1.length = 8) : ∀ (l : Lis
     exact ⟨trivial, ih2⟩
 
 /-- The events of X25519: a fixed list (that of an all-zero input). -/
-def x25519Evs : List Ev :=
+noncomputable def x25519Evs : List Ev :=
   (x25519M (List.replicate 32 (0 : UInt32)) (List.replicate 8 (0 : UInt32)) : Rec _).evs
 
 def swapEvs : List Ev := List.replicate 8 (.op "sel") ++ List.replicate 8 (.op "sel")
@@ -359,7 +359,7 @@ theorem ladderM_evs (kb x1 : List UInt32) (h1 : x1.length = 8) :
     xr_sw2_len, e1, l2, l3, l4, l5, List.append_nil, swapEvs, and_self]
 
 /-- The events of X25519 in closed form. -/
-def x25519EvsF : List Ev :=
+noncomputable def x25519EvsF : List Ev :=
   montMulEvs 8 8 ++ ((((List.range 255).reverse.map fun t => bitEvs t ++ lstepEvs).flatten ++
     (swapEvs ++ swapEvs)) ++
     (((expBits (F25519.p - 2)).map fun b => montMulEvs 8 8 ++ if b then montMulEvs 8 8 else []).flatten ++
