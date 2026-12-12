@@ -79,6 +79,28 @@ RFC 8446 §7.4.2), T80 (the elliptic-curve group law via Mathlib), T81 (P-521's 
 a kernel-checked ECPP certificate; `n·G = O` on all three curves), T82 (ECDSA signing verifies),
 T83 (RSA-PSS signing verifies, for keys whose `p` and `q` are prime).
 
+Mutants for the spec stream (one per specified primitive, each applied alone to the code, then
+the module with its theorems built; all killed):
+
+| mutant | change | killed by |
+|---|---|---|
+| S1 | ChaCha20 quarter round: first rotation 16 → 15 | `qr_eq` (T76) |
+| S2 | Poly1305 clamp clears the lowest bit of `r` | `mac_eq` (T76) |
+| S3 | AEAD `mac_data`: the two length fields swapped | `macData_eq` (T76) |
+| S4 | HMAC `opad` 0x5c → 0x5d | `hmac_eq` (T77) |
+| S5 | HKDF-Expand counter starts at 0 | `expand_eq` (T77) |
+| S6 | key schedule label `"c hs traffic"` misspelt | `handshakeSecrets_eq` (T77) |
+| S7 | X25519 `a24` = 121666 | `rel_step` (`x25519_eq`, T78) |
+| S8 | P-256 ECDH returns the y-coordinate | `shared_eval` (`p256Shared_eq`, T79) |
+| S9 | ECDSA `s = k⁻¹(e + r·d + 1)`, in the signer and its reference alike (so `ecdsaSign_eq_ref` still holds) | `ecdsaSign_verifies` (T82) |
+| S10 | EMSA-PSS separator 0x02 instead of 0x01 | `pssEncode_eq` (T83) |
+| S11 | path search fuel one short (a path through every pooled certificate is missed; soundness still holds) | `chainOk_complete` (T84) |
+| S12 | the read loop's data branch moves the receiving keys to the next generation | `readLoop_gen` (T85); no earlier theorem fails |
+
+Two further mutants were killed by earlier theorems before the new ones were reached: path
+search skipping the last pooled certificate (`dfs_sound`) and `keyUpdateOp` also advancing the
+receiving direction (`keyUpdateOp_sends`).
+
 Since the io stream (T28–T34, whole connections in the model of the engine): rows 11, 12, 17,
 46, 68, 96, 101, 204, 205, 207, 208, 225, 243, 245, 249, 251, 255, 295 and 300 became `proved`;
 rows 226 and 246 stay `proved` and now cite T34/T33 (226 covers every send path, including a second
