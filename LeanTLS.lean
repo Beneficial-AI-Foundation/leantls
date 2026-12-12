@@ -47,6 +47,9 @@ import LeanTLS.Spec.SigSound
 import LeanTLS.Spec.PemProps
 import LeanTLS.Der.PrivKeyProps
 import LeanTLS.Spec.PrivKeyProps
+import LeanTLS.Spec.ChaChaProps
+import LeanTLS.Spec.HmacProps
+import LeanTLS.Spec.X25519Props
 import LeanTLS.Requirements
 import LeanTLS.Requirements.Srv
 import LeanTLS.Requirements.Engine
