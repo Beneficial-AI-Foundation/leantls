@@ -29,8 +29,9 @@ What this is and is not:
   clock, `IO.Ref`, and `IO.getRandomBytes` (README).
 * `docs/rfc8446-musts.csv` maps every MUST/SHALL/REQUIRED sentence of the RFC to a requirement
   here, or says why it is not applicable, or that it is implemented but not proved, or missing.
-  `docs/requirements-index.md` lists T1–T75 with file and topic (T42–T48 are in
-  `Requirements/Srv.lean`, T69–T75 in `Requirements/Engine.lean`).
+  `docs/requirements-index.md` lists T1–T75 and T86–T92 with file and topic (T42–T48 are in
+  `Requirements/Srv.lean`, T69–T75 in `Requirements/Engine.lean`, the side-channel requirements
+  T86–T92 in `Requirements/CT.lean`).
 
 All proofs are kernel-checked; no `native_decide`, no `sorry`, no new axioms.
 -/
@@ -2595,10 +2596,12 @@ theorem T59_aead_trace (a b a' b' key key' msg msg' w w' x x' icb icb' : ByteArr
   · rw [GCM.keystream_trace, GCM.keystream_trace]
   · rw [GCM.ghash_trace, GCM.ghash_trace, hx]
 
-/-- **T60 — elliptic-curve secrets.** The X25519 ladder (key shares and shared secrets) and
-`smulFixed` (P-256 key generation, ECDH and the ECDSA nonce multiplication, `Sign.ecdsaSign_def`)
-have the same trace for every scalar and point. The variable-time `smul` (used only on public
-scalars, in signature verification) does not: `2` and `3`, of the same bit length, differ. -/
+/-- **T60 — elliptic-curve secrets (the `Nat` reference code).** The X25519 ladder `ladderXZ` and
+`smulFixed` (the reference for P-256 key generation, ECDH and the ECDSA nonce multiplication,
+`Sign.ecdsaSign_def`) have the same trace for every scalar and point. The binaries now run
+fixed-width digit versions proved equal to these (T86–T92, `Requirements/CT.lean`). The
+variable-time `smul` (used only on public scalars, in signature verification) does not: `2`
+and `3`, of the same bit length, differ. -/
 theorem T60_ecc_trace (c : EC.Curve) (k u k' u' : Nat) (pt pt' : EC.Curve.Jac) :
     X25519.ladderXZ k u = Id.run (X25519.ladderXZM k u) ∧
     c.smulFixed k pt = Id.run (c.smulFixedM k pt) ∧ c.smul k pt = Id.run (c.smulM k pt) ∧
