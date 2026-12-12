@@ -4,7 +4,7 @@ import LeanTLS.Curve.Props
 /-!
 # Side-channel requirements T86–T92: secrets on fixed-width digits
 
-Not RFC 8446 sentences. They close the side-channel gaps the README listed after T59–T61:
+Not RFC 9846 sentences. They close the side-channel gaps the README listed after T59–T61:
 GMP-backed `Nat` arithmetic on secrets, the exceptional-case branches of the elliptic-curve
 formulas, nothing tying the events to every operation, and a scalar multiplication whose time
 followed the scalar's leading zeros.

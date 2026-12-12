@@ -60,8 +60,10 @@ def parseSchemeList (d : ByteArray) : Option (List Nat) :=
   | .ok l => if l.isEmpty then none else some l
   | .error _ => none
 
-/-- CertificateRequest body (§4.3.2): `opaque certificate_request_context<0..2^8-1>;
-Extension extensions<2..2^16-1>;` → `(context, entries)`. -/
+/-- CertificateRequest body (RFC 9846 §4.4.1): `opaque certificate_request_context<0..2^8-1>;
+Extension extensions<0..2^16-1>;` → `(context, entries)`. (RFC 8446 wrote `<2..2^16-1>`; 9846
+corrects the lower bound to 0: an empty block is syntactically valid and then refused by
+`crExtCheck` for the missing signature_algorithms, `missing_extension`.) -/
 def parseCertificateRequest : Parser (ByteArray × List (Nat × ByteArray)) := do
   let cl ← n8
   let ctx ← bytes cl

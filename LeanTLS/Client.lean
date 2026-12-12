@@ -80,10 +80,20 @@ def Dir.next (d : Dir) : Dir := Dir.ofSecret (nextTrafficSecret d.secret) d.keys
 /-- Sequence numbers are 64-bit and MUST NOT wrap (§5.3): `seq` must stay below this. -/
 def seqLimit : Nat := 2 ^ 64
 
+/-- **Key usage limit (RFC 9846 §5.5)**: the most records one sending key protects. "For AES-GCM,
+up to 2^24.5 full-size records (about 24 million) may be encrypted under a given set of keys";
+"For ChaCha20/Poly1305, the record sequence number would wrap before the safety limit is
+reached." One limit, `2^24`, below both, for both suites. The sender updates its key before it
+(`writeOp`, `needsKeyUpdate`); `Dir.seal` refuses a record beyond it, so no key ever protects
+more (`Requirements.T96_key_usage`). Receiving is not limited (§5.5: "Receiving implementations
+SHOULD NOT enforce these limits"): `Dir.open` stops only at `seqLimit`. -/
+def keyRecordLimit : Nat := 2 ^ 24
+
 /-- Protect one record with the current sequence number and advance it by one; `none` (terminate)
-    once the 64-bit sequence space is used up. -/
+    once the key has protected `keyRecordLimit` records (§5.5; far below the 64-bit wrap of
+    §5.3). -/
 def Dir.seal (d : Dir) (ty : UInt8) (content : ByteArray) : Option (ByteArray × Dir) :=
-  if d.seq < seqLimit then
+  if d.seq < keyRecordLimit then
     some (sealRecord d.keys.key d.keys.iv d.seq ty content, { d with seq := d.seq + 1 })
   else none
 
@@ -122,12 +132,18 @@ def Dir.sendStep (ty : UInt8) (data : ByteArray) (d : Dir) : Option ByteArray ×
 
 /-! ## Pure core: alerts (RFC 8446 §6) -/
 
+/-- The names of the alert descriptions of RFC 9846 §6 (`general_error` (117) is new there). -/
 def alertName : Nat → String
   | 0 => "close_notify" | 10 => "unexpected_message" | 20 => "bad_record_mac"
-  | 22 => "record_overflow" | 40 => "handshake_failure" | 42 => "bad_certificate" | 47 => "illegal_parameter"
-  | 48 => "unknown_ca" | 50 => "decode_error" | 51 => "decrypt_error" | 70 => "protocol_version"
-  | 71 => "insufficient_security" | 80 => "internal_error" | 109 => "missing_extension"
-  | 110 => "unsupported_extension" | 112 => "unrecognized_name" | 116 => "certificate_required"
+  | 22 => "record_overflow" | 40 => "handshake_failure" | 42 => "bad_certificate"
+  | 43 => "unsupported_certificate" | 44 => "certificate_revoked" | 45 => "certificate_expired"
+  | 46 => "certificate_unknown" | 47 => "illegal_parameter"
+  | 48 => "unknown_ca" | 49 => "access_denied" | 50 => "decode_error" | 51 => "decrypt_error"
+  | 70 => "protocol_version" | 71 => "insufficient_security" | 80 => "internal_error"
+  | 86 => "inappropriate_fallback" | 90 => "user_canceled" | 109 => "missing_extension"
+  | 110 => "unsupported_extension" | 112 => "unrecognized_name"
+  | 113 => "bad_certificate_status_response" | 115 => "unknown_psk_identity"
+  | 116 => "certificate_required" | 117 => "general_error"
   | 120 => "no_application_protocol"
   | n => s!"alert {n}"
 
@@ -138,20 +154,31 @@ def truncationError : String := "TLS: truncated: connection closed without close
 /-- Is this the truncation error of `Conn.read`? -/
 def isTruncation (e : IO.Error) : Bool := toString e == truncationError
 
-/-- An alert message (§6): level `warning` (1) for close_notify, `fatal` (2) for every other
-    description (§6.2: "all alerts ... MUST be sent with AlertLevel=fatal" other than the closure
-    alerts). -/
-def alertBody (a : Nat) : ByteArray := u8 (if a = 0 then 1 else 2) ++ u8 a
+/-- An alert message (§6): level `warning` (1) for the closure alerts close_notify (RFC 9846
+    §6.1: "This alert MUST be sent with AlertLevel=warning") and user_canceled ("This alert
+    generally has AlertLevel=warning"), `fatal` (2) for every other description (§6.2: "All the
+    alerts listed in Section 6.2 MUST be sent with AlertLevel=fatal"). -/
+def alertBody (a : Nat) : ByteArray := u8 (if a = 0 ∨ a = 90 then 1 else 2) ++ u8 a
+
+/-- The plaintext record carrying alert `a`. -/
+def plainAlert (a : Nat) : ByteArray := u8 21 ++ be16 0x0303 ++ be16 2 ++ alertBody a
 
 /-- The record carrying alert `a`. `prot = none` while the sender has no traffic key for sending
     yet (before the client processed a ServerHello, before the server sent one): then a plaintext
     alert record. Otherwise the alert is protected under the current sending direction, like every
     other record after the keys change (§5: alerts are "encrypted as specified by the current
-    connection state"). Also returns the advanced direction. -/
+    connection state"). Also returns the advanced direction. A user_canceled (90) is always
+    followed by a close_notify (RFC 9846 §6.1: "This alert MUST be followed by a "close_notify"").
+    LeanTLS itself never decides on user_canceled; the rule holds for every description. -/
 def alertRecord (prot : Option Dir) (a : Nat) : Option (ByteArray × Option Dir) :=
   match prot with
-  | none => some (u8 21 ++ be16 0x0303 ++ be16 2 ++ alertBody a, none)
-  | some d => (d.seal 21 (alertBody a)).map fun (r, d') => (r, some d')
+  | none => some (if a = 90 then plainAlert a ++ plainAlert 0 else plainAlert a, none)
+  | some d =>
+    match d.seal 21 (alertBody a) with
+    | none => none
+    | some (r, d') =>
+      if a = 90 then (d'.seal 21 (alertBody 0)).map fun (r2, d'') => (r ++ r2, some d'')
+      else some (r, some d')
 
 /-! ## Pure core: key exchange -/
 
@@ -184,16 +211,20 @@ def extCheck (offered allowed types : List Nat) : Option Nat :=
     | some e => if offered.contains e then some 47 else some 110
 
 /-- Checks shared by ServerHello and HelloRetryRequest, in RFC order:
-    App. D.5 (`legacy_version` ≤ 0x0300 → `protocol_version`); §4.2.1 (no supported_versions means
-    TLS ≤ 1.2: the §4.1.3 downgrade sentinel → `illegal_parameter`, otherwise `protocol_version`;
-    a selected version other than 0x0304 → `illegal_parameter`); §4.1.3 (session id echo, cipher
-    suite offered, compression 0 → `illegal_parameter`); §4.2 (`extCheck`). -/
+    App. D.5 / RFC 9846 E.5 (`legacy_version` ≤ 0x0300 → `protocol_version`); §4.2.1 (no
+    supported_versions means TLS ≤ 1.2: the §4.1.3 downgrade sentinel → `illegal_parameter`,
+    otherwise `protocol_version`); RFC 9846 §4.2.3 ("A client which receives a TLS 1.3 Server
+    Hello with a legacy_version value not equal to 0x0303 MUST abort the handshake with a
+    "protocol_version" alert"); a selected version other than 0x0304 → `illegal_parameter`;
+    §4.1.3 (session id echo, cipher suite offered, compression 0 → `illegal_parameter`); §4.2
+    (`extCheck`). -/
 def checkHelloCommon (sid : ByteArray) (allowed : List Nat) (sh : ServerHello)
     (suites : List Nat := supportedSuites) : Option Nat :=
   if sh.legacyVersion ≤ 0x0300 then some 70
   else if !sh.extTypes.contains 43 then
     let tail := sh.random.extract 24 32
     if tail = downgradeTLS12 ∨ tail = downgradeTLS11 then some 47 else some 70
+  else if sh.legacyVersion ≠ 0x0303 then some 70
   else if sh.version ≠ 0x0304 then some 47
   else if sh.sessionIdEcho ≠ sid then some 47
   else if !suites.contains sh.cipherSuite then some 47
@@ -424,6 +455,8 @@ inductive ReadEvent where
   | handshake (content : ByteArray) (d : Dir)
   /-- The peer sent close_notify. -/
   | closeNotify
+  /-- The peer sent user_canceled (RFC 9846 §6.1): store the direction and read on. -/
+  | userCanceled (d : Dir)
   /-- The peer sent an error alert. -/
   | peerAlert (level desc : Nat)
   /-- The transport ended without close_notify (§6.1): possible truncation. -/
@@ -449,7 +482,10 @@ def readStep (d : Dir) (hsPending : Bool) : Option (Nat × ByteArray × ByteArra
         else if ity = 21 then
           match parseAlert c with
           | none => .fatal 50
-          | some (lvl, desc) => if desc = 0 then .closeNotify else .peerAlert lvl desc
+          | some (lvl, desc) =>
+            if desc = 0 then .closeNotify
+            else if desc = 90 then .userCanceled d'
+            else .peerAlert lvl desc
         else .fatal 10
 
 /-- What `Conn.read` and `Server.Conn.read` do with a `ReadEvent`. -/
@@ -466,11 +502,14 @@ inductive ReadAction where
 /-- The read path's decision table (`Conn.read` and `Server.Conn.read` dispatch on exactly
     this): end-of-data only for close_notify (`readOutcome_endOfData`); a transport EOF without
     it fails with `truncationError` (§6.1); an alert is sent only for an error this side detected
-    (`.fatal a` → alert `a`), never in answer to the peer's alert or EOF. -/
+    (`.fatal a` → alert `a`), never in answer to the peer's alert or EOF; a user_canceled is
+    ignored (RFC 9846 §6.1: "Receiving implementations SHOULD continue to read data from the peer
+    until a "close_notify" is received"): like an empty record, the read goes on. -/
 def readOutcome : ReadEvent → ReadAction
   | .data c d => .deliver c d
   | .handshake c d => .handshake c d
   | .closeNotify => .endOfData
+  | .userCanceled d => .deliver ByteArray.empty d
   | .peerAlert _ desc => .fail s!"TLS: peer alert: {alertName desc}" none
   | .truncated => .fail truncationError none
   | .fatal a => .fail s!"TLS: {alertName a}" (some a)
@@ -532,6 +571,11 @@ structure St where
   closed : Bool := false
   /-- a fatal error happened: nothing more is sent (§6) -/
   failed : Bool := false
+  /-- KeyUpdates this side has sent (RFC 9846 §4.7.3: the epoch, 3 + this, stays ≤ 2^48 − 1) -/
+  kuSent : Nat := 0
+  /-- this side sent a KeyUpdate with update_requested and has not received a KeyUpdate since
+  (RFC 9846 §4.7.3: no second update_requested until then) -/
+  kuRequested : Bool := false
 
 /-- A connection program (see the section header). `recv ms` gives `none` when `ms` milliseconds
 pass without data, `some none` at the end of the stream, `some (some bytes)` otherwise. -/
@@ -709,22 +753,61 @@ def sendSealed (ty : UInt8) (data : ByteArray) : Prog Unit := do
     | (some out, d') => do setSt { s with wr := some d' }; emit out
     | (none, _) => failConn none "TLS: sequence numbers exhausted"
 
-/-- `Conn.write` on both sides: application data, in records of at most 2^14 bytes. -/
-def writeOp (data : ByteArray) : Prog Unit :=
-  if data.size = 0 then pure () else sendSealed 23 data
+/-- **The most KeyUpdates one side sends (RFC 9846 §4.7.3)**: "sending implementations MUST NOT
+allow the epoch -- and hence the number of key updates -- to exceed 2^48-1". The application
+traffic keys are epoch 3 (epochs 0–2: plaintext, early data, handshake), and every KeyUpdate
+sent adds one, so at most `2^48 − 4` KeyUpdates keep the epoch ≤ 2^48 − 1. -/
+def maxKeyUpdates : Nat := 2 ^ 48 - 4
 
-/-- `Conn.keyUpdate` on both sides (§4.6.3): send a KeyUpdate under the current key, then switch
-the sending direction to the next generation. -/
+/-- `Conn.keyUpdate` on both sides (RFC 9846 §4.7.3): send a KeyUpdate under the current key,
+then switch the sending direction to the next generation. Refused once `maxKeyUpdates` were sent
+(the epoch limit). update_requested only if no request of ours is outstanding ("Until receiving a
+subsequent KeyUpdate from the peer, the sender MUST NOT send another KeyUpdate with
+request_update set to "update_requested""); otherwise update_not_requested. -/
 def keyUpdateOp (requestPeer : Bool) : Prog Unit := do
-  sendSealed 22 (hsMsg 24 (u8 (if requestPeer then 1 else 0)))
-  modifySt fun s => { s with wr := s.wr.map Dir.next }
+  let s ← getSt
+  if maxKeyUpdates ≤ s.kuSent then abort "TLS: KeyUpdate limit reached (RFC 9846 §4.7.3)" else
+  let req := requestPeer && !s.kuRequested
+  sendSealed 22 (hsMsg 24 (u8 (if req then 1 else 0)))
+  modifySt fun s => { s with wr := s.wr.map Dir.next, kuSent := s.kuSent + 1,
+                             kuRequested := s.kuRequested || req }
 
-/-- A received KeyUpdate (§4.6.3): switch the receiving direction to the next generation; if the
-peer asked (`update_requested`), send a KeyUpdate (`update_not_requested`) under the old sending key
-and then switch the sending direction (`keyUpdateOp false`). -/
+/-- Records a write of `n` bytes needs at most (`Dir.sealAll`: `n / 2^14 + 1` pieces). -/
+def recordsFor (n : Nat) : Nat := n / maxPlaintextLen + 1
+
+/-- Does a write of `n` bytes under `d` need a KeyUpdate first (RFC 9846 §5.5)? Yes when it would
+leave the key with no record to spare below `keyRecordLimit` (one record stays free for a
+KeyUpdate, an alert or close_notify). -/
+def needsKeyUpdate (d : Dir) (n : Nat) : Bool := keyRecordLimit < d.seq + recordsFor n + 1
+
+/-- `Conn.write` on both sides: application data, in records of at most 2^14 bytes. **Before the
+key usage limit** (RFC 9846 §5.5: "Implementations MUST either close the connection or do a key
+update as described in Section 4.7.3 prior to reaching these limits") a KeyUpdate
+(update_not_requested) is sent first when the write would bring the key to its limit. If the
+epoch limit is reached too, no KeyUpdate is possible and the write fails the connection when the
+key cannot protect it (`Dir.seal`), which closes it. -/
+def writeOp (data : ByteArray) : Prog Unit :=
+  if data.size = 0 then pure () else do
+    let s ← getSt
+    match s.wr with
+    | some d =>
+      if !s.failed && needsKeyUpdate d data.size && decide (s.kuSent < maxKeyUpdates) then
+        keyUpdateOp false
+      else pure ()
+    | none => pure ()
+    sendSealed 23 data
+
+/-- A received KeyUpdate (RFC 9846 §4.7.3): switch the receiving direction to the next
+generation (any number of times: "receiving implementations MUST NOT enforce this rule"); our
+request, if any, is answered. If the peer asked (`update_requested`), send a KeyUpdate
+(`update_not_requested`) under the old sending key and then switch the sending direction
+(`keyUpdateOp false`), unless that would exceed the epoch limit: "it MUST NOT send its own
+KeyUpdate if that would cause it to exceed these limits and SHOULD instead ignore the
+"update_requested" flag". -/
 def onKeyUpdate (requested : Bool) : Prog Unit := do
-  modifySt fun s => { s with rd := s.rd.next }
-  if requested then keyUpdateOp false
+  modifySt fun s => { s with rd := s.rd.next, kuRequested := false }
+  let s ← getSt
+  if requested && decide (s.kuSent < maxKeyUpdates) then keyUpdateOp false else pure ()
 
 /-- Handle the complete post-handshake messages buffered in `hsbuf` (`postHandshake`): a
 NewSessionTicket is ignored (client); a KeyUpdate switches the receiving direction and, if

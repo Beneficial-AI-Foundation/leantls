@@ -87,16 +87,20 @@ theorem sendSealed_rd (r : Dir) (h : ByteArray) (ty : UInt8) (d : ByteArray) :
 
 /-- **The KeyUpdate answer keeps the receiving direction**: `keyUpdateOp` changes only the sending
 side. -/
-theorem keyUpdateOp_rd (r : Dir) (h : ByteArray) (req : Bool) : Pres (RdIs r h) (keyUpdateOp req) :=
-  Pres.bind (sendSealed_rd r h 22 _) (fun _ w hw => by simp only [run_modifySt]; exact hw)
+theorem keyUpdateOp_rd (r : Dir) (h : ByteArray) (req : Bool) : Pres (RdIs r h) (keyUpdateOp req) := by
+  intro w hw
+  simp only [keyUpdateOp, run_getSt_bind]
+  split
+  · exact hw
+  · exact Pres.bind (sendSealed_rd r h 22 _) (fun _ w hw => by simp only [run_modifySt]; exact hw) w hw
 
 /-- `onKeyUpdate` moves the receiving direction exactly one generation. -/
 theorem onKeyUpdate_rd (req : Bool) (w : World) :
     RdIs w.st.rd.next w.st.hsbuf (run (onKeyUpdate req) w).2 := by
-  simp only [onKeyUpdate, run_modifySt_bind]
-  cases req
-  · simp only [Bool.false_eq_true, ite_false, run_pure]; exact ⟨rfl, rfl⟩
+  simp only [onKeyUpdate, run_modifySt_bind, run_getSt_bind]
+  split
   · exact keyUpdateOp_rd _ _ false _ ⟨rfl, rfl⟩
+  · simp only [run_pure]; exact ⟨rfl, rfl⟩
 
 /-- **`handlePost` advances the receiving direction once per KeyUpdate message**: exactly
 `kuCount` generations when it returns, at most that many when it fails. -/
@@ -140,7 +144,7 @@ theorem handlePost_rd (t : Bool) : ∀ (n : Nat) (w : World),
         exact ⟨(fun h => by simp at h), 0, Nat.zero_le _, e1⟩
 
 theorem readOutcome_deliver {ev : ReadEvent} {c : ByteArray} {d : Dir}
-    (h : readOutcome ev = .deliver c d) : ev = .data c d := by
+    (h : readOutcome ev = .deliver c d) : ev = .data c d ∨ ev = .userCanceled d := by
   cases ev <;> simp_all [readOutcome]
 
 theorem readOutcome_handshake {ev : ReadEvent} {c : ByteArray} {d : Dir}
@@ -179,12 +183,17 @@ theorem readLoop_gen (t : Bool) (ms : Nat) (dl : Option Int) : ∀ (n : Nat) (w 
     · split at h
       · rename_i c d' hout
         have hk : gen d' = gen w1.st.rd := by
-          have := readOutcome_deliver hout
-          revert this
-          split
-          · intro e; cases e
-          · intro e; exact gen_of_keys (readStep_keys _ _ _ c d' (.inl e))
-          · intro e; exact gen_of_keys (readStep_keys _ _ _ c d' (.inl e))
+          rcases readOutcome_deliver hout with this | this
+          · revert this
+            split
+            · intro e; cases e
+            · intro e; exact gen_of_keys (readStep_keys _ _ _ c d' (.inl e))
+            · intro e; exact gen_of_keys (readStep_keys _ _ _ c d' (.inl e))
+          · revert this
+            split
+            · intro e; cases e
+            · intro e; exact gen_of_keys (readStep_keys_uc _ _ _ d' e)
+            · intro e; exact gen_of_keys (readStep_keys_uc _ _ _ d' e)
         simp only [run_setSt_bind] at h
         split at h
         · obtain ⟨k, hk'⟩ := readLoop_gen t ms dl n _ _ _ h

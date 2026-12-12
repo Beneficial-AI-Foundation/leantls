@@ -55,6 +55,19 @@ theorem T82_ecdsa_sign (d : ℕ) (digest : ByteArray) (r s : ℕ) :
       Verify CurveSpec.P521 (smul CurveSpec.P521.fa d CurveSpec.P521.G) (octets digest) r s) :=
   ⟨ecdsaSign_P256 d digest r s, ecdsaSign_P384 d digest r s, ecdsaSign_P521 d digest r s⟩
 
+/-- **T82 over the digit code.** The server's P-256 key is held as its 32 key octets and signed
+with `Sign.ecdsaSignKey` (what `Sign.certVerify` calls), whose secret arithmetic runs on
+fixed-width digits (T86–T92). For a key that passed the load check (32 octets, `1 ≤ d < n`,
+`Sign.ecKeyOk`, T105), it is `Sign.ecdsaSign EC.P256` of the scalar `d` the octets encode, so
+every signature it returns verifies under `CurveSpec.Verify` for the public key `d·G` (T82). -/
+theorem T82_digits (sk digest : ByteArray) (hs : sk.size = 32) (hd : decodeBE sk < EC.P256.n)
+    (r s : ℕ) (h : Sign.ecdsaSignKey sk digest = some (r, s)) :
+    Verify CurveSpec.P256 (smul CurveSpec.P256.fa (decodeBE sk) CurveSpec.P256.G) (octets digest) r s := by
+  have hp : Sign.isP256 EC.P256 = true := by decide +kernel
+  have h' : Sign.ecdsaSign EC.P256 (decodeBE sk) digest = some (r, s) := by
+    rw [Sign.ecdsaSign, if_pos hp, ← Sign.ecdsaSignKey_eq sk hs hd]; exact h
+  exact (T82_ecdsa_sign _ _ _ _).1 h'
+
 /-- **T83 — RSASSA-PSS signing is correct (RFC 8017 §8.1.1, §9.1.1, §5.2.1).**
 "1. EMSA-PSS encoding: … EM = EMSA-PSS-ENCODE (M, modBits − 1). 2. RSA signature: … m = OS2IP
 (EM) … s = RSASP1 (K, m) … S = I2OSP (s, k)." For a key `n = p·q` (distinct primes) with

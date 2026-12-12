@@ -132,19 +132,32 @@ theorem alertBody_pos (a : Nat) : (alertBody a).size = 2 := by simp [alertBody, 
 
 theorem alertRecord_wire (wr : Option Dir) (a : Nat) (r : ByteArray) (wr' : Option Dir)
     (h : alertRecord wr a = some (r, wr')) : Wire r := by
+  have hp : ∀ b, Wire (plainAlert b) := fun b => by
+    have := Wire.one 21 0x0303 (alertBody b) (Or.inl ⟨by simp, by simp [alertBody_pos], by simp [alertBody_pos]⟩)
+      (by simp)
+    simpa [wireRec, alertBody_pos, plainAlert] using this
   unfold alertRecord at h
   split at h
   · simp only [Option.some.injEq, Prod.mk.injEq] at h
     rw [← h.1]
-    have := Wire.one 21 0x0303 (alertBody a) (Or.inl ⟨by simp, by simp [alertBody_pos], by simp [alertBody_pos]⟩)
-      (by simp)
-    simpa [wireRec, alertBody_pos] using this
+    split
+    · exact (hp a).append (hp 0)
+    · exact hp a
   · rename_i d
     cases hs : d.seal 21 (alertBody a) with
     | none => simp [hs] at h
     | some p =>
-      simp only [hs, Option.map_some, Option.some.injEq, Prod.mk.injEq] at h
-      exact h.1 ▸ seal_wire d 21 _ p.1 p.2 (by simp [alertBody_pos]) hs
+      obtain ⟨r1, d1⟩ := p
+      have w1 := seal_wire d 21 _ r1 d1 (by simp [alertBody_pos]) hs
+      simp only [hs] at h
+      split at h
+      · cases hs2 : d1.seal 21 (alertBody 0) with
+        | none => simp [hs2] at h
+        | some p2 =>
+          simp only [hs2, Option.map_some, Option.some.injEq, Prod.mk.injEq] at h
+          exact h.1 ▸ w1.append (seal_wire d1 21 _ p2.1 p2.2 (by simp [alertBody_pos]) hs2)
+      · simp only [Option.some.injEq, Prod.mk.injEq] at h
+        exact h.1 ▸ w1
 
 theorem plainRecords_ch (v : Nat) (hv : v = 0x0303 ∨ v = 0x0301) (r sid : ByteArray) (sh : Nat × ByteArray)
     (host : String) (c : Option ByteArray) (su : List Nat) : Wire (plainRecords 22 v (clientHello r sid sh host c su)) :=
@@ -341,9 +354,9 @@ theorem sendSealed_good (ty : UInt8) (d : ByteArray) (l) : Good dl l (sendSealed
   unfold sendSealed; good_tac
 macro_rules | `(tactic| good_lemma) => `(tactic| apply sendSealed_good)
 
-theorem writeOp_good (d : ByteArray) (l) : Good dl l (writeOp d) := by unfold writeOp; good_tac
 theorem keyUpdateOp_good (r : Bool) (l) : Good dl l (keyUpdateOp r) := by unfold keyUpdateOp; good_tac
 macro_rules | `(tactic| good_lemma) => `(tactic| apply keyUpdateOp_good)
+theorem writeOp_good (d : ByteArray) (l) : Good dl l (writeOp d) := by unfold writeOp; good_tac
 theorem onKeyUpdate_good (r : Bool) (l) : Good dl l (onKeyUpdate r) := by unfold onKeyUpdate; good_tac
 macro_rules | `(tactic| good_lemma) => `(tactic| apply onKeyUpdate_good)
 theorem closeOp_good (l) : Good dl l closeOp := by unfold closeOp; good_tac

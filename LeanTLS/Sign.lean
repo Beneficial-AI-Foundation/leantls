@@ -2,6 +2,7 @@ import LeanTLS.X509
 import LeanTLS.Der.PrivKey
 import LeanTLS.HKDF
 import LeanTLS.CT.P256
+import LeanTLS.Der.Sec1
 /-!
 # Signing: ECDSA P-256 (RFC 6979 nonces), RSA-PSS, and private keys from PEM
 
@@ -205,6 +206,24 @@ def sigM (kd xd : List W) (e d : Nat) : m (List W × List W) := do
   let s ← toPlain FN256 S
   pure (r, s)
 
+/-- `sigM` with the key as digits `dd` (already reduced: `val dd < n`), so that no `Nat`
+operation touches it (`sigMD_digitsOf`: with the digits of `d` this is `sigM`). -/
+def sigMD (kd xd : List W) (e : Nat) (dd : List W) : m (List W × List W) := do
+  let r ← condSub xd (litRow (digitsOf 8 EC.P256.n))
+  let K ← ofPlain FN256 kd
+  let KI ← fpow FN256 K (EC.P256.n - 2)
+  let R ← ofPlain FN256 r
+  let D ← ofPlain FN256 dd
+  let E ← ofPlain FN256 (litRow (digitsOf 8 e))
+  let RD ← fmul FN256 R D
+  let T ← fadd FN256 E RD
+  let S ← fmul FN256 KI T
+  let s ← toPlain FN256 S
+  pure (r, s)
+
+theorem sigMD_digitsOf (kd xd : List W) (e d : Nat) :
+    sigMD kd xd e (litRow (digitsOf 8 d)) = (sigM kd xd e d : m _) := rfl
+
 end CTCode
 
 /-- RFC 6979's candidate loop for P-256, the candidate on digits. -/
@@ -224,6 +243,20 @@ def nonceLoopCT : Nat → ByteArray → ByteArray → Option (List UInt32)
       else
         let k := hmac k (v ++ u8 0)
         nonceLoopCT fuel k (hmac k v)
+
+/-- RFC 6979 for P-256 with the nonce on digits, from the key octets `xo` (`int2octets(x)`, RFC
+6979 §2.3.3: the 32 big-endian octets of the key). The binaries' long-term key is held as these
+octets (`PrivKey.ec`), so the key never becomes a `Nat` here. -/
+def rfc6979CTo (xo : ByteArray) (h1 : ByteArray) : Option (List UInt32) :=
+  let c := EC.P256
+  let ho := beN c.len (bits2int c h1 % c.n)
+  let v := mapBytes (fun _ => 1) (zeros 32)
+  let k := zeros 32
+  let k := hmac k (v ++ u8 0 ++ xo ++ ho)
+  let v := hmac k v
+  let k := hmac k (v ++ u8 1 ++ xo ++ ho)
+  let v := hmac k v
+  nonceLoopCT 32 k v
 
 /-- RFC 6979 for P-256 with the nonce on digits (`rfc6979CT_eq`). -/
 def rfc6979CT (x : Nat) (h1 : ByteArray) : Option (List UInt32) :=
@@ -356,6 +389,9 @@ theorem nonceLoopCT_eq : ∀ (fuel : Nat) (k v : ByteArray),
         simp only [Option.map_some, val_digitsOf]
         rw [Nat.mod_eq_of_lt (Nat.lt_trans hc.2 P256_n_lt)]
       · exact ih
+
+theorem rfc6979CTo_beN (x : Nat) (h1 : ByteArray) :
+    rfc6979CTo (beN EC.P256.len x) h1 = rfc6979CT x h1 := rfl
 
 theorem rfc6979CT_eq (x : Nat) (h1 : ByteArray) :
     (rfc6979CT x h1).map val = rfc6979 EC.P256 x h1 ∧
@@ -569,6 +605,99 @@ theorem ecdsaSign_eq_ref (c : EC.Curve) (d : Nat) (digest : ByteArray) :
   rw [ecdsaSign_def]
   exact ecdsaSignNat_eq_ref c d digest
 
+/-! ### The long-term P-256 key as octets and digits (what the server holds and signs with)
+
+The server's P-256 key is kept as the 32 big-endian octets of the scalar (`PrivKey.ec`), exactly
+as the key file carries them (SEC 1 `privateKey OCTET STRING`). Its digits come from the octets
+with word operations (`keyDigits`, `CT.ofBE`); the range check `1 ≤ d < n` is a mask
+(`candOk`); `d·G` is `CT.p256PubOfDigits`; RFC 6979 takes the octets as `int2octets(x)`
+(`rfc6979CTo`); and `s = k⁻¹(e + r·d)` takes the digits (`sigMD`). No `Nat` operation touches
+the key after loading. `ecdsaSignKey_eq`: the result is `ecdsaSignP256`'s, hence
+`ecdsaSignRef`'s. -/
+
+/-- The digits of a key held as 32 big-endian octets. -/
+def keyDigits (sk : ByteArray) : List UInt32 := Id.run (CT.ofBE (CT.bytesW sk 32))
+
+theorem keyDigits_spec (sk : ByteArray) (h : sk.size = 32) :
+    (keyDigits sk).length = 8 ∧ CT.val (keyDigits sk) = decodeBE sk := ofBE_spec sk h
+
+theorem keyDigits_eq (sk : ByteArray) (h : sk.size = 32) :
+    keyDigits sk = CT.digitsOf 8 (decodeBE sk) := by
+  obtain ⟨l, v⟩ := keyDigits_spec sk h
+  have hlt := CT.val_lt (keyDigits sk)
+  rw [l, v] at hlt
+  apply CT.val_inj _ _ (by rw [l, CT.digitsOf_len])
+  rw [v, CT.val_digitsOf, Nat.mod_eq_of_lt hlt]
+
+/-- The signer after the nonce with the key as digits. -/
+def p256TailD (dd : List UInt32) (digest : ByteArray) (kd : List UInt32) : Option (Nat × Nat) :=
+  let a := Id.run (CT.p256MulD kd EC.P256.gx EC.P256.gy)
+  if a.1 = 0 then
+    let e := bits2int EC.P256 digest
+    let rs := Id.run (sigMD kd a.2.1 (e % EC.P256.n) dd)
+    let r := CT.val rs.1
+    let s := CT.val rs.2
+    if r == 0 || s == 0 then none else some (r, s)
+  else none
+
+/-- **ECDSA P-256 with the key as octets** (`PrivKey.ec`): what `certVerify` runs. -/
+def ecdsaSignKey (sk : ByteArray) (digest : ByteArray) : Option (Nat × Nat) :=
+  (rfc6979CTo sk digest).bind (p256TailD (keyDigits sk) digest)
+
+theorem sigMD_eq_sigM {m : Type → Type} [Monad m] [CT.Machine m UInt32] (kd xd : List UInt32)
+    (e d : Nat) : (sigMD kd xd e (CT.digitsOf 8 d) : m _) = sigM kd xd e d := by
+  rw [← sigMD_digitsOf, CT.litRow_u32]
+
+theorem p256TailD_eq (sk : ByteArray) (h : sk.size = 32) (hd : decodeBE sk < EC.P256.n)
+    (digest : ByteArray) (kd : List UInt32) :
+    p256TailD (keyDigits sk) digest kd = p256Tail (decodeBE sk) digest kd := by
+  unfold p256TailD p256Tail
+  rw [keyDigits_eq sk h, Nat.mod_eq_of_lt hd]
+  simp only [sigMD_eq_sigM]
+
+set_option maxRecDepth 100000 in
+/-- **The key-octet signer is the P-256 digit signer** for every 32-octet key below `n`, hence
+`ecdsaSignRef`'s (`ecdsaSignP256_eq`). -/
+theorem ecdsaSignKey_eq (sk : ByteArray) (h : sk.size = 32) (hd : decodeBE sk < EC.P256.n)
+    (digest : ByteArray) : ecdsaSignKey sk digest = ecdsaSignP256 (decodeBE sk) digest := by
+  have hb : beN EC.P256.len (decodeBE sk) = sk := by
+    rw [show EC.P256.len = sk.size by rw [h]; rfl]; exact Der.beN_decodeBE sk
+  have e1 : ecdsaSignKey sk digest = (rfc6979CTo sk digest).bind (p256TailD (keyDigits sk) digest) :=
+    rfl
+  have e2 : ecdsaSignP256 (decodeBE sk) digest =
+      (rfc6979CT (decodeBE sk) digest).bind (p256Tail (decodeBE sk) digest) := rfl
+  rw [e1, e2, ← rfc6979CTo_beN, hb]
+  cases rfc6979CTo sk digest with
+  | none => rw [obind_none, obind_none]
+  | some kd => rw [obind_some, obind_some]; exact p256TailD_eq sk h hd digest kd
+
+/-- The events of `sigMD` are `sigM`'s, the same for every nonce, `x`, key and digest. -/
+theorem sigMD_evs (kd xd dd : List UInt32) (e : Nat) (hk : kd.length = 8) (hx : xd.length = 8)
+    (hd : dd.length = 8) : (sigMD kd xd e dd : Leak.Rec _).evs = sigEvs := by
+  have hlt := CT.val_lt dd
+  rw [hd] at hlt
+  have : dd = CT.digitsOf 8 (CT.val dd) :=
+    CT.val_inj _ _ (by rw [hd, CT.digitsOf_len]) (by rw [CT.val_digitsOf, Nat.mod_eq_of_lt hlt])
+  rw [this, ← CT.litRow_u32 (CT.digitsOf 8 (CT.val dd)), sigMD_digitsOf]
+  exact sigM_evs kd xd e _ hk hx
+
+/-- The public point `d·G` of a key held as octets, on digits (`ecPubKey_eq`). -/
+def ecPubKey (sk : ByteArray) : Option ByteArray :=
+  let r := Id.run (CT.p256PubOfDigits (keyDigits sk))
+  if r.1 = 0 then some (u8 4 ++ CT.wordsBytes r.2.1 ++ CT.wordsBytes r.2.2) else none
+
+/-- The range check `1 ≤ d < n` on the key's digits, as a mask. -/
+def keyInRange (sk : ByteArray) : Bool := Id.run (candOk (keyDigits sk)) != 0
+
+theorem keyInRange_iff (sk : ByteArray) (h : sk.size = 32) :
+    keyInRange sk = true ↔ 1 ≤ decodeBE sk ∧ decodeBE sk < EC.P256.n := by
+  obtain ⟨l, v⟩ := keyDigits_spec sk h
+  have hc := candOk_spec (m := Id) (keyDigits sk) l
+  rw [CT.run_id] at hc
+  unfold keyInRange
+  rw [hc, v]
+  simp only [bne_iff_ne, ne_eq, maskOf_ne_zero, decide_eq_true_eq]
+
 /-- Minimal big-endian bytes of `x` (at least one byte). -/
 def minBE (x : Nat) : ByteArray := beN ((Nat.log2 x + 8) / 8) x
 
@@ -664,8 +793,10 @@ theorem pssSign_eq_ref (n d : Nat) (h : RSA.Hash) (msg salt : ByteArray) :
 /-! ## Private keys -/
 
 inductive PrivKey where
-  /-- P-256 private scalar `d` and the SEC1 encoding `04 ‖ X ‖ Y` of its public point. -/
-  | ec (d : Nat) (pub : ByteArray)
+  /-- P-256 private key: the 32 big-endian octets `sk` of the scalar `d = decodeBE sk` (as the
+  key file holds them; the key is never converted to a `Nat` at run time) and the SEC1 encoding
+  `04 ‖ X ‖ Y` of its public point. -/
+  | ec (sk : ByteArray) (pub : ByteArray)
   /-- RSA key: modulus `n`, exponents `e`, `d`, and the primes `p`, `q` (PKCS#1 `prime1/2`). -/
   | rsa (n e d p q : Nat)
   deriving Inhabited
@@ -692,51 +823,81 @@ theorem ecPub_eq (d : Nat) : ecPub d =
     (EC.P256.toAffine (EC.P256.smulFixed d EC.P256.G)).map fun (x, y) => EC.P256.encodePoint x y :=
   EC.p256PubOfScalar_eq d
 
-/-- A P-256 key from its scalar alone. -/
-def PrivKey.ofScalar (d : Nat) : PrivKey := .ec d ((ecPub d).getD ByteArray.empty)
+theorem decodeBE_lt32 (sk : ByteArray) (h : sk.size = 32) : decodeBE sk < 2 ^ 256 := by
+  obtain ⟨l, v⟩ := keyDigits_spec sk h
+  have hlt := CT.val_lt (keyDigits sk)
+  rw [l, v] at hlt
+  exact hlt
+
+/-- **The public point of a key held as octets is `ecPub` of its scalar** (`d·G`). -/
+theorem ecPubKey_eq (sk : ByteArray) (h : sk.size = 32) : ecPubKey sk = ecPub (decodeBE sk) := by
+  unfold ecPubKey ecPub EC.p256PubOfScalar
+  rw [if_pos (decodeBE_lt32 sk h), keyDigits_eq sk h]
+
+/-- A P-256 key from its scalar alone (32 octets). -/
+def PrivKey.ofScalar (d : Nat) : PrivKey := .ec (beN 32 d) ((ecPub d).getD ByteArray.empty)
 
 /-- What a consistent key pair is, as a proposition (checked by `PrivKey.consistent`).
-* EC: `1 ≤ d < n`, the stored point decodes and lies on the curve, and it is `d · G`.
-* RSA: `n = p · q` with `p, q ≥ 2`, `3 ≤ e < n`, `1 ≤ d < n` and `e · d ≡ 1 (mod λ)` where
-  `λ = lcm(p-1, q-1)` (this also covers keys made with `φ(n)`, since `λ ∣ φ(n)`). Primality of
-  `p` and `q` is not checked; the load-time self-test signature catches keys that do not work. -/
+* EC: the key is 32 octets, `d = decodeBE sk` has `1 ≤ d < n`, the stored point decodes and lies
+  on the curve, and it is `d · G`.
+* RSA: `n = p · q` with `2 ≤ p`, `2 ≤ q`, `p ≠ q`, `3 ≤ e < n`, `1 ≤ d < n` and
+  `e · d ≡ 1 (mod λ)` where `λ = lcm(p-1, q-1)` (this also covers keys made with `φ(n)`, since
+  `λ ∣ φ(n)`). The CRT values of the key file are checked by the loader (`crtOk`). Primality of
+  `p` and `q` is **not** checked (see `rsaKeyOfDer`): no proof of primality can be computed at
+  load time from a PKCS#1 file. -/
 def PrivKey.KeyOk : PrivKey → Prop
-  | .ec d q =>
-    1 ≤ d ∧ d < EC.P256.n ∧
+  | .ec sk q =>
+    sk.size = 32 ∧ 1 ≤ decodeBE sk ∧ decodeBE sk < EC.P256.n ∧
     (∃ x y, EC.P256.decodePoint q = some (x, y, 1) ∧ EC.P256.onCurve x y = true) ∧
-    (∃ x y, EC.P256.toAffine (EC.P256.smul d EC.P256.G) = some (x, y) ∧ q = EC.P256.encodePoint x y)
+    (∃ x y, EC.P256.toAffine (EC.P256.smul (decodeBE sk) EC.P256.G) = some (x, y) ∧
+      q = EC.P256.encodePoint x y)
   | .rsa n e d p q =>
-    2 ≤ p ∧ 2 ≤ q ∧ n = p * q ∧ 3 ≤ e ∧ e < n ∧ 1 ≤ d ∧ d < n ∧
+    2 ≤ p ∧ 2 ≤ q ∧ p ≠ q ∧ n = p * q ∧ 3 ≤ e ∧ e < n ∧ 1 ≤ d ∧ d < n ∧
     e * d % Nat.lcm (p - 1) (q - 1) = 1
 
 def rsaKeyOk (n e d p q : Nat) : Bool :=
-  2 ≤ p && 2 ≤ q && n == p * q && 3 ≤ e && e < n && 1 ≤ d && d < n &&
+  2 ≤ p && 2 ≤ q && p != q && n == p * q && 3 ≤ e && e < n && 1 ≤ d && d < n &&
     e * d % Nat.lcm (p - 1) (q - 1) == 1
 
-def ecKeyOk (d : Nat) (q : ByteArray) : Bool :=
-  1 ≤ d && d < EC.P256.n && (EC.P256.decodePoint q).isSome && ecPub d == some q
+/-- The EC key check, on the key's octets and digits only (`ecKeyOk_eq` gives its meaning). -/
+def ecKeyOk (sk : ByteArray) (q : ByteArray) : Bool :=
+  sk.size == 32 && keyInRange sk && (EC.P256.decodePoint q).isSome && ecPubKey sk == some q
+
+theorem ecKeyOk_eq (sk q : ByteArray) : ecKeyOk sk q =
+    (sk.size == 32 && (1 ≤ decodeBE sk && decodeBE sk < EC.P256.n) &&
+      (EC.P256.decodePoint q).isSome && ecPub (decodeBE sk) == some q) := by
+  unfold ecKeyOk
+  by_cases h : sk.size = 32
+  · rw [ecPubKey_eq sk h]
+    have hr := keyInRange_iff sk h
+    have : keyInRange sk = (decide (1 ≤ decodeBE sk) && decide (decodeBE sk < EC.P256.n)) := by
+      rw [Bool.eq_iff_iff, hr]; simp
+    rw [this]
+  · have h' : (sk.size == 32) = false := by simpa using h
+    simp only [h', Bool.false_and]
 
 /-- Key-pair consistency check (cheap arithmetic, no signing). -/
 def PrivKey.consistent : PrivKey → Bool
-  | .ec d q => ecKeyOk d q
+  | .ec sk q => ecKeyOk sk q
   | .rsa n e d p q => rsaKeyOk n e d p q
 
 theorem consistent_keyOk (k : PrivKey) (h : k.consistent = true) : k.KeyOk := by
   cases k with
   | rsa n e d p q =>
-    simp only [PrivKey.consistent, rsaKeyOk, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at h
+    simp only [PrivKey.consistent, rsaKeyOk, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq,
+      bne_iff_ne, ne_eq] at h
     simp only [PrivKey.KeyOk]
     omega
-  | ec d q =>
-    simp only [PrivKey.consistent, ecKeyOk, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq,
+  | ec sk q =>
+    simp only [PrivKey.consistent, ecKeyOk_eq, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq,
       Option.isSome_iff_exists] at h
-    obtain ⟨⟨⟨h1, h2⟩, ⟨j, hj⟩⟩, h4⟩ := h
+    obtain ⟨⟨⟨h0, h1, h2⟩, ⟨j, hj⟩⟩, h4⟩ := h
     obtain ⟨x, y, rfl, hon, -, -⟩ := EC.P256.decodePoint_sound q j hj
-    refine ⟨h1, h2, ⟨x, y, hj, hon⟩, ?_⟩
-    have hlt : d < 2 ^ EC.P256.bits := Nat.lt_trans h2 Nat.lt_log2_self
+    refine ⟨h0, h1, h2, ⟨x, y, hj, hon⟩, ?_⟩
+    have hlt : decodeBE sk < 2 ^ EC.P256.bits := Nat.lt_trans h2 Nat.lt_log2_self
     rw [ecPub_eq] at h4
-    rw [EC.P256.smulFixed_eq_smul d _ hlt] at h4
-    cases ha : EC.P256.toAffine (EC.P256.smul d EC.P256.G) with
+    rw [EC.P256.smulFixed_eq_smul _ _ hlt] at h4
+    cases ha : EC.P256.toAffine (EC.P256.smul (decodeBE sk) EC.P256.G) with
     | none => rw [ha] at h4; cases h4
     | some xy =>
       rw [ha] at h4
@@ -759,7 +920,7 @@ result is `none` and the handshake is aborted. -/
 def certVerify (k : PrivKey) (transcriptHash salt : ByteArray) : Option (Nat × ByteArray) :=
   let msg := X509.certVerifyContent transcriptHash
   let out := match k with
-    | .ec d _ => (ecdsaSign EC.P256 d (SHA256.hash msg)).map fun (r, s) => (0x0403, derSig r s)
+    | .ec sk _ => (ecdsaSignKey sk (SHA256.hash msg)).map fun (r, s) => (0x0403, derSig r s)
     | .rsa n _ d _ _ => (pssSign n d .sha256 msg salt).map fun sig => (0x0804, sig)
   match out with
   | some (sc, sig) =>
@@ -807,15 +968,32 @@ the file is not valid strict PEM (`Pem.parse`, RFC 7468). -/
 def pemBlocks (label pem : String) : List ByteArray :=
   (Pem.blocksWith label pem).getD []
 
+/-- The CRT values of a PKCS#1 key agree with `d`, `p`, `q` (RFC 8017 §3.2: "dP is p's CRT
+exponent, a positive integer such that e · dP ≡ 1 (mod (p − 1))", likewise dQ; "qInv is the CRT
+coefficient, a positive integer less than p such that q · qInv ≡ 1 (mod p)"). Since
+`e·d ≡ 1 (mod λ)` and `p − 1 ∣ λ`, `d mod (p − 1)` is the inverse of `e` mod `p − 1`, so
+`dP = d mod (p − 1)`. The signer does not use them; a file whose CRT values disagree is corrupt
+and refused. -/
+def crtOk (v : Der.RsaPriv) : Bool :=
+  v.dP == v.d % (v.p - 1) && v.dQ == v.d % (v.q - 1) && 0 < v.qInv && v.qInv < v.p &&
+    v.q * v.qInv % v.p == 1
+
 /-- A key from the octets of a PKCS#1 `RSAPrivateKey` (RFC 8017 A.1.2), read with the proved DER
-decoder (`Der.decRsaPriv`, exactly one DER value). The CRT values are not used. -/
+decoder (`Der.decRsaPriv`, exactly one DER value). The CRT values must agree with `d`, `p`, `q`
+(`crtOk`) and `(n, e, d, p, q)` must pass `PrivKey.consistent`; the CRT values are not used for
+signing. Primality of `p` and `q` is not checked: the file carries no certificate of primality,
+and producing one (a Pratt certificate needs the factorisation of `p − 1`, an ECPP certificate a
+search of minutes to hours for 1024-bit primes) is not feasible at load time. What signing
+correctness needs it for is stated in T83; every signature the server sends is checked by the
+verifier first (`certVerify_verifies`), so a key with composite `p` or `q` can make a handshake
+fail but cannot make the server send a signature that does not verify. -/
 def rsaKeyOfDer (s : List Nat) : Except String PrivKey :=
   match Der.parseWith Der.decRsaPriv s with
   | none => .error "malformed RSA private key (PKCS#1 RSAPrivateKey, RFC 8017 A.1.2, two-prime)"
   | some v =>
     let k : PrivKey := .rsa v.n v.e v.d v.p v.q
-    if k.consistent then .ok k
-    else .error "inconsistent RSA private key (n ≠ p·q or e·d ≢ 1 mod λ(n))"
+    if crtOk v && k.consistent then .ok k
+    else .error "inconsistent RSA private key (n ≠ p·q, p = q, e·d ≢ 1 mod λ(n) or CRT values)"
 
 /-- A key from the octets of a SEC 1 `ECPrivateKey` (RFC 5915 §3), read with the proved DER
 decoder (`Der.decEcPriv`). The private key is the 32-octet big-endian scalar `d` (P-256); the
@@ -829,14 +1007,14 @@ def ecKeyOfDer (s : List Nat) : Except String PrivKey :=
       .error "only P-256 (prime256v1) EC keys are supported"
     else if v.key.length ≠ 32 then .error "EC private key: privateKey must be 32 octets (P-256)"
     else
-      let d := Der.valB 256 v.key
-      match ecPub d with
+      let sk := Der.toBytes v.key
+      match ecPubKey sk with
       | none => .error "EC private key out of range"
       | some q =>
-        if (PrivKey.ec d q).consistent = false then .error "EC private key out of range"
+        if (PrivKey.ec sk q).consistent = false then .error "EC private key out of range"
         else if v.pub ≠ none ∧ v.pub ≠ some ⟨0, Der.octets q⟩ then
           .error "EC private key: embedded public key does not match the private scalar"
-        else .ok (.ec d q)
+        else .ok (.ec sk q)
 
 /-- PKCS#1 `RSAPrivateKey` (`RSA PRIVATE KEY`). -/
 def parseRsa (b : ByteArray) : Except String PrivKey := rsaKeyOfDer (Der.octets b)

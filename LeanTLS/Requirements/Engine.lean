@@ -2,7 +2,7 @@ import LeanTLS.Requirements
 import LeanTLS.Requirements.Srv
 import LeanTLS.Spec.IODispatch
 /-!
-# RFC 8446 requirements T69–T75: what the engine does with the decisions
+# RFC 9846 requirements T69–T75: what the engine does with the decisions
 
 `LeanTLS/Requirements.lean` and `Requirements/Srv.lean` prove the pure decisions (which alert a
 message, record or state calls for). The theorems here prove, over the engine model
@@ -160,6 +160,26 @@ theorem readStep_keys (d : Dir) (p : Bool) (r : Option (Nat × ByteArray × Byte
       repeat' split at h
       all_goals first | (cases h; done) | (cases h; intro k; exact ⟨k.2.2.2.1, k.2.2.2.2⟩)
 
+/-- A user_canceled (`readStep` → `.userCanceled d'`) keeps the receiving keys and secret. -/
+theorem readStep_keys_uc (d : Dir) (p : Bool) (r : Option (Nat × ByteArray × ByteArray)) (d' : Dir)
+    (h : readStep d p r = .userCanceled d') :
+    d'.keys = d.keys ∧ d'.secret = d.secret := by
+  rcases r with _ | ⟨ty, hdr, body⟩
+  · cases h
+  by_cases hty : ty ≠ 23
+  · simp [readStep, hty] at h
+  have hty : ty = 23 := Decidable.of_not_not hty
+  subst hty
+  cases ho : d.open hdr body with
+  | error a => simp [readStep, ho] at h
+  | ok x =>
+    obtain ⟨⟨c', ity⟩, d1⟩ := x
+    have k := T2_open d hdr body _ d1 ho
+    revert k
+    simp only [readStep, ne_eq, not_true_eq_false, ↓reduceIte, ho] at h
+    repeat' split at h
+    all_goals first | (cases h; done) | (cases h; intro k; exact ⟨k.2.2.2.1, k.2.2.2.2⟩)
+
 /-- `clientKeys` with a ServerHello key share the client cannot use (`sharedOf` refuses it, e.g. a
 P-256 point not on the curve) aborts with `illegal_parameter`. -/
 theorem clientKeys_bad_share (host : String) (roots : List X509.Cert) (ins : Bool) (ms : Nat) (dl : Int)
@@ -229,10 +249,12 @@ theorem handlePost_keyUpdate (t : Bool) (k : Nat) (w : World) (ty : Nat) (body r
   simp only [handlePost, run_getSt_bind, hp, run_setSt_bind, hk]
 
 /-- `onKeyUpdate` switches the receiving direction to the next generation (`Dir.next`, keys from
-the next traffic secret) and then, if asked, answers with a KeyUpdate. -/
+the next traffic secret), clears our outstanding KeyUpdate request, and then, if asked and below
+the KeyUpdate limit (RFC 9846 §4.7.3, T97), answers with a KeyUpdate. -/
 theorem onKeyUpdate_eq (req : Bool) :
-    onKeyUpdate req = (modifySt (fun s => { s with rd := s.rd.next }) >>= fun _ =>
-      if req then keyUpdateOp false else Pure.pure ()) := rfl
+    onKeyUpdate req = (modifySt (fun s => { s with rd := s.rd.next, kuRequested := false }) >>= fun _ =>
+      getSt >>= fun s => if req && decide (s.kuSent < maxKeyUpdates) then keyUpdateOp false
+        else Pure.pure ()) := rfl
 
 /-! ## T69: the client's handshake readers -/
 
@@ -308,7 +330,7 @@ theorem T69_records (ms : Nat) (dl : Int) (s : ByteArray) (v : Option (List Byte
    fun t h b h20 h21 h23 hr => flightLoop_other ms dl s v n buf f t h b w w1 hc hb h20 h21 h23 hr,
    fun t h b h20 h21 h22 hr => readPlainHs_other ms dl n buf t h b w w1 hb h20 h21 h22 hr⟩
 
-/-- **T69c — the client acts on its handshake decisions (§4, §4.4.2.2, §4.6.3, §5.1, §6).**
+/-- **T69c — the client acts on its handshake decisions (§4, §4.5.2.2, §4.7.3, §5.1, §6).**
 "Implementations MUST verify that all messages immediately preceding a key change align with a
 record boundary; if not, then they MUST terminate the connection with an "unexpected_message"
 alert." "Handshake messages MUST NOT span key changes." "Implementations that receive a KeyUpdate
@@ -418,7 +440,7 @@ theorem T70_client_hello (ms : Nat) (c : Bool) (r : Nat) (hs h b : ByteArray) (w
       unfold checkFirstMessage; by_cases h1 : ty = 1 <;> by_cases h0 : rest.size = 0 <;> simp_all
     exact R.1 10 this
 
-/-- **T70b — the server waiting for the client Finished (§4.4.4, §4.6.3, §5, §5.1).**
+/-- **T70b — the server waiting for the client Finished (§4.5.4, §4.7.3, §5, §5.1).**
 "Implementations that receive a KeyUpdate message prior to receiving a Finished message MUST
 terminate the connection with an "unexpected_message" alert." "An implementation which receives
 any other change_cipher_spec value or which receives a protected change_cipher_spec record MUST
@@ -501,9 +523,9 @@ theorem T71_alignment (ty ver : Nat) (body : ByteArray) (d : Dir) (sty : UInt8) 
 
 /-! ## T72: the server's successful handshake -/
 
-/-- **T72 — the shape of a successful server handshake (§2, §4, §4.1.3, §4.4.4, Appendix E.5).**
+/-- **T72 — the shape of a successful server handshake (§2, §4, §4.2.3, §4.5.4, Appendix F.5).**
 "Application Data MUST NOT be sent prior to sending the Finished message, except as specified in
-Section 2.3." "Protocol messages MUST be sent in the order defined in Section 4.4.1 and shown in
+Section 2.3." "Protocol messages MUST be sent in the order defined in Section 4.5.1 and shown in
 the diagrams in Section 2." "The last 8 bytes MUST be overwritten as described below if
 negotiating TLS 1.2 or TLS 1.1, but the remaining bytes MUST be random." "This structure is
 generated by the server and MUST be generated independently of the ClientHello.random." "Any
@@ -551,8 +573,8 @@ theorem T72_server_shape (pick : Option String → List Identity) (ms : Nat) (w 
 
 /-! ## T73: the client's successful handshake -/
 
-/-- **T73 — the client completes only after authenticating the server (§4.4, Appendix C.5,
-Appendix E.5).** "If no such mechanism is used, then the connection has no protection against
+/-- **T73 — the client completes only after authenticating the server (§4.5, Appendix C.5,
+Appendix F.5).** "If no such mechanism is used, then the connection has no protection against
 active man-in-the-middle attack; applications MUST NOT use TLS in such a way absent explicit
 configuration or a specific application profile." "TLS implementations MUST provide a way for the
 application to determine if the handshake has completed." "If the client cannot construct an
@@ -615,7 +637,7 @@ theorem clientRetry_abort (host : String) (roots : List X509.Cert) (ins : Bool) 
     · simp only [ha]; exact clientAbort_aborts a _ w1
     · simp only [ht]; exact clientAbort_aborts 10 _ w1
 
-/-- **T73b — EncryptedExtensions (§4.2.7).** "Clients MUST NOT act upon any information found in
+/-- **T73b — EncryptedExtensions (§4.3.7).** "Clients MUST NOT act upon any information found in
 "supported_groups" prior to successful completion of the handshake but MAY use the information
 learned from a successfully completed handshake to change what groups they use in their
 "key_share" extension in subsequent connections."
@@ -673,7 +695,7 @@ theorem T74_failure (a : Option Nat) (w : World) (data : ByteArray) (req t : Boo
 
 /-! ## T75: after the handshake -/
 
-/-- **T75 — records after the handshake; KeyUpdate (§4.6.3, §5, §5.1, §6).** "If an
+/-- **T75 — records after the handshake; KeyUpdate (§4.7.3, §5, §5.1, §6).** "If an
 implementation detects a change_cipher_spec record received ... after the peer's Finished
 message, it MUST be treated as an unexpected record type." "Handshake messages MUST NOT be
 interleaved with other record types." "Handshake messages MUST NOT span key changes."
@@ -715,8 +737,9 @@ theorem T75_after_handshake (t : Bool) (ms : Nat) (dl : Option Int) (n : Nat) (w
       (∀ a, postHandshake t ty body rest = .fatal a →
         ∃ m, run (handlePost t (k + 1)) x =
           (.error m, (run (markFailed (some a)) { x with st := { x.st with hsbuf := rest } }).2))) ∧
-    (∀ req, onKeyUpdate req = (modifySt (fun s => { s with rd := s.rd.next }) >>= fun _ =>
-      if req then keyUpdateOp false else Pure.pure ())) := by
+    (∀ req, onKeyUpdate req = (modifySt (fun s => { s with rd := s.rd.next, kuRequested := false }) >>= fun _ =>
+      getSt >>= fun s => if req && decide (s.kuSent < maxKeyUpdates) then keyUpdateOp false
+        else Pure.pure ())) := by
   refine ⟨fun ty hdr body hty hr => ?_, fun hdr body c ity d' hr hp ho h22 => ?_,
     fun ty hdr body c d' hr ho => ?_, fun k x ty body rest hp => ?_, onKeyUpdate_eq⟩
   · have := readLoop_fail t ms dl n ty hdr body w w1 hf hc hr _ _ (by rw [T8_unexpected_record _ _ _ _ _ hty]; rfl)

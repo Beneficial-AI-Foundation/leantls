@@ -359,7 +359,7 @@ theorem rsa_test_key_matches :
 full check. -/
 theorem ec_test_key_pub : Sign.ecPub ecD = some ecPubBytes := by native_decide
 theorem ec_test_key_matches :
-    (Sign.PrivKey.ec ecD ecPubBytes).matches (.ec X509.OID_P256 ecPubBytes) = true := by
+    (Sign.PrivKey.ec (beN 32 ecD) ecPubBytes).matches (.ec X509.OID_P256 ecPubBytes) = true := by
   native_decide
 
 /-- The RSA-PSS signature the server makes for one transcript passes LeanTLS's own verifier and

@@ -178,15 +178,16 @@ theorem matches_rejects_bad_primes :
 /-- An EC key whose stored public point is not `d · G` is rejected, even when that point is the
 certificate's: the RFC 6979 key with the public point of the scalar 1 (the base point). -/
 theorem matches_rejects_wrong_point :
-    (Sign.PrivKey.ec rfc6979Key (EC.P256.encodePoint EC.P256.gx EC.P256.gy)).matches
+    (Sign.PrivKey.ec (beN 32 rfc6979Key) (EC.P256.encodePoint EC.P256.gx EC.P256.gy)).matches
       (.ec X509.OID_P256 (EC.P256.encodePoint EC.P256.gx EC.P256.gy)) = false := by
-  simp only [Sign.PrivKey.matches, Sign.PrivKey.consistent, Sign.ecKeyOk, Sign.ecPub_eq]
+  simp only [Sign.PrivKey.matches, Sign.PrivKey.consistent, Sign.ecKeyOk_eq, Sign.ecPub_eq]
   decide +kernel
 
 /-- An EC scalar `≥ n` is rejected. -/
 theorem matches_rejects_big_scalar :
-    (Sign.PrivKey.ec EC.P256.n (EC.P256.encodePoint EC.P256.gx EC.P256.gy)).matches
+    (Sign.PrivKey.ec (beN 32 EC.P256.n) (EC.P256.encodePoint EC.P256.gx EC.P256.gy)).matches
       (.ec X509.OID_P256 (EC.P256.encodePoint EC.P256.gx EC.P256.gy)) = false := by
+  simp only [Sign.PrivKey.matches, Sign.PrivKey.consistent, Sign.ecKeyOk_eq]
   decide +kernel
 
 end LeanTLS.Spec

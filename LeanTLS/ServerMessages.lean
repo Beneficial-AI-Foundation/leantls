@@ -87,6 +87,17 @@ def applyCHExts (acc : ClientHello) : List (Nat × ByteArray) → Except String 
     | .ok a => applyCHExts { a with extTypes := a.extTypes ++ [ty] } es
     | .error e => .error e
 
+/-- The extension block of a ClientHello (RFC 9846 §4.2.2: `Extension extensions<7..2^16-1>`;
+the lower bound was 8 in RFC 8446, an error 9846 corrects): its length, at least 7, then the
+entries, which must fill it exactly (`sub`), applied to `ch`. -/
+def parseCHExts (ch : ClientHello) : Parser ClientHello := do
+  let extLen ← n16
+  if extLen < 7 then fail "ClientHello extensions shorter than 7 bytes (RFC 9846 §4.2.2)"
+  let es ← sub extLen (extEntries extLen)
+  match applyCHExts ch es with
+  | .ok c => pure c
+  | .error e => fail e
+
 /-- Parse a ClientHello body (the handshake message without its 4-byte header). The extension
     block is split into entries (`extEntries`, which reads it to its full length: `Parser.sub`
     refuses leftovers) and applied with `applyCHExts`; `legacy_session_id` is at most 32 bytes
@@ -103,13 +114,7 @@ def parseClientHello : Parser ClientHello := do
   let ch : ClientHello := { random, sessionId := sid, suites, legacyVersion, compression := comp }
   -- extensions are optional in the grammar, but TLS 1.3 needs them
   fun b i =>
-    if i ≥ b.size then .ok (ch, i) else
-    (do
-      let extLen ← n16
-      let es ← sub extLen (extEntries extLen)
-      match applyCHExts ch es with
-      | .ok c => pure c
-      | .error e => fail e) b i
+    if i ≥ b.size then .ok (ch, i) else parseCHExts ch b i
 
 /-! ## Negotiation -/
 
@@ -170,8 +175,10 @@ def negotiate (ch : ClientHello) (scheme : Nat) : Choice :=
             .alert 47                                            -- malformed share for our group
           else .retry g                                          -- §4.1.1: HelloRetryRequest
 
-/-- RFC 8446 checks on a ClientHello that come before negotiation (`none` = no objection):
-* Appendix D.5: `legacy_version` 0x0300 (SSL 3.0) or lower → `protocol_version` (70);
+/-- RFC 9846 checks on a ClientHello that come before negotiation (`none` = no objection):
+* §4.2.2, Appendix E.5: `legacy_version` other than 0x0303 → `protocol_version` (70) ("A server
+  which receives a legacy_version value not equal to 0x0303 MUST abort the handshake with a
+  "protocol_version" alert"; this includes SSL 3.0's 0x0300 and lower);
 * for a ClientHello offering TLS 1.3:
   - §4.1.2: `legacy_compression_methods` must be exactly one zero byte → `illegal_parameter` (47);
   - §4.2: no extension type twice → `illegal_parameter` (47);
@@ -184,7 +191,7 @@ def negotiate (ch : ClientHello) (scheme : Nat) : Choice :=
     (47), so the server never answers with a share for a group the client did not list.
 A ClientHello without TLS 1.3 in `supported_versions` is left to `negotiate` (`protocol_version`). -/
 def checkClientHello (ch : ClientHello) : Option Nat :=
-  if ch.legacyVersion ≤ 0x0300 then some 70
+  if ch.legacyVersion ≠ 0x0303 then some 70
   else if !ch.versions.contains 0x0304 then none
   else if ch.compression.toList != [0] then some 47
   else if !decide ch.extTypes.Nodup then some 47

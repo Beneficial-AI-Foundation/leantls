@@ -43,7 +43,7 @@ theorem T76_chacha_poly (key nonce aad m c : ByteArray) (ctr : UInt32) (hk : key
     Spec.ChaChaProps.openMsg_eq key nonce aad c hk⟩
 
 /-- **T77 — HMAC, HKDF and the TLS 1.3 key schedule (RFC 2104 §2, RFC 5869 §2.2–2.3,
-RFC 8446 §7.1, §7.2, §7.3, §4.4.4).** "H(K XOR opad, H(K XOR ipad, text))"; "PRK =
+RFC 9846 §7.1, §7.2, §7.3, §4.5.4).** "H(K XOR opad, H(K XOR ipad, text))"; "PRK =
 HMAC-Hash(salt, IKM)"; "T(i) = HMAC-Hash(PRK, T(i−1) ‖ info ‖ i) … OKM = first L octets of T";
 "HKDF-Expand-Label(Secret, Label, Context, Length) = HKDF-Expand(Secret, HkdfLabel, Length)";
 the key schedule diagram of §7.1 (early secret, Derive-Secret(., "derived", ""), handshake
@@ -84,7 +84,7 @@ theorem T78_x25519 (k u : ByteArray) :
     toL (X25519.x25519 k u) = Spec.X25519.x25519 (toL k) (toL u) :=
   Spec.X25519Props.x25519_eq k u
 
-/-- **T79 — ECDHE with secp256r1 (RFC 8446 §7.4.2, §4.2.8.2; SEC 1 §3.2.2.1, §2.3.4).** "the
+/-- **T79 — ECDHE with secp256r1 (RFC 9846 §7.4.2, §4.3.8.2; SEC 1 §3.2.2.1, §2.3.4).** "the
 shared secret is the x-coordinate of the ECDH shared secret elliptic curve point represented as
 an octet string … always exactly 32 octets"; "peers MUST validate each other's public value Q by
 ensuring that the point is a valid point on the elliptic curve"; the share is the uncompressed
@@ -102,7 +102,35 @@ theorem T79_ecdh_p256 (d : Nat) (hd : d < CurveSpec.P256.n) (peer z : ByteArray)
           Der.octets z = Der.padBE 32 X.val :=
   Spec.ECDH.p256Shared_eq d hd peer z
 
-/-- **T84 — extraneous certificates and any order (RFC 8446 §4.4.2).** "For maximum
+/-- **T79 over the digit code.** The P-256 key share and shared secret the client and server
+compute (`keyShare`, with `EC.p256PublicCT` / `EC.p256SharedCT` on fixed-width digits, T86–T92)
+are `EC.p256Keygen`'s public point and `EC.p256Shared` with its scalar `d`, which lies in
+`[1, n)`; so T79 holds for the functions the binaries run: the shared secret is returned exactly
+for a valid uncompressed peer point on the curve, and it is the 32-octet x-coordinate of `d·Q`
+in the specification. -/
+theorem T79_digits (group : Nat) (hg : group ≠ GROUP_X25519) (rnd peer z : ByteArray) :
+    (keyShare group rnd).1 = (EC.p256Keygen rnd).2 ∧
+    1 ≤ (EC.p256Keygen rnd).1 ∧ (EC.p256Keygen rnd).1 < CurveSpec.P256.n ∧
+    ((keyShare group rnd).2 peer = some z ↔
+      ∃ x y : Nat, x < CurveSpec.P256.p ∧ y < CurveSpec.P256.p ∧
+        CurveSpec.OnCurve CurveSpec.P256.fa CurveSpec.P256.fb (.aff (Fin.ofNat _ x) (Fin.ofNat _ y)) ∧
+        Der.octets peer = 4 :: (Der.padBE 32 x ++ Der.padBE 32 y) ∧
+        ∃ X Y : Fin CurveSpec.P256.p,
+          CurveSpec.smul CurveSpec.P256.fa (EC.p256Keygen rnd).1 (.aff (Fin.ofNat _ x) (Fin.ofNat _ y)) =
+            .aff X Y ∧
+          Der.octets z = Der.padBE 32 X.val) := by
+  have hd : (EC.p256Keygen rnd).1 < CurveSpec.P256.n := by
+    rw [CT.p256Keygen_fst]
+    have := Nat.mod_lt (decodeBE rnd) (show 0 < EC.P256.n - 1 by decide)
+    have e : CurveSpec.P256.n = EC.P256.n := by decide
+    omega
+  rw [keyShare_def group rnd hg]
+  refine ⟨EC.p256PublicCT_eq rnd, by rw [CT.p256Keygen_fst]; omega, hd, ?_⟩
+  dsimp only
+  rw [EC.p256SharedCT_eq]
+  exact T79_ecdh_p256 _ hd peer z
+
+/-- **T84 — extraneous certificates and any order (RFC 9846 §4.5.2).** "For maximum
 compatibility, all implementations SHOULD be prepared to handle potentially extraneous
 certificates and arbitrary orderings from any TLS version, with the exception of the end-entity
 certificate which MUST be first." Path building (`chainOk`) over the pool of certificates sent
@@ -130,7 +158,7 @@ theorem T84_any_order (roots pool : List X509.Cert) (now : Int) (leaf : X509.Cer
     fun chain host leafDer js h0 hp hl hlt hnd hpath =>
       X509.validate_complete roots chain host now leafDer leaf h0 hp hl js hlt hnd hpath⟩
 
-/-- **T85 — KeyUpdate before the new keys, over a whole read (§4.6.3).** "Additionally, both
+/-- **T85 — KeyUpdate before the new keys, over a whole read (§4.7.3).** "Additionally, both
 sides MUST enforce that a KeyUpdate with the old key is received before accepting any messages
 encrypted with the new key." Over a whole `Conn.read` (`readOp`, any number of records, whatever
 it returns), the receiving keys and secret at the end are those at the start moved forward a

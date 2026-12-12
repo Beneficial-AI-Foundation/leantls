@@ -1,7 +1,7 @@
 import LeanTLS.Requirements
 import LeanTLS.ServerIdentity
 /-!
-# RFC 8446 requirements T42–T48: certificate requests, the server's own chain,
+# RFC 9846 requirements T42–T48: certificate requests, the server's own chain,
 # signature_algorithms_cert, ignored fields, record-layer sending rules
 
 Continues `LeanTLS/Requirements.lean` (same conventions: each `T<n>` quotes the RFC sentences,
@@ -13,7 +13,7 @@ All proofs are kernel-checked; no `native_decide`, no `sorry`, no new axioms.
 namespace LeanTLS.Requirements
 open LeanTLS TLS13 Record
 
-/-! ## T42: CertificateRequest and the client's answer (§4.3.2, §4.4.2, Appendix A.1) -/
+/-! ## T42: CertificateRequest and the client's answer (§4.4.2, §4.5.2, Appendix A.1) -/
 
 theorem authStep_cases (s : ByteArray) (v : Option (List ByteArray → Except String X509.Cert))
     (a a' : AuthFlight) (ty : Nat) (b : ByteArray) (h : authStep s v a ty b = .ok a') :
@@ -115,7 +115,7 @@ theorem authRun_split (s : ByteArray) (v : Option (List ByteArray → Except Str
           simp only [flightRun, hf]
           exact h4
 
-/-- **T42a — the client's view of a flight with or without a CertificateRequest (§4.3.2, §4.2,
+/-- **T42a — the client's view of a flight with or without a CertificateRequest (§4.4.2, §4.3,
 Appendix A.1).** "A server which is authenticating with a certificate MAY optionally request a
 certificate from the client. This message, if sent, MUST follow EncryptedExtensions." "The
 "signature_algorithms" extension MUST be specified, and other extensions may optionally be
@@ -127,7 +127,7 @@ received (`certReq = none`) and the run is exactly `flightRun`, so T15b (`T15_fl
 messages EncryptedExtensions, Certificate, CertificateVerify, Finished with all its checks; or the
 messages were EncryptedExtensions, CertificateRequest, Certificate, CertificateVerify, Finished:
 the CertificateRequest directly after EncryptedExtensions, accepted by `checkCertificateRequest`
-(signature_algorithms present, no duplicate, no RFC 8446 extension the §4.2 table does not allow
+(signature_algorithms present, no duplicate, no RFC 9846 extension the §4.3 table does not allow
 in it, unrecognized ones ignored: T42c), its context recorded in `certReq`, and the rest checked
 exactly as in T15b over a transcript that includes the CertificateRequest. -/
 theorem T42_flight (s : ByteArray) (v : Option (List ByteArray → Except String X509.Cert))
@@ -198,9 +198,9 @@ theorem T42_flight (s : ByteArray) (v : Option (List ByteArray → Except String
     · rw [hf, t3, t2, t1]
     · rw [t4, t3, t2, t1]
 
-/-- **T42b — the client's answer to a CertificateRequest (§4.4.2, §4.4.4).** "The client MUST
+/-- **T42b — the client's answer to a CertificateRequest (§4.5.2, §4.5.4).** "The client MUST
 send a Certificate message if and only if the server has requested client authentication via a
-CertificateRequest message (Section 4.3.2). If the server requests client authentication but no
+CertificateRequest message (Section 4.4.2). If the server requests client authentication but no
 suitable certificate is available, the client MUST send a Certificate message containing no
 certificates (i.e., with the "certificate_list" field having length 0). A Finished message MUST
 be sent regardless of whether the Certificate message is empty." "[certificate_request_context:]
@@ -223,7 +223,7 @@ theorem T42_final (clientHs : ByteArray) (a : AuthFlight) :
   · simp [clientFinalFlight, h]
   · simp [clientFinalFlight, h, emptyCertificate]
 
-/-- **T42c — the CertificateRequest check (§4.2, §4.3.2, §9.3).** "The "signature_algorithms"
+/-- **T42c — the CertificateRequest check (§4.3, §4.4.2, §9.3).** "The "signature_algorithms"
 extension MUST be specified"; "Clients MUST ignore unrecognized extensions"; "There MUST NOT be
 more than one extension of the same type in a given extension block"; "If an implementation
 receives an extension which it recognizes and which is not specified for the message in which
@@ -232,7 +232,7 @@ receiving a CertificateRequest or NewSessionTicket MUST also ignore all unrecogn
 
 Proved: `checkCertificateRequest` (called by `authStep`) refuses a body that does not parse as
 `context<0..255> ‖ extensions<..2^16-1>` with `decode_error`; on the parsed entries, a repeated
-type is `illegal_parameter`, a type RFC 8446 defines but does not allow in a CertificateRequest is
+type is `illegal_parameter`, a type RFC 9846 defines but does not allow in a CertificateRequest is
 `illegal_parameter`, a missing signature_algorithms is `missing_extension`, and otherwise it
 accepts (or refuses a malformed signature algorithm list with `decode_error`); the verdict
 (`crExtCheck`) is the same for any two entry lists that agree on the types and on the data of
@@ -269,14 +269,14 @@ theorem T42_cert_request (body : ByteArray) (es es' : List (Nat × ByteArray)) (
     simp only [crExtCheck, decide_eq_true hn, this, h13', Bool.not_true, Bool.not_false,
       Bool.false_eq_true, ↓reduceIte]
 
-/-! ## T43: the server's own certificate chain (§4.2.3, §4.4.2.2) -/
+/-! ## T43: the server's own certificate chain (§4.3.3, §4.5.2.2) -/
 
-/-- **T43 — the certificate the server uses (§4.2.3, §4.4.2.2).**
+/-- **T43 — the certificate the server uses (§4.3.3, §4.5.2.2).**
 "The certificate MUST allow the key to be used for signing (i.e., the digitalSignature bit MUST
 be set if the Key Usage extension is present) with a signature scheme indicated in the client's
-"signature_algorithms"/"signature_algorithms_cert" extensions (see Section 4.2.3)." "All
+"signature_algorithms"/"signature_algorithms_cert" extensions (see Section 4.3.3)." "All
 certificates provided by the server MUST be signed by a signature algorithm advertised by the
-client if it is able to provide such a chain (see Section 4.2.3). Certificates that are
+client if it is able to provide such a chain (see Section 4.3.3). Certificates that are
 self-signed or certificates that are expected to be trust anchors are not validated as part of
 the chain and therefore MAY be signed with any algorithm." "If the server cannot produce a
 certificate chain that is signed only via the indicated supported algorithms, then it SHOULD
@@ -284,7 +284,7 @@ continue the handshake by sending the client a certificate chain of its choice t
 algorithms that are not known to be supported by the client. This fallback chain SHOULD NOT use
 the deprecated SHA-1 hash algorithm in general, but MAY do so if the client's advertisement
 permits it, and MUST NOT do so otherwise." "TLS 1.3 servers MUST NOT offer a SHA-1 signed
-certificate unless no valid certificate chain can be produced without it (see Section 4.4.2.2)."
+certificate unless no valid certificate chain can be produced without it (see Section 4.5.2.2)."
 
 Proved for `serverDecide` (what `Server.acceptWith` decides with, on the first ClientHello, over
 the identities the application lists for the SNI name, each described by `idInfoOf`): whenever
@@ -315,7 +315,7 @@ theorem T43_server_identity (ch : ClientHello) (cands : List (α × IdInfo)) (c 
   simp only [IdInfo.keyOk, Bool.and_eq_true] at k
   exact ⟨x, h1, h2, m, k.1, k.2, a1, fun hs => ⟨(a2 hs).1, fun hc => ⟨(a2 hs).2 hc, a3 hc hs⟩⟩⟩
 
-/-- **T43b — when the server refuses (§4.4.2.2, §4.1.1).** "If the server is unable to negotiate
+/-- **T43b — when the server refuses (§4.5.2.2, §4.2.1).** "If the server is unable to negotiate
 a supported set of parameters ..., it MUST abort the handshake with either a "handshake_failure"
 or "insufficient_security" fatal alert."
 Proved: `selectIdentity` finds nothing exactly when every usable candidate's chain is neither
@@ -375,12 +375,12 @@ theorem T43_chain_info (scheme : Nat) (chain : List ByteArray) (i : IdInfo) (pss
     obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, -⟩ := ha
     simp [sigSchemesOf, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11]
 
-/-! ## T44: signature_algorithms_cert (§4.2.3, §9.2, §9.3) -/
+/-! ## T44: signature_algorithms_cert (§4.3.3, §9.2, §9.3) -/
 
-/-- **T44 — signature_algorithms_cert is sent, read and used (§4.2.3, §9.2).** "In the absence
+/-- **T44 — signature_algorithms_cert is sent, read and used (§4.3.3, §9.2).** "In the absence
 of an application profile standard specifying otherwise, a TLS-compliant application MUST
 implement the following TLS extensions: ... Signature Algorithms Certificate ("signature_
-algorithms_cert"; Section 4.2.3) ..." "If no "signature_algorithms_cert" extension is present,
+algorithms_cert"; Section 4.3.3) ..." "If no "signature_algorithms_cert" extension is present,
 then the "signature_algorithms" extension also applies to signatures appearing in certificates."
 
 Proved: the client's ClientHello (`clientHelloBody`, T22) carries signature_algorithms_cert =
@@ -398,13 +398,13 @@ theorem T44_sig_algs_cert (acc : ClientHello) (d : ByteArray) (sa l : List Nat) 
   ⟨rfl, by decide, by decide, by simp [chExt], rfl, rfl⟩
 
 /-- **T44b — the client supports every certificate signature scheme it advertises (§9.3,
-§4.2.3).** "A client sending a ClientHello MUST support all parameters advertised in it."
+§4.3.3).** "A client sending a ClientHello MUST support all parameters advertised in it."
 Proved: every scheme in `sigAlgsCert` names (`sigSchemesOf`) a certificate signature algorithm
 that `X509.verifyWith` (the certificate signature check of `X509.validate`, which `connect`
 runs on the server's chain) verifies with the matching primitive: PKCS#1 v1.5 with
 SHA-256/384/512, ECDSA P-256 with SHA-256 and P-384 with SHA-384, RSASSA-PSS with the
 parameters' hash and salt length on an rsaEncryption key. (`verifyWith` also verifies ECDSA with
-the other hash/curve pairs, which are not advertised; §4.4.2.2 lets a server send such a
+the other hash/curve pairs, which are not advertised; §4.5.2.2 lets a server send such a
 fallback chain.) -/
 theorem T44_client_verifies (pk : RSA.PublicKey) (pt m sg : ByteArray) (h : RSA.Hash) (sl : Nat) :
     X509.verifyWith (.rsa pk) OID_RSA_SHA256 none m sg = RSA.verifyPkcs1 pk .sha256 m sg ∧
@@ -456,7 +456,7 @@ theorem negotiate_suites (ch : ClientHello) (s : List Nat) (sc : Nat)
   unfold negotiate pickGroup findShare
   simp only [pickSuite_suites ch s h]
 
-/-- **T45a — unrecognized cipher suites are ignored (§4.1.2).** "If the list contains cipher
+/-- **T45a — unrecognized cipher suites are ignored (§4.2.2).** "If the list contains cipher
 suites that the server does not recognize, support, or wish to use, the server MUST ignore those
 cipher suites and process the remaining ones as usual."
 Proved: the server's decisions (`serverChoice`, `serverChoice2`, `serverDecide`, the suite choice
@@ -485,26 +485,36 @@ theorem T45_suites (ch : ClientHello) (s : List Nat) (sc g su : Nat) (cands : Li
     rw [pickSuite_suites ch s h]
 
 theorem checkClientHello_legacy (ch : ClientHello) (v : Nat)
-    (h : v ≤ 0x0300 ↔ ch.legacyVersion ≤ 0x0300) :
+    (h : v = 0x0303 ↔ ch.legacyVersion = 0x0303) :
     checkClientHello { ch with legacyVersion := v } = checkClientHello ch := by
   unfold checkClientHello
   dsimp only
-  simp only [h]
+  by_cases hv : v = 0x0303
+  · have := h.mp hv
+    simp only [hv, this, ne_eq, not_true_eq_false, ite_false]
+  · have : ¬ ch.legacyVersion = 0x0303 := fun e => hv (h.mpr e)
+    simp only [ne_eq, hv, this, not_false_eq_true, ite_true]
 
-/-- **T45b — legacy_version is used only to refuse SSL 3.0 and below (§4.1.2, §4.2.1, D.5).**
+/-- **T45b — legacy_version is used only to refuse (RFC 9846 §4.2.2, §4.2.3, §4.3.1, E.5).**
 "If this extension is present in the ClientHello, servers MUST NOT use the
 ClientHello.legacy_version value for version negotiation and MUST use only the
 "supported_versions" extension to determine client preferences." "If this extension is present,
 clients MUST ignore the ServerHello.legacy_version value and MUST use only the
 "supported_versions" extension to determine the selected version."
-Proved: the server's decisions (`serverChoice`, `serverChoice2`, `serverDecide`) and the
-client's (`helloStep`, on every ServerHello and HelloRetryRequest) are unchanged when
-legacy_version is replaced by any other value on the same side of 0x0300 (the only use is
-Appendix D.5's refusal of 0x0300 and below, `protocol_version`); the version itself is decided by
-supported_versions (T12, T23). -/
+RFC 9846 adds: "A server which receives a legacy_version value not equal to 0x0303 MUST abort
+the handshake with a "protocol_version" alert"; "A client which receives a TLS 1.3 ServerHello
+with a legacy_version value not equal to 0x0303 MUST abort the handshake with a
+"protocol_version" alert".
+Proved: the server's decisions (`serverChoice`, `serverChoice2`, `serverDecide`) are unchanged
+when legacy_version is replaced by any other value that is 0x0303 exactly when the old one was;
+the client's (`helloStep`, on every ServerHello and HelloRetryRequest) when it is moreover on the
+same side of 0x0300 (the uses: refusing anything but 0x0303, and F.5's refusal of 0x0300 and
+below before supported_versions is looked at, both `protocol_version`; T94). The version itself
+is decided by supported_versions (T12, T23). -/
 theorem T45_legacy_version (ch : ClientHello) (sh : ServerHello) (v sc g grp : Nat)
     (cands : List (α × IdInfo)) (sid : ByteArray) (hrr : Option ServerHello)
-    (h : v ≤ 0x0300 ↔ ch.legacyVersion ≤ 0x0300) (h' : v ≤ 0x0300 ↔ sh.legacyVersion ≤ 0x0300) :
+    (h : v = 0x0303 ↔ ch.legacyVersion = 0x0303)
+    (h' : (v ≤ 0x0300 ↔ sh.legacyVersion ≤ 0x0300) ∧ (v = 0x0303 ↔ sh.legacyVersion = 0x0303)) :
     serverChoice { ch with legacyVersion := v } sc = serverChoice ch sc ∧
     serverChoice2 { ch with legacyVersion := v } g sc = serverChoice2 ch g sc ∧
     serverDecide { ch with legacyVersion := v } cands = serverDecide ch cands ∧
@@ -518,7 +528,13 @@ theorem T45_legacy_version (ch : ClientHello) (sh : ServerHello) (v sc g grp : N
     intro allowed
     unfold checkHelloCommon
     dsimp only
-    simp only [h']
+    by_cases a : v ≤ 0x0300
+    · simp [a, h'.1.mp a]
+    · have a' : ¬ sh.legacyVersion ≤ 0x0300 := fun e => a (h'.1.mpr e)
+      by_cases b : v = 0x0303
+      · simp [a, a', b, h'.2.mp b]
+      · have b' : ¬ sh.legacyVersion = 0x0303 := fun e => b (h'.2.mpr e)
+        simp [a, a', b, b']
   refine ⟨hc sc, ?_, ?_, ?_⟩
   · unfold serverChoice2
     rw [hcc, hn]
@@ -529,7 +545,7 @@ theorem T45_legacy_version (ch : ClientHello) (sh : ServerHello) (v sc g grp : N
     rw [hcommon, hcommon]
     rfl
 
-/-- **T45c — unrecognized ClientHello extensions are ignored (§4.1.2, §4.2, §4.4.2.1, §9.3).**
+/-- **T45c — unrecognized ClientHello extensions are ignored (§4.2.2, §4.3, §4.5.2.1, §9.3).**
 "Servers MUST ignore unrecognized extensions." "TLS 1.3 servers MUST NOT act upon its
 [status_request_v2's] presence or information in it when processing ClientHello messages; in
 particular, they MUST NOT send the status_request_v2 extension in the EncryptedExtensions,
@@ -542,7 +558,7 @@ them with `applyCHExts`; two entry lists that agree on every type and on the dat
 the server parses (`chParsedExts`: server_name, supported_groups, signature_algorithms, ALPN,
 supported_versions, signature_algorithms_cert, key_share) give the same ClientHello, hence the
 same `serverDecide` (and everything `Server.acceptWith` does with the ClientHello apart from
-hashing its bytes into the transcript, which §4.4.1 requires). status_request_v2 (17) is not
+hashing its bytes into the transcript, which §4.5.1 requires). status_request_v2 (17) is not
 parsed; the server's EncryptedExtensions carries at most ALPN (T25), it sends no
 CertificateRequest (T24: its flight is EncryptedExtensions, Certificate, CertificateVerify,
 Finished), and every CertificateEntry it sends has an empty extension block. -/
@@ -557,7 +573,7 @@ theorem T45_unknown_exts (acc : ClientHello) (es es' : List (Nat × ByteArray))
   have he := applyCHExts_congr acc es es' h
   exact ⟨he, by rw [he], by decide, rfl⟩
 
-/-! ## T46: what goes on the wire (§5, §5.1, Appendix D.5) -/
+/-! ## T46: what goes on the wire (§5, §5.1, Appendix E.5) -/
 
 theorem sealAll_go_nonempty (ty : UInt8) (data : ByteArray) : ∀ (fuel off : Nat) (d : Dir)
     (acc out : ByteArray) (d' : Dir), off < data.size →
@@ -616,7 +632,8 @@ KeyUpdate and every write) cuts non-empty data into chunks that are all non-empt
 2^14 bytes, one record each (`sealRun`); data of 1 to 2^14 bytes becomes exactly one record
 (`Dir.seal`): so the close_notify `close` sends (`alertBody 0` through `sendStep`) is one record
 holding one 2-byte alert, as is every other alert (`alertRecord`: plaintext `21 ‖ 0x0303 ‖ 2 ‖`
-the 2-byte body, or `Dir.seal` of the 2-byte body, T7b); and a received alert record is accepted
+the 2-byte body, or `Dir.seal` of the 2-byte body, T7b; a user_canceled is a record of its own
+followed by a close_notify record, RFC 9846 §6.1); and a received alert record is accepted
 (`closeNotify`, `peerAlert`) only when its content is exactly 2 bytes (`parseAlert`). The
 plaintext ServerHello, HelloRetryRequest and ClientHello records are whole non-empty messages. -/
 theorem T46_fragments (d : Dir) (ty : UInt8) (data out : ByteArray) (d' : Dir) (a : Nat)
@@ -626,11 +643,12 @@ theorem T46_fragments (d : Dir) (ty : UInt8) (data out : ByteArray) (d' : Dir) (
         out = concatAll rs ∧ ∀ c ∈ cs, 0 < c.size ∧ c.size ≤ 2 ^ 14) ∧
     (0 < data.size → data.size ≤ 2 ^ 14 → d.sealAll ty data = d.seal ty data) ∧
     d.sealAll 21 (alertBody a) = d.seal 21 (alertBody a) ∧ (alertBody a).size = 2 ∧
-    alertRecord none a = some (u8 21 ++ be16 0x0303 ++ be16 2 ++ alertBody a, none) ∧
+    alertRecord none a = some (if a = 90 then plainAlert a ++ plainAlert 0 else plainAlert a, none) ∧
+    plainAlert a = u8 21 ++ be16 0x0303 ++ be16 2 ++ alertBody a ∧
     ((∃ x, parseAlert c = some x) ↔ c.size = 2) := by
   have hab : (alertBody a).size = 2 := by simp [alertBody, ByteArray.size_append]
   refine ⟨fun h hp => ?_, fun h0 h1 => sealAll_single d ty data h0 h1,
-    sealAll_single d 21 _ (by omega) (by omega), hab, rfl, ?_⟩
+    sealAll_single d 21 _ (by omega) (by omega), hab, rfl, rfl, ?_⟩
   · obtain ⟨cs, rs, h1, h2, h3⟩ := sealAll_go_nonempty ty data _ _ d _ out d' hp h
     exact ⟨cs, rs, h1, h2, fun c hc => by have := h3 c hc; exact ⟨this.1, by omega⟩⟩
   · unfold parseAlert
@@ -656,7 +674,7 @@ theorem T46_app_data (d d' : Dir) (data out : ByteArray) (h : Dir.sendStep 23 da
   have := (hall i (by simpa using hi)).2
   simpa using this
 
-/-- **T46c — record types and versions sent (§5, §5.1, Appendix D.5).** "Implementations MUST NOT
+/-- **T46c — record types and versions sent (§5, §5.1, Appendix E.5).** "Implementations MUST NOT
 send record types not defined in this document unless negotiated by some extension."
 "Implementations MUST NOT send any records with a version less than 0x0300."
 Proved: the records LeanTLS builds are: protected records (`sealRecord`: type 23, version
@@ -672,17 +690,18 @@ theorem T46_record_headers (key iv : ByteArray) (seq : Nat) (ty : UInt8) (c body
     (a : Nat) :
     sealRecord key iv seq ty c = u8 23 ++ be16 0x0303 ++ be16 (c.size + 17) ++
       AEAD.sealMsg key (nonce iv seq) (header (c.size + 17)) (inner c ty 0) ∧
-    alertRecord none a = some (u8 21 ++ be16 0x0303 ++ be16 2 ++ alertBody a, none) ∧
+    alertRecord none a = some (if a = 90 then plainAlert a ++ plainAlert 0 else plainAlert a, none) ∧
+    plainAlert a = u8 21 ++ be16 0x0303 ++ be16 2 ++ alertBody a ∧
     Server.record 22 body = u8 22 ++ be16 0x0303 ++ be16 body.size ++ body ∧
     (body.size ≤ 2 ^ 14 → plainRecords 22 0x0303 body = Server.record 22 body) ∧
     chRecord true ch = plainRecords 22 0x0301 ch ∧ chRecord false ch = plainRecords 22 0x0303 ch ∧
     (ch.size ≤ 2 ^ 14 → chRecord true ch = u8 22 ++ be16 0x0301 ++ be16 ch.size ++ ch) ∧
     (ch.size ≤ 2 ^ 14 → chRecord false ch = u8 22 ++ be16 0x0303 ++ be16 ch.size ++ ch) ∧
     compatCCS = u8 20 ++ be16 0x0303 ++ be16 1 ++ u8 1 :=
-  ⟨sealRecord_eq key iv seq ty c, rfl, rfl, fun h => Model.plainRecords_one 22 0x0303 body h, rfl, rfl,
+  ⟨sealRecord_eq key iv seq ty c, rfl, rfl, rfl, fun h => Model.plainRecords_one 22 0x0303 body h, rfl, rfl,
    fun h => Model.plainRecords_one 22 0x0301 ch h, fun h => Model.plainRecords_one 22 0x0303 ch h, rfl⟩
 
-/-! ## T47: certificates sent, server_name, missing extensions (§4.4.2, §9.2) -/
+/-! ## T47: certificates sent, server_name, missing extensions (§4.5.2, §9.2) -/
 
 theorem checkClientHello_serverDecide (ch : ClientHello) (cands : List (α × IdInfo)) (a : Nat)
     (h : checkClientHello ch = some a) :
@@ -699,20 +718,20 @@ MUST contain both a "signature_algorithms" extension and a "supported_groups" ex
 containing a "supported_groups" extension, it MUST also contain a "key_share" extension, and
 vice versa." "Servers receiving a ClientHello which does not conform to these requirements MUST
 abort the handshake with a "missing_extension" alert."
-Proved: for a TLS 1.3 ClientHello with legacy_version above 0x0300, compression `[0]` and no
+Proved: for a TLS 1.3 ClientHello with legacy_version 0x0303, compression `[0]` and no
 repeated extension, each of the three violations (no signature_algorithms; neither
 pre_shared_key nor supported_groups; supported_groups without key_share or key_share without
 supported_groups) makes `serverDecide` (and `serverChoice` for any scheme) answer
 missing_extension (109). -/
 theorem T47_missing_extension (ch : ClientHello) (cands : List (α × IdInfo))
-    (h1 : 0x0300 < ch.legacyVersion) (hv : 0x0304 ∈ ch.versions) (hc : ch.compression.toList = [0])
+    (h1 : ch.legacyVersion = 0x0303) (hv : 0x0304 ∈ ch.versions) (hc : ch.compression.toList = [0])
     (hn : ch.extTypes.Nodup)
     (hviol : 13 ∉ ch.extTypes ∨ (13 ∈ ch.extTypes ∧ 41 ∉ ch.extTypes ∧ 10 ∉ ch.extTypes) ∨
       (13 ∈ ch.extTypes ∧ (41 ∈ ch.extTypes ∨ 10 ∈ ch.extTypes) ∧
         ¬ (10 ∈ ch.extTypes ↔ 51 ∈ ch.extTypes))) :
     (serverDecide ch cands).2 = .alert 109 ∧ ∀ sc, serverChoice ch sc = .alert 109 := by
   apply checkClientHello_serverDecide
-  have hl : ¬ ch.legacyVersion ≤ 0x0300 := by omega
+  have hl : ¬ ch.legacyVersion ≠ 0x0303 := by simp [h1]
   rcases hviol with h13 | ⟨h13, h41, h10⟩ | ⟨h13, h4110, hx⟩
   · simp [checkClientHello, hl, hv, hc, hn, h13]
   · simp [checkClientHello, hl, hv, hc, hn, h13, h41, h10]
@@ -729,7 +748,7 @@ theorem T47_missing_extension (ch : ClientHello) (cands : List (α × IdInfo))
       if_neg Bool.false_ne_true, h13', if_neg Bool.false_ne_true, hA, if_neg Bool.false_ne_true,
       hne, if_pos rfl]
 
-/-- **T47b — the end-entity certificate first, no certificate extensions, server_name (§4.4.2,
+/-- **T47b — the end-entity certificate first, no certificate extensions, server_name (§4.5.2,
 §9.2).** "The sender's certificate MUST come in the first CertificateEntry in the list."
 "[S]ervers ... with the exception of the end-entity certificate which MUST be first."
 "Extensions in the Certificate message from the server MUST correspond to ones from the
@@ -766,10 +785,10 @@ theorem T47_certificates_sni (roots : List X509.Cert) (chain : List ByteArray) (
           exact ⟨der, hd, hl⟩
         · cases h
 
-/-! ## T48: middlebox compatibility, SSL 2.0, the second ClientHello (Appendix D.4, D.5, §4.1.2) -/
+/-! ## T48: middlebox compatibility, SSL 2.0, the second ClientHello (Appendix E.4, E.5, §4.2.2) -/
 
-/-- **T48 — compatibility mode, SSL 2.0 hellos, and the second ClientHello (Appendix D.4, D.5,
-§4.1.2).** "Either side can send change_cipher_spec at any time during the handshake, as they
+/-- **T48 — compatibility mode, SSL 2.0 hellos, and the second ClientHello (Appendix E.4, E.5,
+§4.2.2).** "Either side can send change_cipher_spec at any time during the handshake, as they
 must be ignored by the peer, but if the client sends a non-empty session ID, the server MUST
 send the change_cipher_spec as described in this appendix." "The server sends a dummy
 change_cipher_spec record immediately after its first handshake message. This may either be

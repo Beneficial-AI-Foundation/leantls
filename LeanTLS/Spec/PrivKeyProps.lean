@@ -30,7 +30,7 @@ theorem ne_and_ne {α : Type} [DecidableEq α] (x a b : α) (h : ¬ (x ≠ a ∧
 /-- **PKCS#1 RSAPrivateKey (RFC 8017 A.1.2)**. -/
 theorem rsaKeyOfDer_iff (s : List Nat) (k : PrivKey) :
     rsaKeyOfDer s = .ok k ↔ ∃ v : RsaPriv, (rsaPrivV v).WF ∧ s = (rsaPrivV v).encode ∧
-      k = .rsa v.n v.e v.d v.p v.q ∧ k.consistent = true := by
+      k = .rsa v.n v.e v.d v.p v.q ∧ crtOk v = true ∧ k.consistent = true := by
   unfold rsaKeyOfDer
   constructor
   · intro h
@@ -40,23 +40,26 @@ theorem rsaKeyOfDer_iff (s : List Nat) (k : PrivKey) :
       obtain ⟨hwf, rfl⟩ := (parseRsaPriv_iff _ _).mp hv
       dsimp only at h
       split at h
-      · rename_i hc; cases h; exact ⟨v, hwf, rfl, rfl, hc⟩
+      · rename_i hc
+        cases h
+        simp only [Bool.and_eq_true] at hc
+        exact ⟨v, hwf, rfl, rfl, hc.1, hc.2⟩
       · cases h
-  · rintro ⟨v, hwf, rfl, rfl, hc⟩
+  · rintro ⟨v, hwf, rfl, rfl, hcrt, hc⟩
     rw [(parseRsaPriv_iff _ _).mpr ⟨hwf, rfl⟩]
-    simp only [hc, ↓reduceIte]
+    simp only [hc, hcrt, Bool.and_self, ↓reduceIte]
 
 theorem parseRsa_ok (b : ByteArray) (k : PrivKey) (h : parseRsa b = .ok k) :
     ∃ v : RsaPriv, (rsaPrivV v).WF ∧ octets b = (rsaPrivV v).encode ∧
-      k = .rsa v.n v.e v.d v.p v.q ∧ k.KeyOk := by
-  obtain ⟨v, hwf, he, rfl, hc⟩ := (rsaKeyOfDer_iff _ _).mp h
-  exact ⟨v, hwf, he, rfl, consistent_keyOk _ hc⟩
+      k = .rsa v.n v.e v.d v.p v.q ∧ crtOk v = true ∧ k.KeyOk := by
+  obtain ⟨v, hwf, he, rfl, hcrt, hc⟩ := (rsaKeyOfDer_iff _ _).mp h
+  exact ⟨v, hwf, he, rfl, hcrt, consistent_keyOk _ hc⟩
 
 /-- **SEC 1 ECPrivateKey (RFC 5915 §3)**. -/
 theorem ecKeyOfDer_ok (s : List Nat) (k : PrivKey) (h : ecKeyOfDer s = .ok k) :
     ∃ (v : EcPriv) (q : ByteArray), v.WF ∧ (ecPrivV v).WF ∧ s = (ecPrivV v).encode ∧
       v.key.length = 32 ∧ (v.curve = none ∨ v.curve = some oidP256) ∧
-      k = .ec (valB 256 v.key) q ∧ k.KeyOk ∧ (v.pub = none ∨ v.pub = some ⟨0, octets q⟩) := by
+      k = .ec (toBytes v.key) q ∧ k.KeyOk ∧ (v.pub = none ∨ v.pub = some ⟨0, octets q⟩) := by
   unfold ecKeyOfDer at h
   split at h
   · cases h
@@ -85,7 +88,7 @@ theorem ecKeyOfDer_ok (s : List Nat) (k : PrivKey) (h : ecKeyOfDer s = .ok k) :
 theorem parseSec1_ok (b : ByteArray) (k : PrivKey) (h : parseSec1 b = .ok k) :
     ∃ (v : EcPriv) (q : ByteArray), v.WF ∧ (ecPrivV v).WF ∧ octets b = (ecPrivV v).encode ∧
       v.key.length = 32 ∧ (v.curve = none ∨ v.curve = some oidP256) ∧
-      k = .ec (valB 256 v.key) q ∧ k.KeyOk ∧ (v.pub = none ∨ v.pub = some ⟨0, octets q⟩) :=
+      k = .ec (toBytes v.key) q ∧ k.KeyOk ∧ (v.pub = none ∨ v.pub = some ⟨0, octets q⟩) :=
   ecKeyOfDer_ok _ _ h
 
 /-- **PKCS#8 PrivateKeyInfo (RFC 5208 §5, RFC 5958 §2)**. -/
