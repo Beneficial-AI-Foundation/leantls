@@ -218,4 +218,127 @@ theorem affP_sim (P : JP UInt32) (q : EC.Curve.Jac) (h : PRel F P q) :
 
 end Sim
 
+/-! ## Events: the same for every scalar and every point -/
+
+section Trace
+
+/-- Points whose three coordinates have `F.n` digits. -/
+def PLen (F : Field) (P : JP UInt32) : Prop :=
+  P.1.length = F.n ∧ P.2.1.length = F.n ∧ P.2.2.length = F.n
+
+@[simp] theorem r_mul_len (F : Field) (a b : List UInt32) : (fmul F a b : Rec _).val.length = F.n :=
+  fmul_len (m := Rec) F a b
+theorem r_add_len (F : Field) (a b : List UInt32) (h : a.length = F.n) :
+    (fadd F a b : Rec _).val.length = F.n := fadd_len (m := Rec) F a b h
+@[simp] theorem r_sub_len (F : Field) (a b : List UInt32) : (fsub F a b : Rec _).val.length = a.length :=
+  fsub_len (m := Rec) F a b
+@[simp] theorem r_selRow_len (k : UInt32) (a b : List UInt32) : (selRow k a b : Rec _).val.length = a.length :=
+  selRow_len (m := Rec) k a b
+@[simp] theorem r_selP_len1 (k : UInt32) (P Q : JP UInt32) : (selP k P Q : Rec _).val.1.length = P.1.length := by
+  simp only [selP, Rec.bind_val', Rec.pure_val', r_selRow_len]
+@[simp] theorem r_selP_len2 (k : UInt32) (P Q : JP UInt32) : (selP k P Q : Rec _).val.2.1.length = P.2.1.length := by
+  simp only [selP, Rec.bind_val', Rec.pure_val', r_selRow_len]
+@[simp] theorem r_selP_len3 (k : UInt32) (P Q : JP UInt32) : (selP k P Q : Rec _).val.2.2.length = P.2.2.length := by
+  simp only [selP, Rec.bind_val', Rec.pure_val', r_selRow_len]
+theorem selP_PLen (F : Field) (k : UInt32) (P Q : JP UInt32) (h : PLen F P) : PLen F (selP k P Q : Rec _).val :=
+  ⟨by rw [r_selP_len1, h.1], by rw [r_selP_len2, h.2.1], by rw [r_selP_len3, h.2.2]⟩
+theorem evs_selP (k : UInt32) (P Q : JP UInt32) :
+    (selP k P Q : Rec _).evs = List.replicate P.1.length (.op "sel") ++
+      (List.replicate P.2.1.length (.op "sel") ++ List.replicate P.2.2.length (.op "sel")) := by
+  simp only [selP, Rec.bind_evs', Rec.bind_val', Rec.pure_evs', selRow_evs, List.append_nil]
+theorem evs_fzero (a : List UInt32) : (fzero a : Rec _).evs = isZeroEvs a.length := isZero_evs a
+theorem evs_feq (a b : List UInt32) :
+    (feq a b : Rec _).evs = List.replicate a.length (.op "xor") ++ isZeroEvs a.length := eqMask_evs a b
+
+def zP (F : Field) : JP UInt32 :=
+  (List.replicate F.n 0, List.replicate F.n 0, List.replicate F.n 0)
+
+theorem zP_len (F : Field) : PLen F (zP F) := by simp [PLen, zP]
+
+theorem infP_len (F : Field) : PLen F (infP F : JP UInt32) := by
+  simp [PLen, infP, fconst_len]
+
+theorem dblP_len (F : Field) (a : Nat) (P : JP UInt32) : PLen F (dblP F a P : Rec _).val := by
+  simp only [dblP, Rec.bind_val']
+  exact selP_PLen F _ _ _ (infP_len F)
+
+theorem addP_len (F : Field) (a : Nat) (P Q : JP UInt32) (hQ : PLen F Q) : PLen F (addP F a P Q : Rec _).val := by
+  simp only [addP, Rec.bind_val']
+  exact selP_PLen F _ _ _ hQ
+
+theorem stepP_len (F : Field) (a : Nat) (pt acc : JP UInt32) (bm : UInt32) (hpt : PLen F pt) :
+    PLen F (stepP F a pt acc bm : Rec _).val := by
+  simp only [stepP, Rec.bind_val']
+  exact selP_PLen F _ _ _ (selP_PLen F _ _ _ hpt)
+
+/-- The events of a doubling (those of the all-zero point; the same for every point). -/
+def dblEvs (F : Field) (a : Nat) : List Ev := (dblP F a (zP F) : Rec _).evs
+
+set_option maxRecDepth 100000 in
+theorem dblP_evs (F : Field) (a : Nat) (P : JP UInt32) (h : PLen F P) :
+    (dblP F a P : Rec _).evs = dblEvs F a := by
+  have hz := zP_len F
+  have hi := infP_len F
+  simp only [PLen] at h hz hi
+  simp (disch := simp only [r_mul_len, r_sub_len, fconst_len, h.1, h.2.1, h.2.2, hz.1, hz.2.1, hz.2.2])
+    only [dblEvs, dblP, Rec.bind_evs', Rec.bind_val', Rec.pure_evs', evs_fzero, evs_or, fmul_evs,
+    fadd_evs, fsub_evs, evs_selP, r_mul_len, r_sub_len, r_add_len, fconst_len, h.1, h.2.1, h.2.2,
+    hz.1, hz.2.1, hz.2.2, hi.1, hi.2.1, hi.2.2]
+
+/-- The events of an addition (the same for all points). -/
+def addEvs (F : Field) (a : Nat) : List Ev := (addP F a (zP F) (zP F) : Rec _).evs
+
+set_option maxRecDepth 100000 in
+theorem addP_evs (F : Field) (a : Nat) (P Q : JP UInt32) (hP : PLen F P) (hQ : PLen F Q) :
+    (addP F a P Q : Rec _).evs = addEvs F a := by
+  have hz := zP_len F
+  have hi := infP_len F
+  have d1 := dblP_len F a P
+  have d2 := dblP_len F a (zP F)
+  simp only [PLen] at hP hQ hz hi d1 d2
+  simp (disch := simp only [r_mul_len, r_sub_len, fconst_len, hP.1, hP.2.1, hP.2.2, hQ.1, hQ.2.1,
+      hQ.2.2, hz.1, hz.2.1, hz.2.2])
+    only [addEvs, addP, Rec.bind_evs', Rec.bind_val', Rec.pure_evs', evs_fzero, evs_feq, fmul_evs,
+    fadd_evs, fsub_evs, evs_selP, r_mul_len, r_sub_len, fconst_len, dblP_evs F a P (hP),
+    dblP_evs F a (zP F) (zP_len F), r_selP_len1, r_selP_len2, r_selP_len3,
+    hP.1, hP.2.1, hP.2.2, hQ.1, hQ.2.1, hQ.2.2, hz.1, hz.2.1, hz.2.2, hi.1, hi.2.1, hi.2.2,
+    d1.1, d1.2.1, d1.2.2, d2.1, d2.2.1, d2.2.2]
+
+/-- The events of one fixed step (the same for every bit, point and accumulator). -/
+def stepEvs (F : Field) (a : Nat) : List Ev := (stepP F a (zP F) (zP F) 0 : Rec _).evs
+
+set_option maxRecDepth 100000 in
+theorem stepP_evs (F : Field) (a : Nat) (pt acc : JP UInt32) (bm : UInt32) (hpt : PLen F pt)
+    (hacc : PLen F acc) : (stepP F a pt acc bm : Rec _).evs = stepEvs F a := by
+  have hz := zP_len F
+  have hi := infP_len F
+  simp only [stepEvs, stepP, Rec.bind_evs', Rec.bind_val', Rec.pure_evs', evs_fzero, evs_selP]
+  rw [dblP_evs F a _ (selP_PLen F _ _ _ hpt), dblP_evs F a _ (selP_PLen F _ _ _ hz),
+    addP_evs F a _ _ (dblP_len F a _) hpt, addP_evs F a _ _ (dblP_len F a _) hz]
+  have a1 := addP_len F a (dblP F a (selP (fzero acc.2.2 : Rec _).val pt acc : Rec _).val : Rec _).val pt hpt
+  have a2 := addP_len F a (dblP F a (selP (fzero (zP F).2.2 : Rec _).val (zP F) (zP F) : Rec _).val :
+    Rec _).val (zP F) hz
+  simp only [PLen] at hpt hacc hz hi a1 a2
+  simp only [r_selP_len1, r_selP_len2, r_selP_len3, hpt.1, hpt.2.1, hpt.2.2, hacc.2.2, hz.1, hz.2.1,
+    hz.2.2, a1.1, a1.2.1, a1.2.2, a2.1, a2.2.1, a2.2.2]
+
+theorem smulLoop_evs (F : Field) (a : Nat) (kd : List UInt32) (pt : JP UInt32) (hpt : PLen F pt) :
+    ∀ (l : List Nat) (acc : JP UInt32), PLen F acc →
+    (smulLoop F a kd pt l acc : Rec _).evs = (l.map fun _ => .op "bit" :: stepEvs F a).flatten
+  | [], _, _ => rfl
+  | t :: l, acc, h => by
+    simp only [smulLoop, Rec.bind_evs', Rec.bind_val', digitBit, evs_bit]
+    rw [stepP_evs F a pt acc _ hpt h, smulLoop_evs F a kd pt hpt l _ (stepP_len F a pt acc _ hpt)]
+    simp
+
+/-- **The trace of a scalar multiplication does not depend on the scalar or the point**: `nb`
+iterations, each a `bit` read and the events of one fixed step. -/
+theorem smulP_evs (F : Field) (a nb : Nat) (kd : List UInt32) (pt : JP UInt32) (hpt : PLen F pt) :
+    (smulP F a nb kd pt : Rec _).evs =
+      (List.replicate nb (.op "bit" :: stepEvs F a)).flatten := by
+  rw [smulP, smulLoop_evs F a kd pt hpt _ _ (infP_len F)]
+  simp [List.map_const']
+
+end Trace
+
 end LeanTLS.CT
