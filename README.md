@@ -7,14 +7,13 @@ terminal web browser built on it (`LeanBrowse`). The server side powers HTTPS in
 
 > ⚠ **Research code, not production TLS.** It validates certificate chains against your system's
 > root certificates, checks the hostname and the server's CertificateVerify signature. It does not
-> check revocation and nobody has audited it. Its big-number arithmetic (`Nat`, backed by GMP) is
-> **not constant-time**. The secret-key operations are hardened against the largest timing leaks
-> (fixed-iteration ECDSA nonce multiplication, blinded nonce inversion, RSA base blinding and a
-> fixed-schedule exponentiation, a table-free AES S-box; see [Security notes](#security-notes)).
-> Lean cannot state time. What is proved is weaker: in an operation-trace model
-> (`LeanTLS/Leak.lean`) these functions perform the same sequence of operations and memory reads
-> for every secret. The model does not see the cost of GMP arithmetic, which depends on operand
-> sizes and is measurably not constant.
+> check revocation and nobody has audited it. The secret-key operations of ECDH (X25519, P-256),
+> P-256 key generation and ECDSA P-256 signing run on fixed-width 32-bit digits with masks instead
+> of branches (`LeanTLS/CT`), proved equal to the reference code, with an operation list proved
+> the same for every secret (T86–T92). RSA private-key operations still use GMP-backed `Nat`
+> arithmetic (blinded, fixed schedule), which is **not constant-time**. Lean cannot state time:
+> what is proved is a statement in an operation-trace model (`LeanTLS/Leak.lean`), and the
+> compilers and the CPU are trusted (see [Security notes](#security-notes)).
 
 - [Install](#install)
 - [Use the browser: `lbrowse`](#use-the-browser-lbrowse)
@@ -189,9 +188,10 @@ the client's close_notify rule: `some none` only after close_notify.
 | SHA-384, SHA-512 | `SHA512.lean` | FIPS 180-4 |
 | ChaCha20, Poly1305, AEAD | `ChaCha20.lean`, `Poly1305.lean`, `AEAD.lean` | RFC 8439; Poly1305 runs a 26-bit-limb version proved equal to the spec (`macFast_eq`, compiled in via `@[csimp]`); `AEAD` runs AES-128-GCM for 16-byte keys, ChaCha20-Poly1305 otherwise |
 | AES-128, GCM | `AES.lean`, `GCM.lean` | FIPS 197 (S-box as the affine map of the GF(2^8) inverse; compiled as a Boolean circuit proved equal at every byte) and SP 800-38D (GHASH by Algorithm 1; compiled as a masked 64-bit-word version proved equal) |
-| Operation traces | `Leak.lean` | the model behind the constant-trace theorems (T59–T61) |
-| X25519 | `X25519.lean` | RFC 7748, Montgomery ladder over `Nat` (GMP), 255 steps for every scalar, arithmetic conditional swaps |
-| P-256 / P-384 | `EC.lean` | ECDSA verification, P-256 ECDH, fixed-iteration scalar multiplication (`smulFixed`) for secret scalars |
+| Operation traces | `Leak.lean` | the model behind the constant-trace theorems (T59–T61, T86–T92) |
+| Fixed-width secret arithmetic | `CT/Machine.lean`, `Digits.lean`, `Field.lean`, `Ladder.lean`, `Curve.lean`, `P256.lean` | code generic over an abstract 32-bit word whose only operations each record one event; Montgomery fields; masked X25519 ladder; Jacobian P-256 double/add with every exceptional case selected by masks; proved equal to the `Nat` reference code (T86–T92) |
+| X25519 | `X25519.lean` | RFC 7748; runs the masked ladder on digits (`CT/Ladder.lean`), proved equal to the `Nat` ladder (`x25519_eq_nat`) |
+| P-256 / P-384 | `EC.lean` | ECDSA verification (`Nat`, public data); the `Nat` reference for P-256 ECDH, key generation and `smulFixed`; the binaries run the digit versions in `CT/P256.lean` |
 | RSA verification | `RSA.lean` | PKCS#1 v1.5 and PSS (RFC 8017) |
 | DER / ASN.1 | `ASN1.lean` | offset-based, total, bounds proved |
 | X.509 path validation | `X509.lean` | chain to system roots; validity dates; issuers must be CAs with keyCertSign (where keyUsage is present) and respect pathLenConstraint (RFC 5280 §4.2.1.9); unknown critical extensions rejected; hostname (RFC 6125) and IP address (iPAddress entries only); leaf keyUsage must allow digitalSignature; RSASSA-PSS certificate signatures (RFC 4055); at most 8 extra certificates and `9·(8+R)` signature checks per chain; CertificateVerify |
@@ -403,11 +403,14 @@ statement over a whole read). None is missing.
 - Side-channel hardening changes nothing functionally:
   - `EC.Curve.smulFixed_eq_smul`: the fixed-iteration scalar multiplication returns exactly the
     same Jacobian point as the variable-time one for every scalar `< 2^bits`.
-  - `Sign.ecdsaSign_eq_ref`: the hardened ECDSA signer (fixed-iteration `k·G`, blinded `k⁻¹`)
-    returns exactly what the unhardened signer returned, for every key and digest.
-    `Sign.ecdsaSign_def` (`rfl`) states that the signer calls `smulFixed`, so the trace theorem
-    below is about the signer's multiplication; a signer changed to call `smul` needs this
-    statement changed (the functional theorems would not notice).
+  - `Sign.ecdsaSign_eq_ref`: the ECDSA signer returns exactly what the unhardened signer
+    returned, for every curve, key and digest. On P-256 it runs on fixed-width digits
+    (`ecdsaSignP256_eq`); `Sign.ecdsaSign_def` (now a theorem, no longer `rfl`) still states the
+    previous body, and `Sign.p256Tail_def` (`rfl`) states the digit code, so a signer changed to
+    compute on `Nat` needs that statement changed (the functional theorems would not notice).
+  - `X25519.x25519_eq_nat`, `EC.p256PublicCT_eq`, `EC.p256SharedCT_eq`, `EC.p256PubOfScalar_eq`:
+    the fixed-width X25519, P-256 key share, shared secret and public point return exactly the
+    `Nat` reference functions.
   - `Sign.pssSign_eq_ref`, `blindedPow_eq`: blinded RSA-PSS signing returns the same signature as
     unblinded signing. `RSA.powModCT_eq_pow`, `RSA.powMod_eq`: both exponentiations compute
     `b ^ e % m`.
@@ -421,13 +424,13 @@ statement over a whole read). None is missing.
     `AES.cipher_trace`, `AES.keyExpansion_trace` (lengths only).
   - `EC.Curve.smul_not_constant_trace`: the variable-time `smul` fails the model (scalars 2 and 3,
     of the same bit length, give different traces).
+  - The secret elliptic-curve code runs on fixed-width digits with an abstract word type, so every
+    operation on a secret is an event (T86–T92, see [Side channels](#security-notes)).
   - Not proved, and not true: constant time. The model does not see the cost of an operation:
-    `Nat` arithmetic is GMP-backed and its time depends on operand sizes (an independent
-    measurement found `smulFixed`'s time falling by about 0.7 µs per leading zero bit of the
-    nonce, 1954 µs with none and 1763 µs with 200); the exceptional-case branches inside
-    `EC.Curve.double`/`add` are counted as one operation each; which code counts as one operation
-    is chosen in the source and Lean does not check that every operation is reported; and the
-    Lean and C compilers give no guarantees.
+    the RSA private-key operations use GMP-backed `Nat` arithmetic, whose time depends on operand
+    sizes; the time of a single `UInt32` instruction and the compilers are not modelled. (Before
+    the digit code, an independent measurement found `smulFixed`'s time falling by about 0.7 µs
+    per leading zero bit of the nonce; see Side channels for the measurement now.)
 - Signature verification soundness (`Spec/KeysProps.lean`):
   - `ecdsaVerify_sound`, `EC.Curve.ecdsaVerify_range`: an accepted ECDSA signature has
     `1 ≤ r, s < n` and satisfies `x(u1·G + u2·Q) ≡ r (mod n)` (SEC1 §4.1.4).
@@ -606,8 +609,9 @@ work on `String`s, which the kernel does not evaluate.
   reused. The clock (`unixMs`: deadlines; `/1000` for certificate validity) is trusted.
 - **The compiled binary:** the Lean compiler, the C compiler, the Lean runtime and the GMP-backed
   `Nat` externs are trusted for all running code, not only for `native_decide` specs.
-- **Timing is not expressible in Lean.** The side-channel changes come with functional-equivalence
-  proofs only. `Nat` arithmetic is GMP-backed and variable-time.
+- **Timing is not expressible in Lean.** The side-channel theorems are about the operation-trace
+  model. The elliptic-curve secrets run on 32-bit words whose instruction timing is trusted (Lean
+  and C compilers, CPU); RSA private-key arithmetic is GMP-backed `Nat` and variable-time.
 - **`native_decide` specs** trust the Lean compiler as well as the kernel (see above).
 - **Plain http** is not authenticated, so truncation of a close-delimited http body cannot be
   detected.
@@ -658,26 +662,75 @@ locally.
   backslashes) removed, the Host value is restricted, and https → http redirects are refused; see
   [LeanBrowse](#leanbrowse-lbrowse-for-all-inputs).
 
-**Side channels.** Lean cannot state timing, so these are code changes with functional-equivalence
-proofs and operation-trace proofs (above), not constant-time proofs:
-- ECDSA nonce `k·G`: `smulFixed`, 256 iterations for every nonce (before: `log2 k + 1`, so a nonce
-  with leading zero bits finished early, the leak lattice attacks such as Minerva use). Each
-  iteration doubles and adds; while the accumulator is still ∞ the work runs on a dummy point;
-  results are selected with arithmetic, not branches.
-- ECDSA nonce inverse: computed on `k·b` for a secret `b` derived with HMAC from the private key.
-- RSA private exponentiation: runs on the blinded base `u·m` and on `u` (`u` derived with HKDF from
-  the private exponent and the per-signature salt), then unblinds with a computed inverse. Costs a
-  second private exponentiation per signature.
-- RSA private exponentiation uses `RSA.powModCT`: square, multiply and an arithmetic select for
-  every exponent bit (before: `RSA.powMod`, one branch per bit).
-- Private keys' public points and P-256 ECDH use `smulFixed` too. X25519: 255 ladder steps for
-  every scalar, arithmetic conditional swaps.
+**Side channels.** Lean cannot state time. What is proved is about an operation-trace model
+(`LeanTLS/Leak.lean`); the rest is code changes with functional-equivalence proofs.
+
+*Proved (T86–T92, `LeanTLS/Requirements/CT.lean`).* The secret-key operations of the elliptic
+curves run on fixed-width digits (`LeanTLS/CT`):
+- The code is written over an abstract word type whose only operations are the `Machine`
+  instructions (multiply-accumulate, add/subtract with carry, xor, or, masked select, non-zero
+  mask, bit mask, byte, pack). It cannot branch on a secret word, index memory with it or turn it
+  into a `Nat`. The one instance (`tickMachine`, 32-bit `UInt32`) records an event for every
+  instruction, so every operation on a secret is in the trace by construction (T91).
+- Field arithmetic: Montgomery multiplication, modular add/sub and public-exponent powers on 8
+  digits, proved to compute mod p (T86) for GF(2²⁵⁵−19), P-256's field and P-256's group order.
+- X25519: masked ladder (255 steps, swaps by masks, scalar bits read from the key bytes with
+  `Machine.bit`), proved equal to the `Nat` ladder (`x25519_eq_nat`) with the same events for
+  every key and u-coordinate (T88).
+- P-256: Jacobian double and add compute every case (∞ operands, `P = Q`, `P = −Q`) and select
+  the result with masks; proved equal to `EC.Curve.double`/`add`, which represent the SEC 1 group
+  law (T87). Scalar multiplication: always 256 steps over the scalar's digits (T92), so the time
+  no longer depends on leading zero bits. Key shares and ECDH (`EC.p256PublicCT`,
+  `EC.p256SharedCT`), the key-pair check (`Sign.ecPub`) and the ECDSA nonce multiplication use it,
+  proved equal to the `Nat` functions and with the same events for every scalar and point (T89).
+- ECDSA P-256 signing (`Sign.ecdsaSignP256`): RFC 6979 candidates become digits with
+  `Machine.pack`; `1 ≤ k < n` is a mask; `r = x mod n`, `k⁻¹ = k^(n−2)` and `s = k⁻¹(e + r·d)` are
+  digit operations mod `n`. Proved to return exactly `ecdsaSignRef`'s signature (T90).
+- Each binding from the binaries to this code is pinned by a statement a change would break
+  (`Client.keyShare_def`, `CT.p256PublicCT_def`, `Sign.ecdsaSign_P256`, `Sign.p256Tail_def`,
+  `X25519.x25519_run_eq`). Nine mutants (a `Nat` operation on a secret in X25519, P-256 ECDH and
+  ECDSA, a branch on a secret inside the digit code and in a wrapper, a skipped step, an
+  instruction without an event, a dropped exceptional case, a weakened nonce check) all fail to
+  build.
+- Measured on the build host (Linux x86-64), `d·G` for scalars with 0 to 248 leading zero bits:
+  before, `smulFixed` on `Nat`, 2051 µs with none and 1785 µs with 248 (about 1.1 µs less per
+  zero bit); now, on digits (`Sign.ecPub`, 80 interleaved rounds), 49450–49557 µs for every
+  count, no trend (0: 49520 µs, 248: 49518 µs).
+- Cost (same host, medians): X25519 0.96 → 11.7 ms; P-256 key share 2.1 → 49.5 ms and shared
+  secret 4.1 → 49.4 ms; ECDSA P-256 signature 2.3 → 50.9 ms; RSA-PSS unchanged (11.9 ms).
+  `tlsget` against a local OpenSSL server (process start, handshake, certificate check): 61 →
+  83 ms with X25519, 74 → 181 ms with a P-256 HelloRetryRequest. Bulk transfer is unchanged:
+  8 MiB in 0.35 s → 0.39 s (ChaCha20-Poly1305) and 5.5 s → 5.7 s (AES-128-GCM), the difference
+  being the handshake.
+
+*Remaining, not proved and partly not true:*
+- RSA private-key operations stay on GMP-backed `Nat` (blinded base `u·m` and `u`, `u` from HKDF
+  of the private exponent and the salt; `RSA.powModCT`: square, multiply and an arithmetic select
+  for every exponent bit). A digit version was not done: the digit code keeps its digits in a
+  `List`, and a 2048-bit exponentiation (64 digits, about 4100 Montgomery products of 8192
+  multiply-accumulates each, some 40 times the work of a P-256 multiplication) would take about
+  2 s at the measured P-256 rate, twice per blinded signature, against about 12 ms now. The
+  remaining leak is GMP's: the time of a multiplication or reduction depends on the operands'
+  limb counts, which differ only when a blinded intermediate has leading zero limbs
+  (probability about 2⁻⁶⁴ per value), and on GMP's own code paths, which are not documented as
+  constant-time.
+- Where secrets are still `Nat`: the long-term ECDSA key `d` (stored as `Nat` in `PrivKey.ec`)
+  is converted with `Nat` operations (`beN` for RFC 6979, `d mod n` and digits for `s`, digits
+  for `ecPub`); their cost depends only on `d`, the same at every signature. HMAC-DRBG output
+  (RFC 6979) is bytes; the nonce never becomes a `Nat` on P-256. Other curves keep the `Nat`
+  signer (`ecdsaSignNat`, blinded inverse); the binaries sign only with P-256 keys.
+- Branches that remain, on values that are not secret or not secret any more: the RFC 6979 loop
+  branches on the candidate mask (it shows only that a candidate was rejected, probability below
+  2⁻³²); the result's "∞" mask (`k·G = ∞` cannot happen for `1 ≤ k < n`); `r = 0`/`s = 0` on the
+  public signature.
+- Not modelled: the time of a `UInt32` instruction (the Lean and C compilers, the CPU), caches,
+  and the `List` cells that carry the digits (their shape depends only on lengths).
+- No nonce blinding (`k + r·n`): with a fixed 256-step multiplication it is not needed for
+  leading zeros, and keeping `ecdsaSign_eq_ref` would need the group law (`n·G = ∞`,
+  associativity), which is not proved here.
+- Verification (ECDSA, RSA), P-384 and P-521 stay on `Nat`: their inputs are public.
 - AES: the S-box is a Boolean circuit and `xtime` has no branch, so no memory is read at a secret
-  index; GHASH selects with masks instead of branching on the bits of `H` and the data.
-- Still variable-time: GMP-backed `Nat` arithmetic (operand sizes; the measured leading-zero
-  effect above), exceptional-point branches in `EC.Curve.double`/`add`, and whatever the compilers
-  do. The ECDSA nonce is not blinded with a multiple of the group order (`k + r·n`): keeping
-  `ecdsaSign_eq_ref` would need the group law, which is not proved here.
+  index; GHASH selects with masks (T59, unchanged).
 
 **Not checked at all:** certificate revocation (CRL/OCSP), name constraints on the
 intermediates' own names (only the leaf's dNSName/iPAddress entries are checked against every
@@ -697,6 +750,7 @@ CA's constraints), primality of RSA `p` and `q`.
 - AES-128-GCM is slow: about 1.5 MB/s (8 MiB over loopback in 5.4 s against 0.3 s with
   ChaCha20-Poly1305), because the S-box is a 113-gate circuit evaluated byte by byte and the
   state lives in `ByteArray`s. TLS_AES_256_GCM_SHA384 (a SHOULD) is not implemented.
-- Constant-time arithmetic (fixed-width limbs).
+- RSA private-key operations on fixed-width digits (they still use GMP-backed `Nat`; see Side
+  channels).
 - Proofs that valid RSA keys always sign (needs Fermat/CRT) and that the ECDSA and X25519 formulas
   are the curves' group laws.
