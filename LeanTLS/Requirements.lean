@@ -2687,11 +2687,13 @@ specification (`LeanTLS.Curve.Spec`) is written from SEC 1 independently of the 
 `e` is the leftmost `⌈log₂ n⌉` bits of the hash, `w = s⁻¹ mod n`. The code's Jacobian
 arithmetic, scalar multiplication and `toAffine` are proved to compute it (`double_rep`,
 `add_rep`, `smul_rep`, `toAffine_rep`); `p`, `n` of P-256 and P-384 and `p` of P-521 are proved
-prime by kernel-checked Pratt certificates (`Curve.Primes`). Trusted, not proved: the
-associativity of the group law (used only to identify binary scalar multiplication with repeated
-addition, `smul_eq_smulRep`; not needed for the statements here, which use the binary
-definition, SEC 1 §3.2's own) and, for P-521 only, the primality of the order `n` (taken as the
-hypothesis `Fermat EC.P521.n`; its certificate is not generated). -/
+prime by kernel-checked Pratt certificates (`Curve.Primes`). This library does not import
+Mathlib, so two facts are outside it: the associativity of the group law (used only to identify
+binary scalar multiplication with repeated addition, `smul_eq_smulRep`; not needed for the
+statements here, which use the binary definition, SEC 1 §3.2's own) and, for P-521, the
+primality of the order `n` (the hypothesis `Fermat EC.P521.n` below). Both are proved in the
+proof-only library `LeanTLSMath` (T80, T81), where `P521.verifyDer_P521'` states P-521
+verification with no hypothesis. -/
 theorem T64_ecdsa (pub : ByteArray) (h : RSA.Hash) (msg sig : ByteArray) :
     (EC.verifyDer EC.P256 pub h msg sig = true ↔
       X509.EcdsaValid CurveSpec.P256 32 pub sig (X509.hashOf h msg)) ∧

@@ -3,7 +3,7 @@ version = "0.2.0"
 # Libraries only: tools that analyse the default targets (VeriLib's probe-lean) load them into one
 # environment, and the two executables both define `main`. Build binaries with
 # `lake build tlsget lbrowse`.
-defaultTargets = ["LeanTLS", "LeanBrowse"]
+defaultTargets = ["LeanTLS", "LeanBrowse", "LeanTLSMath"]
 
 # Two libraries in one package: LeanTLS (the TLS 1.3 library) and LeanBrowse (the browser,
 # which uses only LeanTLS's public API). `lake build` checks every proof and spec in both.
@@ -15,6 +15,18 @@ globs = ["LeanTLS", "LeanTLS.+"]
 [[lean_lib]]
 name = "LeanBrowse"
 globs = ["LeanBrowse", "LeanBrowse.+"]
+
+# Proof-only library: theorems that need Mathlib (the elliptic-curve group law, Fermat's little
+# theorem, the P-521 order certificate, signing correctness). It imports LeanTLS; nothing in
+# LeanTLS, LeanBrowse or the executables imports it, so the binaries never link Mathlib.
+[[lean_lib]]
+name = "LeanTLSMath"
+globs = ["LeanTLSMath", "LeanTLSMath.+"]
+
+[[require]]
+name = "mathlib"
+git = "https://github.com/leanprover-community/mathlib4"
+rev = "v4.36.0"
 
 # HTTPS GET over LeanTLS: tlsget [--insecure] HOST [PATH] [PORT]
 [[lean_exe]]

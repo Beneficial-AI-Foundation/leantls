@@ -2,12 +2,15 @@
 
 This is our reading of RFC 8446 against the code. It was made on branch `spec/rfc8446`, carried
 into `integrate/hardening` (fix/x509, fix/keys, fix/browse, see the last section) and into
-`integrate/p2` (the io, srv, der, aes and der2 streams and T69–T75). It is not an independent
+`integrate/p2` (the io, srv, der, aes and der2 streams and T69–T75), then the spec stream
+(T76–T85). It is not an independent
 formalisation of TLS 1.3. The per-sentence table is [`rfc8446-musts.csv`](rfc8446-musts.csv) and
 the theorems are in [`LeanTLS/Requirements.lean`](../LeanTLS/Requirements.lean),
 [`LeanTLS/Requirements/Srv.lean`](../LeanTLS/Requirements/Srv.lean) (T42–T48) and
-[`LeanTLS/Requirements/Engine.lean`](../LeanTLS/Requirements/Engine.lean) (T69–T75); the index of
-T1–T75 is [`requirements-index.md`](requirements-index.md).
+[`LeanTLS/Requirements/Engine.lean`](../LeanTLS/Requirements/Engine.lean) (T69–T75),
+[`LeanTLS/Requirements/Prim.lean`](../LeanTLS/Requirements/Prim.lean) (T76–T79, T84, T85) and
+[`LeanTLSMath/Requirements.lean`](../LeanTLSMath/Requirements.lean) (T80–T83, proof-only, with
+Mathlib); the index of T1–T85 is [`requirements-index.md`](requirements-index.md).
 
 ## How the table was made
 
@@ -37,8 +40,8 @@ T1–T75 is [`requirements-index.md`](requirements-index.md).
 | total sentences | 318 |
 | N/A | 113 |
 | applicable | 205 |
-| proved | 203 |
-| implemented, not proved | 2 |
+| proved | 205 |
+| implemented, not proved | 0 |
 | not implemented | 0 |
 | rows that were violated and are fixed now (`bug_fixed = yes`) | 63 |
 | distinct code defects fixed (numbered below) | 36 |
@@ -59,6 +62,44 @@ AES-128-GCM). Still `implemented-not-proved`: row 156 (extra certificates in any
 search uses the whole pool, by reading) and row 209 (KeyUpdate before keys of the new generation:
 each step of the read loop is proved, `readStep_keys` and T75, but not one statement over a whole
 `readOp`). Memory erasure of keys (row 244) is not done; T74 proves they are never used again.
+
+Spec stream (T76–T85): rows 156 and 209 moved from `implemented-not-proved` to `proved`. Row 156:
+`chainOk` accepts whenever distinct certificates of the pool, at any positions and among any
+others, form a valid path to a trust anchor (`chainOk_complete`, with `chainOk_sound` the converse;
+`validate_complete` for the sent list), T84. Row 209: over a whole `readOp` the receiving keys and
+secret end as the start's moved forward a whole number of KeyUpdate generations (`readOp_gen`),
+`handlePost` moves them once per KeyUpdate message (`handlePost_rd`), and the data branch, the
+KeyUpdate answer and failures keep them, T85. Row 244 stays `proved` for what Lean can state (no
+operation reads the keys again); erasing the bytes from memory is not a statement Lean can make
+about its own runtime (values are immutable and freed by reference counting, not zeroed), and is
+trusted. The primitives are now proved against specifications written from their RFCs: T76
+(ChaCha20, Poly1305, the AEAD; RFC 8439), T77 (HMAC, HKDF, the key schedule, traffic keys,
+Finished; RFC 2104, 5869, 8446 §7, §4.4.4), T78 (X25519; RFC 7748 §5), T79 (P-256 ECDH;
+RFC 8446 §7.4.2), T80 (the elliptic-curve group law via Mathlib), T81 (P-521's order is prime by
+a kernel-checked ECPP certificate; `n·G = O` on all three curves), T82 (ECDSA signing verifies),
+T83 (RSA-PSS signing verifies, for keys whose `p` and `q` are prime).
+
+Mutants for the spec stream (one per specified primitive, each applied alone to the code, then
+the module with its theorems built; all killed):
+
+| mutant | change | killed by |
+|---|---|---|
+| S1 | ChaCha20 quarter round: first rotation 16 → 15 | `qr_eq` (T76) |
+| S2 | Poly1305 clamp clears the lowest bit of `r` | `mac_eq` (T76) |
+| S3 | AEAD `mac_data`: the two length fields swapped | `macData_eq` (T76) |
+| S4 | HMAC `opad` 0x5c → 0x5d | `hmac_eq` (T77) |
+| S5 | HKDF-Expand counter starts at 0 | `expand_eq` (T77) |
+| S6 | key schedule label `"c hs traffic"` misspelt | `handshakeSecrets_eq` (T77) |
+| S7 | X25519 `a24` = 121666 | `rel_step` (`x25519_eq`, T78) |
+| S8 | P-256 ECDH returns the y-coordinate | `shared_eval` (`p256Shared_eq`, T79) |
+| S9 | ECDSA `s = k⁻¹(e + r·d + 1)`, in the signer and its reference alike (so `ecdsaSign_eq_ref` still holds) | `ecdsaSign_verifies` (T82) |
+| S10 | EMSA-PSS separator 0x02 instead of 0x01 | `pssEncode_eq` (T83) |
+| S11 | path search fuel one short (a path through every pooled certificate is missed; soundness still holds) | `chainOk_complete` (T84) |
+| S12 | the read loop's data branch moves the receiving keys to the next generation | `readLoop_gen` (T85); no earlier theorem fails |
+
+Two further mutants were killed by earlier theorems before the new ones were reached: path
+search skipping the last pooled certificate (`dfs_sound`) and `keyUpdateOp` also advancing the
+receiving direction (`keyUpdateOp_sends`).
 
 Since the io stream (T28–T34, whole connections in the model of the engine): rows 11, 12, 17,
 46, 68, 96, 101, 204, 205, 207, 208, 225, 243, 245, 249, 251, 255, 295 and 300 became `proved`;
@@ -195,18 +236,19 @@ Implemented but not proved:
   and application keys only after it (T31, kills mutant M7), KeyUpdate (T32), alerts, close,
   silence after failure, end-of-data only after close_notify, handshake and read deadlines (T33),
   and that every record sent on every path is well-formed (T34). T69–T75 add that the handshake
-  readers act on the proved decisions and the server's and client's handshake shape. Not proved:
-  row 209 as one statement over a whole read (see above). Trusted: the socket and
+  readers act on the proved decisions and the server's and client's handshake shape; T85 states
+  row 209 over a whole read. Trusted: the socket and
   transport effects deliver and send the bytes given, in order; the clock; `IO.Ref` used by one
   task; `IO.getRandomBytes` returns uniformly random bytes.
 - **The parsers** (`parseServerHello`, `parseClientHello`, `parseCertificateCtx`, `X509.parse`,
   PEM/base64, `timeOf`) are not specified as a whole: every protocol theorem is about the parsed
   value. Facts proved about them: `run_ok` (exact consumption), `parseServerHello_isHRR`,
   `parseCertificateCtx_ctx`, `parseExts_unknownCritical`, `bcCA_iff`.
-- **The correctness of the cryptographic primitives** used for keys and encryption
-  (ChaCha20-Poly1305, HMAC/HKDF, X25519, P-256 ECDH) and all signing: checked by test vectors,
-  not proved. AES-128 and GCM follow FIPS 197 and SP 800-38D (T49, T50); SHA-2 and signature
-  verification are proved against FIPS 180-4, RFC 8017 and SEC 1 (T62–T64, T68). The protocol
+- **The cryptographic primitives** are now proved against specifications written from their
+  standards: AES-128 and GCM (T49, T50), SHA-2 and signature verification (T62–T64, T68),
+  ChaCha20-Poly1305 (T76), HMAC/HKDF and the key schedule (T77), X25519 (T78), P-256 ECDH (T79),
+  ECDSA and RSA-PSS signing (T82, T83). Still assumed: that RSA keys' `p` and `q` are prime (the
+  key loader checks the other relations and a test signature, not primality). The protocol
   theorems treat the primitives as given functions.
 - **KeyUpdate** is tested live against `openssl s_client` (`sc_keyupdate`: three KeyUpdates, echo intact).
 

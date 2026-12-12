@@ -1,4 +1,4 @@
-# Requirements index (T1–T75)
+# Requirements index (T1–T85)
 
 Every `T<n>` theorem of the RFC 8446 requirement files, with its file and topic. The theorems
 quote the RFC sentences in their docstrings and are about the functions the binaries call;
@@ -6,7 +6,8 @@ quote the RFC sentences in their docstrings and are about the functions the bina
 were not used by any stream.
 
 Files: `R` = `LeanTLS/Requirements.lean`, `S` = `LeanTLS/Requirements/Srv.lean`,
-`E` = `LeanTLS/Requirements/Engine.lean`.
+`E` = `LeanTLS/Requirements/Engine.lean`, `P` = `LeanTLS/Requirements/Prim.lean`,
+`M` = `LeanTLSMath/Requirements.lean` (proof-only library with Mathlib; no executable imports it).
 
 | T | file | topic | theorems |
 |---|---|---|---|
@@ -81,3 +82,13 @@ Files: `R` = `LeanTLS/Requirements.lean`, `S` = `LeanTLS/Requirements/Srv.lean`,
 | T73 | E | the client completes only after authenticating the server (§4.4, Appendix C.5, Appendix E.5) | `T73_client_connected`, `T73_encrypted_extensions` |
 | T74 | E | after a fatal alert nothing more is sent or received (§6, §6.2) | `T74_failure` |
 | T75 | E | records after the handshake; KeyUpdate (§4.6.3, §5, §5.1, §6) | `T75_after_handshake` |
+| T76 | P | ChaCha20, Poly1305 and the ChaCha20-Poly1305 AEAD are RFC 8439's (§2.3–§2.8) | `T76_chacha_poly` |
+| T77 | P | HMAC, HKDF, the key schedule, traffic keys and Finished (RFC 2104, RFC 5869, RFC 8446 §7.1–§7.3, §4.4.4) | `T77_hmac_hkdf` |
+| T78 | P | X25519 is RFC 7748 §5's | `T78_x25519` |
+| T79 | P | ECDHE with secp256r1 (RFC 8446 §7.4.2, §4.2.8.2; SEC 1 §3.2.2.1) | `T79_ecdh_p256` |
+| T80 | M | the elliptic-curve group law (SEC 1 §2.2.1), via Mathlib's Weierstrass curves | `T80_group_law` |
+| T81 | M | the P-521 order is prime (kernel-checked ECPP certificate); n·G = O on P-256, P-384, P-521 | `T81_orders` |
+| T82 | M | ECDSA signing is correct on P-256, P-384, P-521 (FIPS 186-5 §6.4.1, SEC 1 §4.1.3) | `T82_ecdsa_sign` |
+| T83 | M | RSASSA-PSS signing is correct (RFC 8017 §8.1.1, §9.1.1), for keys with prime p, q | `T83_pss_sign` |
+| T84 | P | extraneous certificates and any order (RFC 8446 §4.4.2; row 156) | `T84_any_order` |
+| T85 | P | KeyUpdate before the new keys, over a whole read (RFC 8446 §4.6.3; row 209) | `T85_read_keys` |
