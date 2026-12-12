@@ -270,14 +270,14 @@ theorem quantifies over every key, message, byte string, certificate or URL. Unl
 
 The MUST-level sentences of RFC 8446 that apply to LeanTLS are stated as theorems about the
 functions the client and server connection code calls, and (T28–T34, T69–T75) about whole
-connections run by the engine. The index of T1–T75 (file and topic of each) is
+connections run by the engine; T76–T83 prove the cryptographic primitives against their RFCs.
+The index of T1–T85 (file and topic of each) is
 [`docs/requirements-index.md`](docs/requirements-index.md). Each theorem's docstring quotes
 the RFC sentence. The per-sentence table is [`docs/rfc8446-musts.csv`](docs/rfc8446-musts.csv);
 counts and gaps are in [`docs/rfc8446-coverage.md`](docs/rfc8446-coverage.md). Of the 318
 MUST-level sentences, 113 do not apply (features LeanTLS does not have); of the 205 that apply,
-203 are proved and 2 are implemented but not proved: row 156 (tolerating extra certificates in
-any order is by reading) and row 209 (the KeyUpdate rule is proved step by step, not as one
-statement over a whole read). None is missing.
+all 205 are proved (row 156, extra certificates in any order: T84; row 209, KeyUpdate before the
+new keys over a whole read: T85). None is missing.
 
 - **Record layer:** the nonce is `iv XOR seq` (T1). Each direction has its own sequence number,
   which starts at 0, increases by one per record and refuses to wrap, so no nonce repeats (T2).
@@ -568,9 +568,13 @@ work on `String`s, which the kernel does not evaluate.
   that `recv ms` returns within about `ms` milliseconds; the clock; `IO.Ref` used by one task at a
   time. T69–T75 prove that the handshake readers act on the proved decisions and the shape of a
   successful server and client handshake. Still by reading: that lbrowse prints only through
-  `Term.emit`/`Term.emitErr`. Not done: erasing key bytes from memory after a connection ends or
-  fails (the runtime frees them when they are no longer referenced; T74 proves they are never
-  used again).
+  `Term.emit`/`Term.emitErr`.
+- **Key erasure (RFC 8446 §6, row 244).** Lean cannot state it: values are immutable and freed by
+  reference counting, and the language has no notion of a memory location being overwritten, so
+  "the key bytes are gone from memory" is not a proposition about a Lean program. What Lean can
+  state is proved: after a failure every operation refuses before touching the keys and sends
+  and receives nothing (T74), and a new connection starts from a fresh state whatever an old one
+  held (T28). Trusted: the runtime frees the key buffers when unreferenced; it does not zero them.
 - **The TLS message parsers** are not specified as a whole: every protocol theorem is about the
   parsed `ServerHello`, `ClientHello` or extension types. `parseServerHello`, `parseClientHello`,
   and `parseCertificateCtx` are trusted, apart from the facts proved about them
@@ -586,20 +590,30 @@ work on `String`s, which the kernel does not evaluate.
   still checked against the certificate's key (`identity_ofPem_matches`). That the server is
   started with an `Identity` from `Identity.ofPem` is by reading: no binary in this repository
   constructs a `Server.Identity` (the executables are `tlsget` and `lbrowse`).
-- **The cryptographic primitives are taken as given** by the protocol theorems, except the
-  verification side of signatures: SHA-256/384/512 are proved equal to FIPS 180-4 (T62),
-  RSASSA-PKCS1-v1_5 and RSASSA-PSS verification to RFC 8017 (T63), and ECDSA verification on
-  P-256, P-384 and P-521 to SEC 1 §4.1.4 with the curve arithmetic proved against the SEC 1
-  group law (T64); every certificate signature path building accepts is one of those (T68).
-  Still trusted there: the associativity of the elliptic-curve group law (a mathematical fact,
-  used only to relate binary scalar multiplication to repeated addition; the specification
-  uses SEC 1's binary definition), and the primality of the P-521 group order (stated as a
-  hypothesis; P-256's and P-384's `p` and `n` and P-521's `p` have kernel-checked Pratt
-  certificates). ChaCha20, Poly1305, HMAC/HKDF, X25519, P-256 ECDH and all signing are
-  checked by test vectors, not proved correct. Not proved: that the X25519 formulas are the
-  curve's group law, and that a valid RSA key always signs (that needs Fermat's little theorem
-  and the CRT; the load-time self-test checks one message, and primality of `p` and `q` is not
-  checked).
+- **The cryptographic primitives** are taken as given by the protocol theorems, and are proved
+  separately against specifications written from their standards (octet lists and natural
+  numbers, independent of the code): SHA-256/384/512 (FIPS 180-4, T62), AES-128 and GCM (T49,
+  T50), ChaCha20, Poly1305 and the AEAD (RFC 8439, T76), HMAC, HKDF, the key schedule, traffic
+  keys and Finished (RFC 2104, RFC 5869, RFC 8446 §7, T77), X25519 (RFC 7748 §5, T78), P-256 ECDH
+  (RFC 8446 §7.4.2, T79), RSASSA-PKCS1-v1_5 and RSASSA-PSS verification (RFC 8017, T63), ECDSA
+  verification (SEC 1 §4.1.4, T64), and every certificate signature path building accepts (T68).
+  Signing: every ECDSA signature the server makes on P-256, P-384 or P-521 verifies (T82), and
+  every RSASSA-PSS signature verifies (T83). Still assumed: that the RSA key's `p` and `q` are
+  prime (T83 has it as a hypothesis; the key loader checks `n = p·q`, `e·d ≡ 1 mod
+  lcm(p−1, q−1)` and a test signature, not primality).
+- **Mathlib, proof-only.** The elliptic-curve group law (associativity), `k·P` as repeated
+  addition, the P-521 group order's primality and the two signing theorems are in the library
+  `LeanTLSMath`, which imports Mathlib (v4.36.0, the same Lean toolchain). No executable imports
+  it, so `tlsget` and `lbrowse` contain no Mathlib code. The specification's point addition is
+  proved equal to Mathlib's Weierstrass point addition (`LeanTLSMath.ψ_add`), so the group law
+  comes from Mathlib's proof (T80). P-521's `n` is proved prime by a kernel-checked ECPP
+  certificate (24 steps, checked by `decide +kernel`; the checker's soundness is proved with
+  Mathlib's group), and `n·G = O` on all three curves by a kernel run (T81); with it P-521
+  verification holds with no hypothesis (`LeanTLSMath.P521.verifyDer_P521'`; T64 in the main
+  library, which cannot import Mathlib, still states P-521 under the hypothesis `Fermat n`). Cost: `lake exe cache get` fetches
+  Mathlib's prebuilt files, about 7.3 GB on disk (7.0 GB of it Mathlib); Mathlib is not compiled
+  locally. `LeanTLSMath`'s own 7 modules then build in about 13 s (the build host, 4 threads).
+  `lake build tlsget lbrowse` does not need Mathlib built, but `lake` fetches the package.
 - **Randomness and the clock:** "`IO.getRandomBytes` returns uniformly random bytes" is trusted
   (ephemeral keys, randoms, session ids, PSS salts). In the model the random tape is an input and
   T30 proves every fresh value is its own disjoint tape segment of the exact length, never
@@ -633,7 +647,7 @@ locally.
   from unchecked session-id echo and missing downgrade-sentinel and HelloRetryRequest checks to
   EOF without close_notify being reported as a clean end, a server that never sent a
   HelloRetryRequest, a client that sent no alerts and a server that sent plaintext alerts after
-  the ServerHello. The requirements are T1–T75 ([index](docs/requirements-index.md)).
+  the ServerHello. The requirements are T1–T85 ([index](docs/requirements-index.md)).
 - X.509 (der stream, after the independent review): non-critical nameConstraints were ignored
   (now enforced for dNSName and iPAddress in every CA, the trust anchor included, critical or
   not; a CA with another constraint form is rejected); a trust anchor that signed another
@@ -676,12 +690,12 @@ proofs and operation-trace proofs (above), not constant-time proofs:
   index; GHASH selects with masks instead of branching on the bits of `H` and the data.
 - Still variable-time: GMP-backed `Nat` arithmetic (operand sizes; the measured leading-zero
   effect above), exceptional-point branches in `EC.Curve.double`/`add`, and whatever the compilers
-  do. The ECDSA nonce is not blinded with a multiple of the group order (`k + r·n`): keeping
-  `ecdsaSign_eq_ref` would need the group law, which is not proved here.
+  do. The ECDSA nonce is not blinded with a multiple of the group order (`k + r·n`); the group
+  law needed to keep `ecdsaSign_eq_ref` is now proved (T80), but the change is not made.
 
 **Not checked at all:** certificate revocation (CRL/OCSP), name constraints on the
 intermediates' own names (only the leaf's dNSName/iPAddress entries are checked against every
-CA's constraints), primality of RSA `p` and `q`.
+CA's constraints), primality of RSA `p` and `q` (T83 assumes it).
 
 ## Not done yet
 
