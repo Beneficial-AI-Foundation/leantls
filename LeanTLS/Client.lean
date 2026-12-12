@@ -3,6 +3,7 @@ import LeanTLS.Messages
 import LeanTLS.ExtBlock
 import LeanTLS.KeySchedule
 import LeanTLS.X25519
+import LeanTLS.CT.P256
 import LeanTLS.X509
 import Std.Time
 /-!
@@ -846,10 +847,28 @@ def readServerHello (ms : Nat) (dl : Int) : Prog (ServerHello × ByteArray) := d
 
 /-- The ephemeral key share for `group` made from 32 private random bytes: the public value sent
 in key_share, and the function computing the shared secret from the peer's share. (Called only
-with X25519 or P-256: `helloStep` retries only with those.) -/
+with X25519 or P-256: `helloStep` retries only with those.) Both run on fixed-width digits:
+`X25519.x25519` and `EC.p256PublicCT` / `EC.p256SharedCT`, which equal the `Nat` definitions
+(`X25519.x25519_eq_nat`, `EC.p256PublicCT_eq`, `EC.p256SharedCT_eq`, `keyShare_p256`). -/
 def keyShare (group : Nat) (priv : ByteArray) : ByteArray × (ByteArray → Option ByteArray) :=
   if group = GROUP_X25519 then (X25519.publicKey priv, x25519Shared priv)
-  else ((EC.p256Keygen priv).2, EC.p256Shared (EC.p256Keygen priv).1)
+  else (EC.p256PublicCT priv, EC.p256SharedCT priv)
+
+/-- **The P-256 key share and shared secret are the digit code's** (`EC.p256PublicCT`,
+`EC.p256SharedCT`, `CT.p256PublicCT_def`); a change back to the `Nat` functions breaks this. -/
+theorem keyShare_def (group : Nat) (priv : ByteArray) (h : group ≠ GROUP_X25519) :
+    keyShare group priv = (EC.p256PublicCT priv, EC.p256SharedCT priv) := by
+  unfold keyShare
+  rw [if_neg h]
+
+/-- The secp256r1 key share is `p256Keygen`'s public key and `p256Shared` with its scalar. -/
+theorem keyShare_p256 (group : Nat) (priv : ByteArray) (h : group ≠ GROUP_X25519) :
+    keyShare group priv = ((EC.p256Keygen priv).2, EC.p256Shared (EC.p256Keygen priv).1) := by
+  unfold keyShare
+  rw [if_neg h, EC.p256PublicCT_eq]
+  congr 1
+  funext peer
+  exact EC.p256SharedCT_eq priv peer
 
 /-- Read the server's encrypted flight (`authStep` on every message: `flightStep` plus the
 CertificateRequest; every record opened with the stored receiving direction) until its Finished,

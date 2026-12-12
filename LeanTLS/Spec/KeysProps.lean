@@ -1,4 +1,5 @@
 import LeanTLS.Server
+import LeanTLS.CT.LadderProps
 /-!
 # Specs: private keys, signing side channels, verification soundness, the X25519 ladder
 
@@ -131,7 +132,7 @@ theorem ladderXZ_eq_ref (k u : Nat) : ladderXZ k u = ladderRef k u := by
 theorem x25519_eq_ref (k u : ByteArray) :
     x25519 k u = encodeU (fmul (ladderRef (decodeScalar k) (decodeU u)).1
       (finv (ladderRef (decodeScalar k) (decodeU u)).2)) := by
-  simp only [x25519, ladder, ladderXZ_eq_ref]
+  simp only [x25519_eq_nat, x25519Nat, ladder, ladderXZ_eq_ref]
 
 end X
 

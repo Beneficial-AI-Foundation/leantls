@@ -1,4 +1,4 @@
-# Requirements index (T1–T85)
+# Requirements index (T1–T92)
 
 Every `T<n>` theorem of the RFC 8446 requirement files, with its file and topic. The theorems
 quote the RFC sentences in their docstrings and are about the functions the binaries call;
@@ -7,7 +7,8 @@ were not used by any stream.
 
 Files: `R` = `LeanTLS/Requirements.lean`, `S` = `LeanTLS/Requirements/Srv.lean`,
 `E` = `LeanTLS/Requirements/Engine.lean`, `P` = `LeanTLS/Requirements/Prim.lean`,
-`M` = `LeanTLSMath/Requirements.lean` (proof-only library with Mathlib; no executable imports it).
+`M` = `LeanTLSMath/Requirements.lean` (proof-only library with Mathlib; no executable imports it),
+`C` = `LeanTLS/Requirements/CT.lean` (side channels: secrets on fixed-width digits; not RFC 8446 sentences).
 
 | T | file | topic | theorems |
 |---|---|---|---|
@@ -92,3 +93,10 @@ Files: `R` = `LeanTLS/Requirements.lean`, `S` = `LeanTLS/Requirements/Srv.lean`,
 | T83 | M | RSASSA-PSS signing is correct (RFC 8017 §8.1.1, §9.1.1), for keys with prime p, q | `T83_pss_sign` |
 | T84 | P | extraneous certificates and any order (RFC 8446 §4.4.2; row 156) | `T84_any_order` |
 | T85 | P | KeyUpdate before the new keys, over a whole read (RFC 8446 §4.6.3; row 209) | `T85_read_keys` |
+| T86 | C | fixed-width prime-field arithmetic (GF(2²⁵⁵−19), P-256's GF(p), integers mod P-256's n) | `T86_field` |
+| T87 | C | elliptic-curve double/add/scalar multiple with every exceptional case selected by masks, equal to `EC.Curve` and the SEC 1 law | `T87_complete` |
+| T88 | C | X25519 on digits: equal to the `Nat` ladder, events the same for every key and u | `T88_x25519` |
+| T89 | C | P-256 key shares, ECDH and key-pair checks on digits | `T89_p256` |
+| T90 | C | ECDSA P-256 signing on digits: equal to `ecdsaSignRef`, constant events of the secret arithmetic | `T90_ecdsa` |
+| T91 | C | every operation on a secret emits an event; the binaries compute the recorded run's result | `T91_ticks` |
+| T92 | C | fixed scalar length: no dependence on leading zeros; no nonce blinding | `T92_fixed_length` |

@@ -8,6 +8,7 @@ import LeanTLS.AES
 import LeanTLS.GCM
 import LeanTLS.AEAD
 import LeanTLS.X25519
+import LeanTLS.CT.LadderProps
 import LeanTLS.Record
 import LeanTLS.KeySchedule
 import LeanTLS.Messages
@@ -57,3 +58,4 @@ import LeanTLS.Requirements
 import LeanTLS.Requirements.Srv
 import LeanTLS.Requirements.Engine
 import LeanTLS.Requirements.Prim
+import LeanTLS.Requirements.CT
