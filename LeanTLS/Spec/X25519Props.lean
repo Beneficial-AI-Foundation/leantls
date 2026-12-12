@@ -2,6 +2,7 @@ import LeanTLS.Spec.X25519Spec
 import LeanTLS.X25519
 import LeanTLS.Curve.Props
 import LeanTLS.Spec.ChaChaProps
+import LeanTLS.CT.LadderProps
 /-!
 # X25519 computes RFC 7748 §5
 
@@ -14,8 +15,10 @@ the key exchange calls — returns the octets of RFC 7748's `X25519(k, u)` (`Spe
 * `ladder_eq`: the code's ladder over natural numbers modulo `p` (arithmetic `cswap`, `Bool`
   swap flag, `testBit`) is the RFC's ladder over `GF(p)`, including the final `x_2 · z_2^(p-2)`.
 
-These are stated against `LeanTLS.X25519.x25519` and `LeanTLS.X25519.ladder`; the proof uses the current
-`Nat`-based field operations (`fadd`, `fsub`, `fmul`, `powMod`).
+These are stated against `LeanTLS.X25519.x25519` (the fixed-width digit ladder of `LeanTLS.CT`,
+what the binaries run) and `LeanTLS.X25519.ladder`; the proof goes through `x25519_eq_nat` (the
+digit ladder equals the `Nat` reference `x25519Nat`) and the `Nat`-based field operations
+(`fadd`, `fsub`, `fmul`, `powMod`).
 -/
 namespace LeanTLS.Spec.X25519Props
 open LeanTLS LeanTLS.Spec.X25519
@@ -301,7 +304,8 @@ theorem ladder_mod (k u : Nat) : ladder k (u % p) = ladder k u := by
 
 /-- **RFC 7748 §5: `LeanTLS.X25519.x25519` is `X25519(k, u)`**, for every scalar and u-coordinate. -/
 theorem x25519_eq (k u : ByteArray) : toL (LeanTLS.X25519.x25519 k u) = x25519 (toL k) (toL u) := by
-  unfold LeanTLS.X25519.x25519 x25519 LeanTLS.X25519.encodeU encodeUCoordinate
+  rw [LeanTLS.X25519.x25519_eq_nat]
+  unfold LeanTLS.X25519.x25519Nat x25519 LeanTLS.X25519.encodeU encodeUCoordinate
   rw [ChaChaProps.leN_eq, decodeScalar_eq, decodeU_eq, ← ladder_mod, ← ladder_eq, ofNat_val, pP]
   rfl
 
