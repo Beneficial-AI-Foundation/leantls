@@ -12,6 +12,41 @@ namespace LeanTLS.TLS13
 open LeanTLS.Record
 
 def TLS_CHACHA20_POLY1305_SHA256 : Nat := 0x1303
+def TLS_AES_128_GCM_SHA256 : Nat := 0x1301
+
+/-- The cipher suites LeanTLS implements, in its default order of preference (RFC 8446 §9.1:
+    TLS_AES_128_GCM_SHA256 is the MUST; ChaCha20-Poly1305 is preferred because its pure-Lean
+    implementation is faster). The client offers them in this order unless configured otherwise
+    (`offeredSuites`); the server picks the first of them the client offers (`pickSuite`). -/
+def supportedSuites : List Nat := [TLS_CHACHA20_POLY1305_SHA256, TLS_AES_128_GCM_SHA256]
+
+/-- The suites a client configured with `cfg` offers: the supported ones among `cfg`, in `cfg`'s
+    order and without repeats; all supported suites when that leaves none. -/
+def offeredSuites (cfg : List Nat) : List Nat :=
+  let s := (cfg.filter (supportedSuites.contains ·)).eraseDups
+  if s.isEmpty then supportedSuites else s
+
+theorem offeredSuites_supported (cfg : List Nat) (s : Nat) (h : s ∈ offeredSuites cfg) :
+    s = 0x1303 ∨ s = 0x1301 := by
+  unfold offeredSuites at h
+  simp only at h
+  split at h
+  · simp only [supportedSuites, TLS_CHACHA20_POLY1305_SHA256, TLS_AES_128_GCM_SHA256,
+      List.mem_cons, List.not_mem_nil, or_false] at h
+    exact h
+  · rw [List.mem_eraseDups, List.mem_filter] at h
+    have h2 := h.2
+    simp only [supportedSuites, TLS_CHACHA20_POLY1305_SHA256, TLS_AES_128_GCM_SHA256,
+      List.contains_eq_mem, List.mem_cons, List.not_mem_nil, or_false, decide_eq_true_eq] at h2
+    exact h2
+
+/-- AEAD key length of a suite (RFC 8446 Appendix B.4, RFC 5116): 16 bytes for
+    TLS_AES_128_GCM_SHA256, 32 bytes for TLS_CHACHA20_POLY1305_SHA256. The record layer's AEAD
+    is AES-128-GCM exactly for 16-byte keys (`AEAD.sealMsg_gcm`). -/
+def suiteKeyLen (suite : Nat) : Nat := if suite = TLS_AES_128_GCM_SHA256 then 16 else 32
+
+def suiteName (suite : Nat) : String :=
+  if suite = TLS_AES_128_GCM_SHA256 then "AES-128-GCM" else "ChaCha20-Poly1305"
 def GROUP_X25519 : Nat := 0x001d
 def GROUP_SECP256R1 : Nat := 0x0017
 
@@ -107,6 +142,13 @@ def vec16 (b : ByteArray) : ByteArray := be16 b.size ++ b
 def sigAlgs : List Nat :=
   [0x0403, 0x0503, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601]
 
+/-- Signature schemes we accept in certificates, sent as signature_algorithms_cert (RFC 8446
+    §4.2.3): ECDSA P-256/SHA-256 and P-384/SHA-384, RSASSA-PSS with an rsaEncryption key and
+    SHA-256/384/512, RSASSA-PKCS1-v1_5 with SHA-256/384/512 (lowest priority). Every one of them
+    is verified by `X509.verifyWith`. -/
+def sigAlgsCert : List Nat :=
+  [0x0403, 0x0503, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601]
+
 def concatAll (l : List ByteArray) : ByteArray := l.foldl (· ++ ·) ByteArray.empty
 
 /-- The server_name extension for `host`, or nothing when `host` is an IP address literal
@@ -123,31 +165,35 @@ theorem serverNameExt_name (host : String) (h : IP.isIPLiteral host = false) :
     serverNameExt host = ext 0 (vec16 (u8 0 ++ vec16 (ofString host))) := by
   simp [serverNameExt, h]
 
-/-- ClientHello body offering TLS 1.3, `TLS_CHACHA20_POLY1305_SHA256`, groups X25519 and P-256,
-    with one key share `(group, public key)`; `cookie` echoes a HelloRetryRequest cookie.
+/-- ClientHello body offering TLS 1.3, the cipher suites `suites` (by default
+    TLS_CHACHA20_POLY1305_SHA256 then TLS_AES_128_GCM_SHA256), groups X25519 and P-256,
+    signature_algorithms and signature_algorithms_cert, with one key share `(group, public key)`;
+    `cookie` echoes a HelloRetryRequest cookie.
     server_name is sent only for a DNS name (`serverNameExt`). -/
 def clientHelloBody (random sessionId : ByteArray) (share : Nat × ByteArray) (host : String)
-    (cookie : Option ByteArray := none) : ByteArray :=
+    (cookie : Option ByteArray := none) (suites : List Nat := supportedSuites) : ByteArray :=
   let exts := concatAll [
     serverNameExt host,                                    -- server_name (not for IP literals)
     ext 10 (vec16 (be16 GROUP_X25519 ++ be16 GROUP_SECP256R1)), -- supported_groups
     ext 13 (vec16 (concatAll (sigAlgs.map be16))),         -- signature_algorithms
+    ext 50 (vec16 (concatAll (sigAlgsCert.map be16))),     -- signature_algorithms_cert
     ext 16 (vec16 (vec8 (ofString "http/1.1"))),           -- ALPN
     ext 43 (vec8 (be16 0x0304)),                           -- supported_versions
     ext 45 (vec8 (u8 1)),                                  -- psk_key_exchange_modes: psk_dhe_ke
     ext 51 (vec16 (be16 share.1 ++ vec16 share.2))] ++    -- key_share
     (match cookie with | some c => ext 44 c | none => ByteArray.empty)   -- cookie
-  be16 0x0303 ++ random ++ vec8 sessionId ++ vec16 (be16 TLS_CHACHA20_POLY1305_SHA256) ++
+  be16 0x0303 ++ random ++ vec8 sessionId ++ vec16 (concatAll (suites.map be16)) ++
     vec8 (u8 0) ++ vec16 exts
 
 def clientHello (random sessionId : ByteArray) (share : Nat × ByteArray) (host : String)
-    (cookie : Option ByteArray := none) : ByteArray :=
-  hsMsg 1 (clientHelloBody random sessionId share host cookie)
+    (cookie : Option ByteArray := none) (suites : List Nat := supportedSuites) : ByteArray :=
+  hsMsg 1 (clientHelloBody random sessionId share host cookie suites)
 
 /-- The ClientHello is a well-framed handshake message of type 1. -/
 theorem parseHs_clientHello (r s : ByteArray) (k : Nat × ByteArray) (host : String)
-    (c : Option ByteArray) (rest : ByteArray) (h : (clientHelloBody r s k host c).size < 16777216) :
-    parseHs (clientHello r s k host c ++ rest) = some (1, clientHelloBody r s k host c, rest) :=
+    (c : Option ByteArray) (su : List Nat) (rest : ByteArray)
+    (h : (clientHelloBody r s k host c su).size < 16777216) :
+    parseHs (clientHello r s k host c su ++ rest) = some (1, clientHelloBody r s k host c su, rest) :=
   parseHs_hsMsg 1 (by decide) _ rest h
 
 /-! ## ServerHello -/

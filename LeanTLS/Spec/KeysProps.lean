@@ -1,4 +1,5 @@
 import LeanTLS.Server
+import LeanTLS.CT.LadderProps
 /-!
 # Specs: private keys, signing side channels, verification soundness, the X25519 ladder
 
@@ -119,7 +120,8 @@ same projective `(X, Z)` as the ladder that branches on each bit with the textbo
 A ladder with a wrong swap schedule, a missing final swap, a wrong constant or the base
 coordinate in the wrong place fails this. -/
 theorem ladderXZ_eq_ref (k u : Nat) : ladderXZ k u = ladderRef k u := by
-  unfold ladderXZ ladderRef
+  rw [ladderXZ_def]
+  unfold ladderRef
   rw [show (((1, 0), (u, 1)) : (Nat × Nat) × (Nat × Nat)) = view (1, 0, u, 1, false) from rfl,
     ← fold_view]
   generalize (List.range 255).reverse.foldl _ _ = st
@@ -130,7 +132,7 @@ theorem ladderXZ_eq_ref (k u : Nat) : ladderXZ k u = ladderRef k u := by
 theorem x25519_eq_ref (k u : ByteArray) :
     x25519 k u = encodeU (fmul (ladderRef (decodeScalar k) (decodeU u)).1
       (finv (ladderRef (decodeScalar k) (decodeU u)).2)) := by
-  simp only [x25519, ladder, ladderXZ_eq_ref]
+  simp only [x25519_eq_nat, x25519Nat, ladder, ladderXZ_eq_ref]
 
 end X
 
@@ -219,7 +221,7 @@ theorem foldl_or_eq_zero (l : List Nat) (f : Nat → UInt8) (x : UInt8)
 
 /-- `ctEq` is sound: it returns `true` only for equal byte arrays. -/
 theorem ctEq_true_eq (a b : ByteArray) (h : ctEq a b = true) : a = b := by
-  simp only [ctEq, Bool.and_eq_true, beq_iff_eq] at h
+  simp only [ctEq_def, Bool.and_eq_true, beq_iff_eq] at h
   obtain ⟨hs, hf⟩ := h
   have ⟨_, hall⟩ := foldl_or_eq_zero _ _ _ hf
   apply ByteArray.ext
@@ -263,6 +265,11 @@ theorem verifyPssSalt_sound (pk : RSA.PublicKey) (h : RSA.Hash) (sLen : Nat) (ms
     simp only at hv ⊢
     split at hv
     · cases hv
+    rename_i c0
+    unfold RSA.emsaPssVerify at hv
+    simp only [beN_size] at hv
+    split at hv
+    · cases hv
     rename_i c1
     split at hv
     · cases hv
@@ -276,8 +283,8 @@ theorem verifyPssSalt_sound (pk : RSA.PublicKey) (h : RSA.Hash) (sLen : Nat) (ms
     have c5 := ctEq_true_eq _ _ hv
     simp only [Bool.or_eq_true, decide_eq_true_eq, not_or, Nat.not_le, Nat.not_lt, bne_iff_ne,
       ne_eq, Decidable.not_not, Bool.and_eq_true, not_and, List.any_eq_true, List.mem_range,
-      not_exists] at c1 c2 c3 c4
-    refine ⟨h1, h2, c1.1, c1.2, c2, c3, fun i hi => c4.1 i hi, c4.2, c5⟩
+      not_exists] at c0 c1 c2 c3 c4
+    refine ⟨h1, h2, c0, c1, c2, c3, fun i hi => c4.1 i hi, c4.2, c5⟩
 
 /-- `verifyPss` (CertificateVerify, `sLen = hLen`) is `verifyPssSalt` with the hash length. -/
 theorem verifyPss_sound (pk : RSA.PublicKey) (h : RSA.Hash) (msg sig : ByteArray)
@@ -352,7 +359,7 @@ theorem rsa_test_key_matches :
 full check. -/
 theorem ec_test_key_pub : Sign.ecPub ecD = some ecPubBytes := by native_decide
 theorem ec_test_key_matches :
-    (Sign.PrivKey.ec ecD ecPubBytes).matches (.ec X509.OID_P256 ecPubBytes) = true := by
+    (Sign.PrivKey.ec (beN 32 ecD) ecPubBytes).matches (.ec X509.OID_P256 ecPubBytes) = true := by
   native_decide
 
 /-- The RSA-PSS signature the server makes for one transcript passes LeanTLS's own verifier and

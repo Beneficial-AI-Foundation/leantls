@@ -1,3 +1,4 @@
+import LeanTLS.Leak
 /-!
 # Byte utilities
 
@@ -100,17 +101,43 @@ theorem xorWith_xorWith (a b : ByteArray) : xorWith (xorWith a b) b = a := by
       byteAt_eq _ _ h1, byteAt_eq _ _ h2] at e
     exact e
 
-/-- Equality check whose control flow does not depend on where bytes differ
-    (always scans the full length). Not a constant-time guarantee at the machine level. -/
-def ctEq (a b : ByteArray) : Bool :=
-  a.size == b.size &&
-    (List.range a.size).foldl (fun acc i => acc ||| (byteAt a i ^^^ byteAt b i)) (0 : UInt8) == 0
+/-- Equality check whose control flow does not depend on where bytes differ: for equal
+    lengths it scans every byte, OR-ing the XOR of each pair, over a `Tick` monad
+    (`LeanTLS.Leak`, one `xorOr` event per byte). -/
+def ctEqM {m : Type → Type} [Monad m] [Leak.Tick m] (a b : ByteArray) : m Bool :=
+  if a.size == b.size then do
+    let acc ← Leak.loop [.op "xorOr"] (List.range a.size)
+      (fun acc i => acc ||| (byteAt a i ^^^ byteAt b i)) (0 : UInt8)
+    pure (acc == 0)
+  else pure false
+
+/-- The tag comparison the binaries run: `ctEqM` in `Id`. -/
+def ctEq (a b : ByteArray) : Bool := Id.run (ctEqM a b)
+
+theorem ctEq_def (a b : ByteArray) : ctEq a b = (a.size == b.size &&
+    (List.range a.size).foldl (fun acc i => acc ||| (byteAt a i ^^^ byteAt b i)) (0 : UInt8) == 0) := by
+  unfold ctEq ctEqM
+  by_cases h : a.size = b.size
+  · simp only [h, beq_self_eq_true, ↓reduceIte, Bool.true_and]
+    (simp only [Leak.loop_eq_pure, pure_bind, Id.run_pure]) <;> rfl
+  · simp [h]
+
+/-- **Constant trace** (model of `LeanTLS.Leak`): the comparison's trace depends only on the two
+lengths (public: a received tag and a computed one are both 16 bytes), never on the bytes or on
+where they first differ. A comparison that stops at the first difference fails this. -/
+theorem ctEq_trace (a b : ByteArray) :
+    Leak.trace (ctEqM (m := Leak.Rec) a b) =
+      if a.size = b.size then (List.replicate a.size [Leak.Ev.op "xorOr"]).flatten else [] := by
+  unfold ctEqM
+  by_cases h : a.size = b.size
+  · simp [h, Leak.trace]
+  · simp [h, Leak.trace]
 
 private theorem foldl_keep (l : List Nat) (x : UInt8) : l.foldl (fun acc _ => acc) x = x := by
   induction l generalizing x <;> simp_all
 
 theorem ctEq_self (a : ByteArray) : ctEq a a = true := by
-  simp [ctEq, UInt8.xor_self, UInt8.or_zero, foldl_keep]
+  simp [ctEq_def, UInt8.xor_self, UInt8.or_zero, foldl_keep]
 
 private theorem foldl_or_eq_zero (l : List Nat) (f : Nat → UInt8) (x : UInt8)
     (h : l.foldl (fun acc i => acc ||| f i) x = 0) : x = 0 ∧ ∀ i ∈ l, f i = 0 := by
@@ -139,7 +166,7 @@ theorem ext_byteAt (a b : ByteArray) (hs : a.size = b.size)
     (it compares every byte, not a prefix). Same statement as the independent review's
     `ctEq_sound`, proved without `bv_decide`. -/
 theorem ctEq_sound (a b : ByteArray) (h : ctEq a b = true) : a = b := by
-  simp only [ctEq, Bool.and_eq_true, beq_iff_eq] at h
+  simp only [ctEq_def, Bool.and_eq_true, beq_iff_eq] at h
   obtain ⟨hs, hf⟩ := h
   have hall := (foldl_or_eq_zero _ _ _ hf).2
   refine ext_byteAt a b hs (fun i hi => ?_)

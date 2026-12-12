@@ -1,11 +1,14 @@
 import LeanTLS.Bytes
+import LeanTLS.Leak
+import LeanTLS.CT.Ladder
 /-!
 # X25519 (RFC 7748 §5)
 
 Field arithmetic over `Nat` (GMP-backed at runtime).
 
-The ladder always runs 255 steps (`ladderXZ_schedule`), and its conditional swap is arithmetic
-(`cswap`, no branch). `LeanTLS.Spec.KeysProps.ladderXZ_eq_ref` proves the ladder equals the
+The ladder always runs 255 steps, and its conditional swap is arithmetic (`cswap`, no branch).
+`ladderXZ_trace` (in the operation-trace model of `LeanTLS.Leak`): the ladder's trace is the
+same for every scalar and every u-coordinate. `LeanTLS.Spec.KeysProps.ladderXZ_eq_ref` proves the ladder equals the
 textbook Montgomery ladder that branches on each scalar bit, with the textbook x-only doubling
 and differential-addition formulas. Still **not constant-time**: GMP-backed `Nat` arithmetic is
 variable-time in operand size, and the compiler gives no guarantees.
@@ -81,32 +84,60 @@ def ladderFinish (st : LadderState) : Nat × Nat :=
   let (z2, _) := cswap swap z2 z3
   (x2, z2)
 
+open Leak in
 /-- Montgomery ladder (RFC 7748 §5), returning projective `(X, Z)`: 255 steps over bits
-254 … 0 of `k`, for every `k`. -/
-def ladderXZ (k u : Nat) : Nat × Nat :=
-  ladderFinish ((List.range 255).reverse.foldl (fun st t => ladderStep u st (k.testBit t))
-    (1, 0, u, 1, false))
+254 … 0 of `k`, for every `k`, written over a `Tick` monad (`LeanTLS.Leak`). Each step is one
+`ladderStep`: straight-line field operations and arithmetic swaps, no `if` and no table, so it
+is reported as one event. -/
+def ladderXZM {m : Type → Type} [Monad m] [Leak.Tick m] (k u : Nat) : m (Nat × Nat) := do
+  let st ← loop [.op "ladderStep"] (List.range 255).reverse
+    (fun st t => ladderStep u st (k.testBit t)) (1, 0, u, 1, false)
+  pure (ladderFinish st)
 
-/-- **Fixed step count.** One list of bit positions, of length 255, drives the ladder for every
-scalar and every u-coordinate; each element is one `ladderStep` (a fixed sequence of field
-operations with arithmetic swaps). -/
-theorem ladderXZ_schedule : ∃ l : List Nat, l.length = 255 ∧
-    ∀ k u, ladderXZ k u =
-      ladderFinish (l.foldl (fun st t => ladderStep u st (k.testBit t)) (1, 0, u, 1, false)) :=
-  ⟨(List.range 255).reverse, by simp, fun _ _ => rfl⟩
+/-- The ladder the binaries run: `ladderXZM` in `Id`. -/
+def ladderXZ (k u : Nat) : Nat × Nat := Id.run (ladderXZM k u)
+
+theorem ladderXZ_def (k u : Nat) : ladderXZ k u =
+    ladderFinish ((List.range 255).reverse.foldl (fun st t => ladderStep u st (k.testBit t))
+      (1, 0, u, 1, false)) := by
+  (simp only [ladderXZ, ladderXZM, Leak.loop_eq_pure, pure_bind, Id.run_pure]) <;> rfl
+
+/-- **Constant trace** (model of `LeanTLS.Leak`): the ladder reports 255 `ladderStep` events for
+every scalar and every u-coordinate. The variable-time ladder that branches on the bits (or
+skips leading zeros) does not have this property. GMP operand sizes are outside the model. -/
+theorem ladderXZ_trace (k u : Nat) :
+    Leak.trace (ladderXZM (m := Leak.Rec) k u) =
+      (List.replicate 255 [Leak.Ev.op "ladderStep"]).flatten := by
+  simp only [ladderXZM, Leak.trace, Leak.Rec.bind_evs, Leak.loop_evs, Leak.Rec.pure_evs,
+    List.append_nil, List.length_reverse, List.length_range]
+
+theorem ladderXZ_trace_eq (k u k' u' : Nat) :
+    Leak.trace (ladderXZM (m := Leak.Rec) k u) = Leak.trace (ladderXZM (m := Leak.Rec) k' u') := by
+  rw [ladderXZ_trace, ladderXZ_trace]
 
 def ladder (k u : Nat) : Nat :=
   let r := ladderXZ k u
   fmul r.1 (finv r.2)
 
-/-- `X25519(k, u)`: 32-byte scalar, 32-byte u-coordinate → 32-byte shared value. -/
-def x25519 (k u : ByteArray) : ByteArray := encodeU (ladder (decodeScalar k) (decodeU u))
+/-- `X25519(k, u)` on natural numbers: the reference, RFC 7748 §5 over `Nat` (GMP-backed). The
+binaries do not run it; `x25519` equals it for all inputs (`x25519_eq_nat` in
+`LeanTLS.CT.LadderProps`). -/
+def x25519Nat (k u : ByteArray) : ByteArray := encodeU (ladder (decodeScalar k) (decodeU u))
+
+/-- `X25519(k, u)`: 32-byte scalar, 32-byte u-coordinate → 32-byte shared value. What the
+binaries run: the fixed-width ladder of `LeanTLS.CT.Ladder` (32-bit digits, Montgomery form;
+the scalar bytes enter as words, the result leaves as bytes, with no `Nat` operation on either).
+The u-coordinate is public (the peer's share or the base point) and is decoded with `Nat`. -/
+def x25519 (k u : ByteArray) : ByteArray :=
+  CT.wordsBytes (Id.run (CT.x25519M (CT.bytesW k 32) (CT.digitsOf 8 (decodeU u))))
 
 def basepoint : ByteArray := leN 32 9
 
 def publicKey (sk : ByteArray) : ByteArray := x25519 sk basepoint
 
-@[simp] theorem x25519_size (k u : ByteArray) : (x25519 k u).size = 32 := leN_size _ _
+@[simp] theorem x25519_size (k u : ByteArray) : (x25519 k u).size = 32 := by
+  simp only [x25519, CT.wordsBytes_size]
+  exact CT.x25519M_len (m := Id) _ _
 
 /-- The ladder's output is always a reduced field element. This holds for any function ending
 in `fmul`, so it says nothing about correctness; see `Spec.KeysProps.ladderXZ_eq_ref` and the
