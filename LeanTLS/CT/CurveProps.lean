@@ -339,6 +339,40 @@ theorem smulP_evs (F : Field) (a nb : Nat) (kd : List UInt32) (pt : JP UInt32) (
   rw [smulP, smulLoop_evs F a kd pt hpt _ _ (infP_len F)]
   simp [List.map_const']
 
+theorem smulLoop_len (F : Field) (a : Nat) (kd : List UInt32) (pt : JP UInt32) (hpt : PLen F pt) :
+    ∀ (l : List Nat) (acc : JP UInt32), PLen F acc → PLen F (smulLoop F a kd pt l acc : Rec _).val
+  | [], _, h => h
+  | t :: l, acc, _ => by
+    simp only [smulLoop, Rec.bind_val']
+    exact smulLoop_len F a kd pt hpt l _ (stepP_len F a pt acc _ hpt)
+
+theorem smulP_len (F : Field) (a nb : Nat) (kd : List UInt32) (pt : JP UInt32) (hpt : PLen F pt) :
+    PLen F (smulP F a nb kd pt : Rec _).val :=
+  smulLoop_len F a kd pt hpt _ _ (infP_len F)
+
+theorem powBits_len (F : Field) (a : List UInt32) : ∀ (bs : List Bool) (r : List UInt32),
+    r.length = F.n → (powBits F a bs r : Rec _).val.length = F.n
+  | [], _, h => h
+  | b :: bs, r, _ => by
+    cases b
+    · simp only [powBits, Rec.bind_val', Bool.false_eq_true, ↓reduceIte, Rec.pure_val']
+      exact powBits_len F a bs _ (r_mul_len F r r)
+    · simp only [powBits, Rec.bind_val', ↓reduceIte]
+      exact powBits_len F a bs _ (r_mul_len F _ a)
+
+theorem fpow_len (F : Field) (a : List UInt32) (e : Nat) : (fpow F a e : Rec _).val.length = F.n :=
+  powBits_len F a _ _ (fconst_len F 1)
+
+/-- The events of `affP` (the same for every point). -/
+def affEvs (F : Field) : List Ev := (affP F (zP F) : Rec _).evs
+
+set_option maxRecDepth 100000 in
+theorem affP_evs (F : Field) (P : JP UInt32) (h : PLen F P) : (affP F P : Rec _).evs = affEvs F := by
+  have hz := zP_len F
+  simp only [PLen] at h hz
+  simp only [affEvs, affP, toPlain, Rec.bind_evs', Rec.bind_val', Rec.pure_evs', evs_fzero, fpow_evs,
+    fmul_evs, r_mul_len, fpow_len, h.1, h.2.1, h.2.2, hz.1, hz.2.1, hz.2.2]
+
 end Trace
 
 end LeanTLS.CT
