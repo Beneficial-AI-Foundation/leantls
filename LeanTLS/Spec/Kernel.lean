@@ -1,6 +1,7 @@
 import LeanTLS.HKDF
 import LeanTLS.AEAD
 import LeanTLS.X25519
+import LeanTLS.CT.LadderProps
 import LeanTLS.SHA512
 /-!
 # Specs checked by the Lean kernel
@@ -93,6 +94,7 @@ theorem x25519_rfc7748_1 :
     X25519.x25519 (ofHex "a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4")
       (ofHex "e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c") =
     ofHex "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552" := by
+  simp only [X25519.publicKey, X25519.x25519_eq_nat]
   decide +kernel
 
 def aliceSk := ofHex "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a"
@@ -102,18 +104,21 @@ def bobSk   := ofHex "5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff
 theorem x25519_alice_pk :
     X25519.publicKey aliceSk =
     ofHex "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a" := by
+  simp only [X25519.publicKey, X25519.x25519_eq_nat]
   decide +kernel
 
 /-- RFC 7748 §6.1: Bob's public key. -/
 theorem x25519_bob_pk :
     X25519.publicKey bobSk =
     ofHex "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f" := by
+  simp only [X25519.publicKey, X25519.x25519_eq_nat]
   decide +kernel
 
 /-- RFC 7748 §6.1: both parties derive the same shared secret. -/
 theorem x25519_dh_agree :
     X25519.x25519 aliceSk (X25519.publicKey bobSk) =
     X25519.x25519 bobSk (X25519.publicKey aliceSk) := by
+  simp only [X25519.publicKey, X25519.x25519_eq_nat]
   decide +kernel
 
 end LeanTLS.Spec

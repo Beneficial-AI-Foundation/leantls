@@ -1,6 +1,7 @@
 import LeanTLS.KeySchedule
 import LeanTLS.Messages
 import LeanTLS.X25519
+import LeanTLS.CT.LadderProps
 /-!
 # Specs: RFC 8448 §3 "Simple 1-RTT Handshake" trace
 
@@ -153,10 +154,12 @@ def body (m : ByteArray) : ByteArray := m.extract 4 m.size
 
 theorem x25519_rfc8448_pubkeys :
     X25519.publicKey clientSk = clientPk ∧ X25519.publicKey serverSk = serverPk := by
+  simp only [X25519.publicKey, X25519.x25519_eq_nat]
   decide +kernel
 
 theorem x25519_rfc8448_shared :
     X25519.x25519 clientSk serverPk = sharedSecret := by
+  simp only [X25519.publicKey, X25519.x25519_eq_nat]
   decide +kernel
 
 /-! ## key schedule -/

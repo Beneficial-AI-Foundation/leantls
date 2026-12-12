@@ -491,4 +491,41 @@ theorem fpow_evs (F : Field) (a : List UInt32) (e : Nat) :
   unfold fpow
   exact powBits_evs F a _ _ (by simp [fconst, Field.mont, digitsOf_len])
 
+/-! ## Lengths and events of the field operations -/
+
+theorem fconst_len (F : Field) (x : Nat) : (fconst F x : List UInt32).length = F.n := by
+  simp [fconst, litRow, Field.mont, digitsOf_len]
+
+theorem litpd_len (F : Field) : (litRow F.pd : List UInt32).length = F.n := by
+  simp [litRow, Field.pd, digitsOf_len]
+
+theorem fadd_len {m : Type → Type} [Monad m] [Tick m] [Run m] (F : Field) (a b : List UInt32)
+    (h : a.length = F.n) : (Run.run (fadd F a b : m _)).length = F.n := by
+  simp only [fadd, modAdd, Run.run_bind, Run.run_pure, List.length_take, condSub_len,
+    List.length_append, addRow_len, litpd_len, h, List.length_singleton]
+  omega
+
+theorem fsub_len {m : Type → Type} [Monad m] [Tick m] [Run m] (F : Field) (a b : List UInt32) :
+    (Run.run (fsub F a b : m _)).length = a.length := by
+  simp only [fsub, modSub, Run.run_bind, Run.run_pure, addRow_len, subRow_len]
+
+theorem fadd_evs (F : Field) (a b : List UInt32) : (fadd F a b : Rec _).evs = modAddEvs a.length :=
+  modAdd_evs _ _ _
+
+theorem fsub_evs (F : Field) (a b : List UInt32) :
+    (fsub F a b : Rec _).evs = List.replicate a.length (.op "sbb") ++ [.op "sbb"] ++
+      List.replicate F.n (.op "sel") ++ List.replicate a.length (.op "adc") := by
+  simp only [fsub, modSub, Rec.bind_evs, subRow_evs, negMask_evs, selRow_evs, addRow_evs,
+    Rec.pure_evs, List.append_nil, List.append_assoc, litpd_len]
+  have := subRow_len (m := Rec) a (b := b) 0
+  simp only [run_rec] at this
+  simp [this]
+
+theorem unpackLE_evs : ∀ (A : List UInt32),
+    (unpackLE A : Rec _).evs = List.replicate (4 * A.length) (.op "byte")
+  | [] => rfl
+  | x :: xs => by
+    rw [List.length_cons, show 4 * (xs.length + 1) = 4 * xs.length + 1 + 1 + 1 + 1 by omega]
+    simp [unpackLE, unpackLE_evs xs, List.replicate_succ]
+
 end LeanTLS.CT

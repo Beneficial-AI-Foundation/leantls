@@ -334,4 +334,14 @@ theorem packW_toNat (b0 b1 b2 b3 : UInt32) (h0 : b0.toNat < 256) (h1 : b1.toNat 
   repeat rw [Nat.mod_eq_of_lt (by omega)]
   omega
 
+/-! Propositional copies of the `Rec` laws (proved by cases, not by `rfl`): `simp` rewrites
+with them by proof, so the kernel never has to re-check a large unfolding definitionally. -/
+
+theorem Rec.bind_evs' {α β : Type} (x : Rec α) (f : α → Rec β) :
+    (x >>= f).evs = x.evs ++ (f x.val).evs := by cases x; exact rfl
+theorem Rec.bind_val' {α β : Type} (x : Rec α) (f : α → Rec β) :
+    (x >>= f).val = (f x.val).val := by cases x; exact rfl
+theorem Rec.pure_evs' {α : Type} (a : α) : (pure a : Rec α).evs = [] := by simp
+theorem Rec.pure_val' {α : Type} (a : α) : (pure a : Rec α).val = a := by simp
+
 end LeanTLS.CT
