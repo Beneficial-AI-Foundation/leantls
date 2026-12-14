@@ -3,7 +3,9 @@
 CODE imports only CODE; SPECS imports CODE and SPECS; PROOFS imports anything.
 Also checks that no CODE module (what the executables are built from) imports Mathlib or
 LeanTLSMath or uses unsafe code, @[extern] or @[implemented_by] (LeanTLS has no foreign code),
-and that every .lean file under SRC/LEAN is in one of the three layers.
+and that every .lean file under SRC/LEAN is in one of the three layers. The VeriApps Challenge
+(SRC/LEAN/SPEC/Challenge.lean and SRC/LEAN/SPEC/Challenge/: the claims Lean's Comparator checks,
+written `:= sorry`, part of no library) is left out.
 
     python3 SRC/TOOLS/check_layers.py
 """
@@ -19,6 +21,10 @@ BACKDOOR = re.compile(r"@\[\s*extern|implemented_by|\bunsafe\b|unsafeCast|unsafe
 IMPORT = re.compile(r"^\s*(?:public\s+)?import\s+((?:[^\s«]|«[^»]*»)+)", re.M)
 
 
+def challenge(rel: Path) -> bool:
+    return rel.parts[0] == "SPEC" and (rel.parts[1:] == ("Challenge.lean",) or rel.parts[1:2] == ("Challenge",))
+
+
 def modname(rel: Path) -> str:
     return ".".join(rel.with_suffix("").parts)
 
@@ -27,6 +33,8 @@ def main() -> int:
     where, errors = {}, []
     for f in sorted(LEAN.rglob("*.lean")):
         rel = f.relative_to(LEAN)
+        if challenge(rel):
+            continue
         if rel.parts[0] not in LAYERS:
             errors.append(f"{rel}: not under CODE, SPECS or PROOFS")
             continue

@@ -1,4 +1,4 @@
-import LeanTLSSpec.SPECS_FOR_HUMANS.«Privacy & Security».ServerKeys
+import LeanTLSSpec.SPECS_FOR_HUMANS.PrivacyAndSecurity.ServerKeys
 import LeanTLSProofs.Secondary.Rfc9846
 import LeanTLSProofs.Secondary.ServerSide
 import LeanTLSProofs.Secondary.Engine

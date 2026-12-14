@@ -6,14 +6,14 @@ import LeanTLSSpec.SECONDARY_SPECS.ConstantTime
 import LeanTLSSpec.SECONDARY_SPECS.Rfc9846Changes
 import LeanTLSSpec.SECONDARY_SPECS.Mathematics
 import LeanTLSSpec.SECONDARY_SPECS.Browser
-import LeanTLSSpec.SPECS_FOR_HUMANS.«Privacy & Security».Encryption
-import LeanTLSSpec.SPECS_FOR_HUMANS.«Privacy & Security».ServerAuthentication
-import LeanTLSSpec.SPECS_FOR_HUMANS.«Privacy & Security».Certificates
-import LeanTLSSpec.SPECS_FOR_HUMANS.«Privacy & Security».KeyExchange
-import LeanTLSSpec.SPECS_FOR_HUMANS.«Privacy & Security».ConstantTime
-import LeanTLSSpec.SPECS_FOR_HUMANS.«Privacy & Security».KeyLimits
-import LeanTLSSpec.SPECS_FOR_HUMANS.«Privacy & Security».ServerKeys
-import LeanTLSSpec.SPECS_FOR_HUMANS.«Privacy & Security».Browser
+import LeanTLSSpec.SPECS_FOR_HUMANS.PrivacyAndSecurity.Encryption
+import LeanTLSSpec.SPECS_FOR_HUMANS.PrivacyAndSecurity.ServerAuthentication
+import LeanTLSSpec.SPECS_FOR_HUMANS.PrivacyAndSecurity.Certificates
+import LeanTLSSpec.SPECS_FOR_HUMANS.PrivacyAndSecurity.KeyExchange
+import LeanTLSSpec.SPECS_FOR_HUMANS.PrivacyAndSecurity.ConstantTime
+import LeanTLSSpec.SPECS_FOR_HUMANS.PrivacyAndSecurity.KeyLimits
+import LeanTLSSpec.SPECS_FOR_HUMANS.PrivacyAndSecurity.ServerKeys
+import LeanTLSSpec.SPECS_FOR_HUMANS.PrivacyAndSecurity.Browser
 import LeanTLSSpec.SPECS_FOR_HUMANS.Stability.ErrorHandling
 import LeanTLSSpec.SPECS_FOR_HUMANS.Stability.Limits
 import LeanTLSSpec.SPECS_FOR_HUMANS.Stability.Engine

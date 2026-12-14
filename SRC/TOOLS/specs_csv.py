@@ -7,7 +7,8 @@
 Columns: Folder, Topic, Description, Lean name. A category row fills only column 1, a topic
 row only column 2, a spec row only columns 3 and 4; the first line is the header.
 
-Each category is a folder of SPECS_FOR_HUMANS and each topic a .lean file in it. A spec is a
+Each category is a folder of SPECS_FOR_HUMANS (shown under the name in LABELS, if it has one) and
+each topic a .lean file in it. A spec is a
 docstring that opens with `/--PRIMARY SPEC` on a line of its own, followed directly by
 `def <name> : Prop`. The Lean name is the definition's name as written after `def`; the proof
 has the same name in the proof namespace (LeanTLSSpec.<name> is proved by LeanTLSProofs.<name>),
@@ -24,7 +25,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SPECS = ROOT / "SRC" / "LEAN" / "SPECS"
-REQUIRED = ["Privacy & Security", "Stability", "Correctness"]
+REQUIRED = ["PrivacyAndSecurity", "Stability", "Correctness"]   # folder names
+# The category shown in specs.csv for a folder whose name is not the category itself. Lean source
+# paths must be plain (letters, digits, `_`, `.`, `'`, `+`, `-`): VeriLib's Lean Comparator
+# refuses a folder named `Privacy & Security`.
+LABELS = {"PrivacyAndSecurity": "Privacy & Security"}
 HEADER = ["Folder", "Topic", "Description", "Lean name"]
 
 DOC_RE = re.compile(r"/--PRIMARY SPEC[ \t]*\n(?P<body>.*?)-/\s*\n(?P<after>[^\n]*)", re.S)
@@ -93,7 +98,7 @@ def rows():
             topics.sort(key=lambda t: (rank.get(t.stem, len(wanted)), t.stem))
         if not topics:
             raise SpecError(f"category {cat!r} has no topic files")
-        out.append([cat, "", "", ""])
+        out.append([LABELS.get(cat, cat), "", "", ""])
         for t in topics:
             specs = specs_of(t)
             if not specs:

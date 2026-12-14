@@ -1,4 +1,4 @@
-import LeanTLSSpec.SPECS_FOR_HUMANS.«Privacy & Security».KeyLimits
+import LeanTLSSpec.SPECS_FOR_HUMANS.PrivacyAndSecurity.KeyLimits
 import LeanTLSProofs.Secondary.Rfc9846
 import LeanTLSProofs.Secondary.ServerSide
 import LeanTLSProofs.Secondary.Engine

@@ -15,7 +15,7 @@
   - Primary specs (shown on veriapps.org): namespace `LeanTLSSpec`, in
     `SRC/LEAN/SPECS/LeanTLSSpec/SPECS_FOR_HUMANS/<Category>/<Topic>.lean`; proofs in namespace
     `LeanTLSProofs`, in `SRC/LEAN/PROOFS/LeanTLSProofs/<Category>/<Topic>.lean`. Categories:
-    `Privacy & Security`, `Stability`, `Correctness` (in that order); the topic order is the
+    `Privacy & Security` (folder `PrivacyAndSecurity`), `Stability`, `Correctness` (in that order); the topic order is the
     category's `ORDER` file. A primary spec is the conjunction of the secondary specs it rests on.
   - Secondary specs: `SRC/LEAN/SPECS/LeanTLSSpec/SECONDARY_SPECS/`, namespace
     `LeanTLS.Requirements.Spec` (or `LeanTLSMath.Requirements.Spec`, `LeanBrowse.BrowserSpec`).
