@@ -1,0 +1,101 @@
+# How LeanTLS is built for a release. VeriLib reads this file from the tagged commit, builds
+# the app on its own machines, offline and twice per platform (outputs must match), and signs
+# the result. It says WHAT is needed, never where to get it: no URLs.
+#
+# The release holds the two programs built on the LeanTLS library: `tlsget` (an HTTPS fetcher)
+# and `lbrowse` (a terminal web browser). Both read the trusted root certificates from the system
+# (or $SSL_CERT_FILE), so they target Linux and macOS; there is no Windows build.
+#
+# The programs are built from SRC/LEAN/CODE alone and need no Lake dependency. The proofs do:
+# LeanTLSMath (the P-521 primality certificate and the ECDSA/RSA-PSS signing proofs) uses
+# Mathlib, so every build also compiles, from the pinned sources below, the Mathlib modules those
+# proofs import. The [[source]] entries are the Lake packages of lake-manifest.json at their exact
+# revs (SRC/packaging/deps.txt has the same list for the build scripts); none is pinned by
+# VeriLib yet.
+
+[app]
+slug = "leantls"
+version = "0.3.0"
+lean_toolchain = "leanprover/lean4:v4.36.0"   # must equal lean-toolchain
+platform = "linux/amd64"
+output = "LeanTLS-linux-x86_64.tar.gz"
+reproducible = true
+
+[build]
+system_packages = ["binutils", "python3"]      # Debian 12 package names: strip, the checks
+steps = [
+  "sh SRC/packaging/linux/build-release.sh /opt/lean /deps /out/LeanTLS-linux-x86_64.tar.gz",
+]
+
+# The Lean code the certificate is about. The Lake project is the repository root; its
+# libraries take their files from SRC/LEAN/CODE, SRC/LEAN/SPECS and SRC/LEAN/PROOFS (srcDir).
+[lean]
+src_dir = "."
+modules = ["LeanTLS", "LeanBrowse", "LeanTLSSpec", "LeanTLSProofs", "LeanTLSMath"]
+exe_root = "LBrowse"                           # also TlsGet (lean_exe tlsget)
+
+[[source]]                                     # needs pinning: GitHub archive of leanprover-community/mathlib4
+name = "mathlib"
+version = "fc4f59e577feb1a4956671bc04ac18aaaf8cd842"
+file = "mathlib4-fc4f59e577feb1a4956671bc04ac18aaaf8cd842.tar.gz"
+sha256 = "0fe05bcc667f0b0dbcd7e7e10f4614a474eb6715bac250182d0281bb7c9c876f"
+
+[[source]]                                     # needs pinning: GitHub archive of leanprover-community/plausible
+name = "plausible"
+version = "054b228ce0ac61d767c6e71ba73a24728f191b72"
+file = "plausible-054b228ce0ac61d767c6e71ba73a24728f191b72.tar.gz"
+sha256 = "b4603df64709d628172b32bfa3fe96524eeb3a62ab4042d58ffb258693c4d816"
+
+[[source]]                                     # needs pinning: GitHub archive of leanprover-community/LeanSearchClient
+name = "LeanSearchClient"
+version = "4fb58e749ef3fc0395fe274f6cab70c2ea85f1c9"
+file = "LeanSearchClient-4fb58e749ef3fc0395fe274f6cab70c2ea85f1c9.tar.gz"
+sha256 = "a0ab7e0b3ec259e0f218a7433097fb0a1c64729792155645eb4f7ee659d005ac"
+
+[[source]]                                     # needs pinning: GitHub archive of leanprover-community/import-graph
+name = "importGraph"
+version = "8370c640afcd1cc3fb1cb9bf1560cc66eafee5e0"
+file = "import-graph-8370c640afcd1cc3fb1cb9bf1560cc66eafee5e0.tar.gz"
+sha256 = "87d8eeb924c53b2bc4d35e9e706fd15608fad4da880efda9bf2267f08e8ce88b"
+
+[[source]]                                     # needs pinning: GitHub archive of leanprover-community/ProofWidgets4
+name = "proofwidgets"
+version = "2f0f3520daeac2d9310ff25b7a877a0e5cdaa203"
+file = "ProofWidgets4-2f0f3520daeac2d9310ff25b7a877a0e5cdaa203.tar.gz"
+sha256 = "eb4dd3d135c6f87d4525e730ec4a3c52683cbc06dbceb3166ae6be9cd963fdec"
+
+[[source]]                                     # needs pinning: GitHub archive of leanprover-community/aesop
+name = "aesop"
+version = "66ff77cf0c4c898799e4b94d14db55f7a02d0c5a"
+file = "aesop-66ff77cf0c4c898799e4b94d14db55f7a02d0c5a.tar.gz"
+sha256 = "124d88dd049f354e09ccee1e99cf7488f42e986f1c00a40ca39e46647d26c3dd"
+
+[[source]]                                     # needs pinning: GitHub archive of leanprover-community/quote4
+name = "Qq"
+version = "ff055a2fcc835935e0ae607339b455a5f5896b4b"
+file = "quote4-ff055a2fcc835935e0ae607339b455a5f5896b4b.tar.gz"
+sha256 = "2ff3d91e60a43bdd111f0274a1446c6e501d0a4c04d1b4636be91d1ed2cfa35f"
+
+[[source]]                                     # needs pinning: GitHub archive of leanprover-community/batteries
+name = "batteries"
+version = "b4b25a3886a16daacaf6615c2eea7170a6e8f458"
+file = "batteries-b4b25a3886a16daacaf6615c2eea7170a6e8f458.tar.gz"
+sha256 = "dfb91e30d8a0f7665d3b7c1ca7ffcae70e973d35a6a6cea09a913589a64fd016"
+
+[[source]]                                     # needs pinning: GitHub archive of leanprover/lean4-cli
+name = "Cli"
+version = "50810f72af7618bee62fe9800dc26e806c188703"
+file = "lean4-cli-50810f72af7618bee62fe9800dc26e806c188703.tar.gz"
+sha256 = "b6f215885669e6dc829decb0282d9a67163a9da6c14503136fc6ec4493d412b2"
+
+[platform.macos-arm64]
+platform = "darwin/arm64"
+os = "macOS 15 on Apple silicon"
+minimum_macos = "14.0"
+lean_toolchain = "leanprover/lean4:v4.36.0"
+tools = ["/usr/bin/python3", "/usr/bin/strip", "/usr/bin/codesign", "/usr/bin/otool", "/usr/bin/shasum", "/usr/bin/tar"]
+sources = ["mathlib", "plausible", "LeanSearchClient", "importGraph", "proofwidgets", "aesop", "Qq", "batteries", "Cli"]
+output = "LeanTLS-macos-arm64.zip"
+reproducible = true
+signing = "ad hoc (codesign --sign -); VeriLib signs the release"
+steps = ["bash SRC/packaging/macos/release.sh /deps /out"]
