@@ -24,6 +24,7 @@ separate test suite.
 - [Assumptions (trusted, not proved)](#assumptions-trusted-not-proved)
 - [Known problems](#known-problems)
 - [Next steps](#next-steps)
+- [Repository layout and specs](#repository-layout-and-specs)
 - [More documentation](#more-documentation)
 
 ## Install
@@ -44,9 +45,9 @@ mkdir -p ~/.local/bin && cp .lake/build/bin/lbrowse .lake/build/bin/tlsget ~/.lo
 ```
 
 The first `lake build` fails if any proof or spec fails. So a successful build means every
-theorem in [docs/proofs.md](docs/proofs.md#whats-proved) was checked on your machine. To check
+theorem in [SRC/DOC/proofs.md](SRC/DOC/proofs.md#whats-proved) was checked on your machine. To check
 the proofs on a remote Linux machine and only compile locally, see
-[Remote proof checking](docs/proofs.md#remote-proof-checking).
+[Remote proof checking](SRC/DOC/proofs.md#remote-proof-checking).
 
 ### Root certificates
 
@@ -91,7 +92,7 @@ stops reading as soon as the `Content-Length` bytes, or the chunked last chunk a
 section, have arrived, and shows the page. If the connection breaks before that point, or a body
 without length or chunking ends without close_notify, lbrowse reports "incomplete page" and shows
 nothing (exit code 1 with `--dump`). This rule is proved (see
-[docs/proofs.md](docs/proofs.md#leanbrowse-lbrowse-for-all-inputs)).
+[SRC/DOC/proofs.md](SRC/DOC/proofs.md#leanbrowse-lbrowse-for-all-inputs)).
 
 ## Use the HTTPS fetcher: `tlsget`
 
@@ -150,6 +151,10 @@ handshake, default 30000). Past the deadline the handshake fails with "handshake
 `c.read` throws "read timed out". Whether data that ended without close_notify is complete is the
 application's decision (lbrowse uses HTTP framing).
 
+`import LeanTLS` brings the whole library (the code only); `import LeanTLSProofs` brings every
+theorem as well. Module names are unchanged by the repository layout below, so imports of single
+modules (`import LeanTLS.Client`, `import LeanTLS.Spec.IOModel`, ...) keep working.
+
 The pure building blocks can also be used on their own: `SHA256.hash`, `SHA512.hash384`, `hmac`,
 `HKDF`, `AEAD.sealMsg`/`openMsg`, `X25519.x25519`, `RSA.verifyPss`, `EC.verifyDer`, `X509.parse`
 and `X509.validate`.
@@ -199,16 +204,16 @@ Tested by hand against Cloudflare, Google, GitHub, Wikipedia, Hacker News, examp
 lean-lang.org, against `openssl s_server` (HelloRetryRequest, RSA-PSS, wrong hostname, expired
 certificate, untrusted root), and as a server with curl, OpenSSL `s_client`, Python's `ssl` and
 Go's `crypto/tls`. The test logs are not in the repository. The full module map is in
-[docs/proofs.md](docs/proofs.md#whats-implemented).
+[SRC/DOC/proofs.md](SRC/DOC/proofs.md#whats-implemented).
 
 ## Standards
 
 "Proved" means a Lean theorem, checked by `lake build`, that holds for every input. Details and
-theorem names are in [docs/proofs.md](docs/proofs.md).
+theorem names are in [SRC/DOC/proofs.md](SRC/DOC/proofs.md).
 
 | Standard | What | How far |
 |---|---|---|
-| RFC 9846 (TLS 1.3; obsoletes RFC 8446) | client and server | 331 MUST-level sentences. 111 do not apply (features LeanTLS does not have). Of the 220 that apply, 219 are proved and 1 is implemented but not proved. None is missing. See [coverage](docs/rfc9846-coverage.md). |
+| RFC 9846 (TLS 1.3; obsoletes RFC 8446) | client and server | 331 MUST-level sentences. 111 do not apply (features LeanTLS does not have). Of the 220 that apply, 219 are proved and 1 is implemented but not proved. None is missing. See [coverage](SRC/DOC/rfc9846-coverage.md). |
 | RFC 8448 (TLS 1.3 example traces) | §3 handshake | checked byte for byte as a known-answer spec |
 | RFC 5280 (X.509) | certificate parsing and path validation | proved; no revocation; name constraints only for DNS names and IP addresses |
 | RFC 6125 | hostname matching | proved exact rule; no internationalised names (IDN) |
@@ -296,7 +301,7 @@ theorem names are in [docs/proofs.md](docs/proofs.md).
   else about the key is checked at load time.
 
 The complete list, with what is proved around each assumption, is in
-[docs/proofs.md](docs/proofs.md#what-is-trusted-not-proved).
+[SRC/DOC/proofs.md](SRC/DOC/proofs.md#what-is-trusted-not-proved).
 
 ## Known problems
 
@@ -330,15 +335,56 @@ The complete list, with what is proved around each assumption, is in
 8. Smaller items: client certificates; P-384 and Ed25519 server keys and encrypted key files;
    Ed25519 and rsa_pss_pss in certificates; more name-constraint forms; the client side of row 57.
 
+## Repository layout and specs
+
+The repository follows the VeriApps layout. The root holds only configuration, generated files
+and the licence; every Lean file is under `SRC/LEAN`, in three layers that import one way:
+
+| Folder | Lake libraries | Contents | May import |
+|---|---|---|---|
+| `SRC/LEAN/CODE` | `LeanTLS`, `LeanBrowse`, programs `tlsget`, `lbrowse` | the implementation: everything in the binaries | CODE |
+| `SRC/LEAN/SPECS` | `LeanTLSSpec` | what is promised: `SPECS_FOR_HUMANS` (primary specs, one folder per category), `SECONDARY_SPECS`, and the definitions needed to state them (the RFC/FIPS reference models, the connection model) | CODE, SPECS |
+| `SRC/LEAN/PROOFS` | `LeanTLSProofs`, `LeanTLSMath` | the proofs: the requirement theorems T1-T105, the lemmas they use, the known-answer tests, and one proof per spec | anything |
+
+`LeanTLSMath` uses Mathlib and is proof-only: no CODE module imports it, so the binaries never
+link Mathlib. The tools: `SRC/TOOLS/specs_csv.py` generates [specs.csv](specs.csv), the list of
+primary specs shown on veriapps.org (`--check` fails if it is stale);
+`SRC/TOOLS/check_layers.py` checks the one-way imports; `SRC/TEST/run.sh` runs both (with
+`--lean`, also the build and the axiom audit `SRC/packaging/check_axioms.py`).
+[veriapps-build.toml](veriapps-build.toml) says how VeriLib builds a release, offline.
+
+Each primary spec is a `def … : Prop` with a `/--PRIMARY SPEC` plain-language docstring, in
+`SRC/LEAN/SPECS/LeanTLSSpec/SPECS_FOR_HUMANS/<category>/<topic>.lean`; its proof, of the same
+name, is in `SRC/LEAN/PROOFS/LeanTLSProofs/`. A primary spec is the conjunction of secondary
+specs, and each secondary spec is the statement of one requirement theorem, word for word. The
+38 primary specs: 17 Privacy & Security, 5 Stability, 16 Correctness. Every requirement theorem
+T1-T105 is part of one, except T80 (the elliptic-curve group law, stated with Mathlib's
+Weierstrass curves), which the signing proofs use.
+
+What is verified and what is not:
+
+```
+  verified (Lean proofs)                         trusted (not proved)
+  ------------------------------------------     --------------------------------------------
+  TLS 1.3 handshake, both sides (T12-T48)        socket, clock, OS random bytes (IO shell)
+  record layer, alerts, KeyUpdate (T1-T9, T96)   Lean compiler, C compiler, runtime, GMP, CPU
+  connection engine, whole runs (T28-T34, T69)   instruction timing, caches (CT is a model)
+  X.509 / DER / PEM parsing and path building    the root store from the system
+  SHA-2, HMAC/HKDF, AES-GCM, ChaCha20-Poly1305,  RSA key files: p and q prime (T83)
+  X25519, P-256/384/521, RSA (equal to specs)    the TLS message parsers as a whole
+  operation sequence independent of secrets      our reading of the RFC sentences
+  P-521 group order prime (kernel-checked)       memory holding old keys is not wiped
+```
+
 ## More documentation
 
-- [docs/proofs.md](docs/proofs.md): module map, every proved statement with its theorem name,
+- [SRC/DOC/proofs.md](SRC/DOC/proofs.md): module map, every proved statement with its theorem name,
   the full trusted list, side-channel notes and measurements, remote proof checking.
-- [docs/rfc9846-coverage.md](docs/rfc9846-coverage.md): RFC 9846 counts, new and changed
+- [SRC/DOC/rfc9846-coverage.md](SRC/DOC/rfc9846-coverage.md): RFC 9846 counts, new and changed
   sentences, the 40 defects found, mutation testing.
-- [docs/rfc9846-musts.csv](docs/rfc9846-musts.csv): every RFC 9846 MUST sentence and the theorems
+- [SRC/DOC/rfc9846-musts.csv](SRC/DOC/rfc9846-musts.csv): every RFC 9846 MUST sentence and the theorems
   that cover it.
-- [docs/requirements-index.md](docs/requirements-index.md): index of the requirement theorems.
+- [SRC/DOC/requirements-index.md](SRC/DOC/requirements-index.md): index of the requirement theorems.
 - [leannginx](https://github.com/Beneficial-AI-Foundation/leannginx): an nginx-like web server
   that uses LeanTLS for HTTPS.
 

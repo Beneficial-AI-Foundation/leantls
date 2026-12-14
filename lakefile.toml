@@ -1,39 +1,178 @@
 name = "leantls"
-version = "0.2.0"
-# Libraries only: tools that analyse the default targets (VeriLib's probe-lean) load them into one
-# environment, and the two executables both define `main`. Build binaries with
-# `lake build tlsget lbrowse`.
-defaultTargets = ["LeanTLS", "LeanBrowse", "LeanTLSMath"]
+version = "0.3.0"
+# Libraries only. VeriLib's analysis loads the default targets into one environment, and the two
+# executables both define `main`: build them with `lake build tlsget lbrowse`.
+defaultTargets = ["LeanTLS", "LeanBrowse", "LeanTLSSpec", "LeanTLSProofs", "LeanTLSMath"]
 
-# Two libraries in one package: LeanTLS (the TLS 1.3 library) and LeanBrowse (the browser,
-# which uses only LeanTLS's public API). `lake build` checks every proof and spec in both.
-
-[[lean_lib]]
-name = "LeanTLS"
-globs = ["LeanTLS", "LeanTLS.+"]
-
-[[lean_lib]]
-name = "LeanBrowse"
-globs = ["LeanBrowse", "LeanBrowse.+"]
-
-# Proof-only library: theorems that need Mathlib (the elliptic-curve group law, Fermat's little
-# theorem, the P-521 order certificate, signing correctness). It imports LeanTLS; nothing in
-# LeanTLS, LeanBrowse or the executables imports it, so the binaries never link Mathlib.
-[[lean_lib]]
-name = "LeanTLSMath"
-globs = ["LeanTLSMath", "LeanTLSMath.+"]
+# The VeriApps layout (see AGENTS.md). Every Lean file is under SRC/LEAN, in one of three layers:
+#   SRC/LEAN/CODE    the implementation: the LeanTLS and LeanBrowse libraries and the two programs;
+#   SRC/LEAN/SPECS   what is promised (SPECS_FOR_HUMANS, SECONDARY_SPECS) and the definitions
+#                    needed to state it (the RFC/FIPS reference models, the connection model);
+#   SRC/LEAN/PROOFS  the proofs (the T1-T105 requirement theorems and everything they use).
+# Module names did not change when the files moved (`import LeanTLS.Client` still works): each
+# library lists its modules by name, so no module belongs to two libraries.
 
 [[require]]
 name = "mathlib"
 git = "https://github.com/leanprover-community/mathlib4"
 rev = "v4.36.0"
 
+# ---------------------------------------------------------------- CODE
+# The TLS 1.3 library. Imports nothing from SPECS or PROOFS (SRC/TOOLS/check_layers.py).
+[[lean_lib]]
+name = "LeanTLS"
+srcDir = "SRC/LEAN/CODE"
+roots = []
+globs = [
+  "LeanTLS",
+  "LeanTLS.AEAD",
+  "LeanTLS.AES",
+  "LeanTLS.ASN1",
+  "LeanTLS.Bytes",
+  "LeanTLS.CT.Curve",
+  "LeanTLS.CT.CurveProps",
+  "LeanTLS.CT.Digits",
+  "LeanTLS.CT.Field",
+  "LeanTLS.CT.Ladder",
+  "LeanTLS.CT.Machine",
+  "LeanTLS.CT.P256",
+  "LeanTLS.ChaCha20",
+  "LeanTLS.Client",
+  "LeanTLS.Der.Decode",
+  "LeanTLS.Der.NameMatch",
+  "LeanTLS.Der.PrivKey",
+  "LeanTLS.Der.PrivKeySpec",
+  "LeanTLS.Der.Props",
+  "LeanTLS.Der.Sec1",
+  "LeanTLS.Der.Spec",
+  "LeanTLS.Der.X509Decode",
+  "LeanTLS.Der.X509Spec",
+  "LeanTLS.EC",
+  "LeanTLS.ECP521",
+  "LeanTLS.ExtBlock",
+  "LeanTLS.GCM",
+  "LeanTLS.HKDF",
+  "LeanTLS.IP",
+  "LeanTLS.KeySchedule",
+  "LeanTLS.Leak",
+  "LeanTLS.Messages",
+  "LeanTLS.Pem",
+  "LeanTLS.Poly1305",
+  "LeanTLS.RSA",
+  "LeanTLS.Record",
+  "LeanTLS.SHA256",
+  "LeanTLS.SHA512",
+  "LeanTLS.Server",
+  "LeanTLS.ServerIdentity",
+  "LeanTLS.ServerMessages",
+  "LeanTLS.Sign",
+  "LeanTLS.X25519",
+  "LeanTLS.X509",
+]
+
+# The terminal browser's library; it uses only LeanTLS's API.
+[[lean_lib]]
+name = "LeanBrowse"
+srcDir = "SRC/LEAN/CODE"
+roots = []
+globs = [
+  "LeanBrowse",
+  "LeanBrowse.Chunked",
+  "LeanBrowse.ChunkedBytes",
+  "LeanBrowse.Html",
+  "LeanBrowse.Http",
+  "LeanBrowse.Screen",
+  "LeanBrowse.Term",
+  "LeanBrowse.Url",
+]
+
 # HTTPS GET over LeanTLS: tlsget [--insecure] HOST [PATH] [PORT]
 [[lean_exe]]
 name = "tlsget"
+srcDir = "SRC/LEAN/CODE"
 root = "TlsGet"
 
 # Terminal web browser: lbrowse [--dump] [--insecure] [URL]
 [[lean_exe]]
 name = "lbrowse"
+srcDir = "SRC/LEAN/CODE"
 root = "LBrowse"
+
+# ---------------------------------------------------------------- SPECS
+# Imports only CODE (and itself).
+[[lean_lib]]
+name = "LeanTLSSpec"
+srcDir = "SRC/LEAN/SPECS"
+roots = ["LeanTLSSpec"]
+globs = [
+  "LeanTLSSpec.*",
+  "LeanTLS.Curve.Spec",
+  "LeanTLS.Spec.ChaChaSpec",
+  "LeanTLS.Spec.Defs.Curve",
+  "LeanTLS.Spec.Defs.Model",
+  "LeanTLS.Spec.Defs.Prims",
+  "LeanTLS.Spec.Defs.X509",
+  "LeanTLS.Spec.HmacSpec",
+  "LeanTLS.Spec.PemSpec",
+  "LeanTLS.Spec.RSASpec",
+  "LeanTLS.Spec.SHA2Spec",
+  "LeanTLS.Spec.X25519Spec",
+]
+
+# ---------------------------------------------------------------- PROOFS
+# The proofs. No executable imports them.
+[[lean_lib]]
+name = "LeanTLSProofs"
+srcDir = "SRC/LEAN/PROOFS"
+roots = ["LeanTLSProofs"]
+globs = [
+  "LeanTLSProofs.*",
+  "LeanBrowse.Spec.Examples",
+  "LeanTLS.CT.LadderProps",
+  "LeanTLS.Curve.Curves",
+  "LeanTLS.Curve.ECDSAProps",
+  "LeanTLS.Curve.Pratt",
+  "LeanTLS.Curve.Primes",
+  "LeanTLS.Curve.Props",
+  "LeanTLS.Der.PrivKeyProps",
+  "LeanTLS.Der.Types",
+  "LeanTLS.Der.X509Props",
+  "LeanTLS.Requirements",
+  "LeanTLS.Requirements.CT",
+  "LeanTLS.Requirements.Engine",
+  "LeanTLS.Requirements.Prim",
+  "LeanTLS.Requirements.Rfc9846",
+  "LeanTLS.Requirements.Srv",
+  "LeanTLS.Spec.AESGCM",
+  "LeanTLS.Spec.ChaChaProps",
+  "LeanTLS.Spec.ECDHProps",
+  "LeanTLS.Spec.HmacProps",
+  "LeanTLS.Spec.IODispatch",
+  "LeanTLS.Spec.IOHandshake",
+  "LeanTLS.Spec.IOModel",
+  "LeanTLS.Spec.IOPaths",
+  "LeanTLS.Spec.Kernel",
+  "LeanTLS.Spec.KeysProps",
+  "LeanTLS.Spec.Native",
+  "LeanTLS.Spec.PemProps",
+  "LeanTLS.Spec.PoolProps",
+  "LeanTLS.Spec.PrivKeyProps",
+  "LeanTLS.Spec.RFC8448",
+  "LeanTLS.Spec.RSAProps",
+  "LeanTLS.Spec.ReadKeys",
+  "LeanTLS.Spec.SHA2Props",
+  "LeanTLS.Spec.Server",
+  "LeanTLS.Spec.SigSound",
+  "LeanTLS.Spec.Signatures",
+  "LeanTLS.Spec.X25519Props",
+  "LeanTLS.Spec.X509",
+  "LeanTLS.Spec.X509Parse",
+  "LeanTLS.Spec.X509Props",
+]
+
+# Proofs that need Mathlib (the elliptic-curve group law, the P-521 primality certificate,
+# signing correctness, T80-T83). Nothing in CODE imports it, so the binaries never link Mathlib.
+[[lean_lib]]
+name = "LeanTLSMath"
+srcDir = "SRC/LEAN/PROOFS"
+roots = ["LeanTLSMath"]
