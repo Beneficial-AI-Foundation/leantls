@@ -40,7 +40,7 @@ curl https://elan.lean-lang.org/elan-init.sh -sSf | sh     # if you don't have e
 git clone https://github.com/Beneficial-AI-Foundation/leantls
 cd leantls
 lake build                     # checks every proof and spec (a few minutes)
-lake build tlsget lbrowse      # builds the two binaries
+lake build tlsget lbrowse tlsserve   # builds the three binaries
 mkdir -p ~/.local/bin && cp .lake/build/bin/lbrowse .lake/build/bin/tlsget ~/.local/bin/   # ~/.local/bin must be on PATH
 ```
 
@@ -188,6 +188,35 @@ pair, that its public half is the leaf certificate's key, and that a test signat
 Every CertificateVerify is checked with LeanTLS's own verifier before it is sent. The callback
 receives the SNI name, so different names can get different certificates. The server's `Conn.read`
 follows the client's close_notify rule: `some none` only after close_notify.
+
+### `tlsserve`, a worked example
+
+[`TlsServe.lean`](SRC/LEAN/CODE/TlsServe.lean) fills in the two pieces the sketch above leaves open — a
+`Transport` whose `recv` honours the timeout, and a listen loop — in about 70 lines. Build it
+and serve a self-signed certificate on the loopback interface:
+
+```sh
+lake build tlsserve
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+  -keyout key.pem -out cert.pem -days 30 -nodes \
+  -subj "/CN=localhost" -addext "subjectAltName=DNS:localhost"
+.lake/build/bin/tlsserve cert.pem key.pem 8443 &
+```
+
+Then point clients at it. `-n N` serves `N` connections and exits, so scripted tests don't leave
+a server behind.
+
+```sh
+curl --cacert cert.pem https://localhost:8443/              # hello from LeanTLS
+curl --cacert cert.pem --curves P-256 https://localhost:8443/        # P-256 key share
+openssl s_client -connect 127.0.0.1:8443 -CAfile cert.pem -tls1_3    # Verify return code: 0 (ok)
+SSL_CERT_FILE=cert.pem .lake/build/bin/tlsget localhost / 8443       # LeanTLS on both ends
+openssl s_client -connect 127.0.0.1:8443 -tls1_2            # rejected: alert 70 protocol_version
+```
+
+`tlsserve` binds `127.0.0.1` only. It exists to exercise the server handshake against other
+implementations, not to serve traffic: this is research code and its arithmetic is not
+constant-time.
 
 ## What it supports
 

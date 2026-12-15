@@ -1,7 +1,7 @@
 name = "leantls"
 version = "0.3.0"
 # Libraries only. VeriLib's analysis loads the default targets into one environment, and the two
-# executables both define `main`: build them with `lake build tlsget lbrowse`.
+# executables each define `main`: build them with `lake build tlsget lbrowse tlsserve`.
 defaultTargets = ["LeanTLS", "LeanBrowse", "LeanTLSSpec", "LeanTLSProofs", "LeanTLSMath"]
 
 # The VeriApps layout (see AGENTS.md). Every Lean file is under SRC/LEAN, in one of three layers:
@@ -97,6 +97,12 @@ root = "TlsGet"
 name = "lbrowse"
 srcDir = "SRC/LEAN/CODE"
 root = "LBrowse"
+
+# Minimal HTTPS server, for interoperability testing: tlsserve [-n N] CERT KEY [PORT]
+[[lean_exe]]
+name = "tlsserve"
+srcDir = "SRC/LEAN/CODE"
+root = "TlsServe"
 
 # ---------------------------------------------------------------- SPECS
 # Imports only CODE (and itself).
