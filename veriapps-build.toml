@@ -15,7 +15,6 @@
 
 [app]
 slug = "leantls"
-version = "0.3.0"
 lean_toolchain = "leanprover/lean4:v4.36.0"   # must equal lean-toolchain
 platform = "linux/amd64"
 output = "LeanTLS-linux-x86_64.tar.gz"
