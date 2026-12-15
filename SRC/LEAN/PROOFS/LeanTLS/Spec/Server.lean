@@ -31,10 +31,77 @@ set_option maxRecDepth 100000
 def rfc6979Key : Nat := 0xC9AFA9D845BA75166B5C215767B1D6934E50C3DB36E89B127B8A622B120F6721
 def sampleHash : ByteArray := SHA256.hash (ofString "sample")
 
+/-! The nonce takes five HMACs. Each is its own lemma with the result as a number, so that the
+kernel can drop its caches in between (in one go it needs over 6 GB). -/
+
+/-- HMAC from its two hashes. -/
+theorem hmac_of {k m i o : ByteArray} (hk : ¬ k.size > 64)
+    (h1 : SHA256.hash (mapBytes (· ^^^ 0x36) (k ++ zeros (64 - k.size)) ++ m) = i)
+    (h2 : SHA256.hash (mapBytes (· ^^^ 0x5c) (k ++ zeros (64 - k.size)) ++ i) = o) :
+    hmac k m = o := by
+  simp only [hmac, if_neg hk, h1, h2]
+
+theorem sampleHash_num : sampleHash =
+    beN 32 0xaf2bdbe1aa9b6ec1e2ade1d694f41fc71a831d0268e9891562113d8a62add1bf := by
+  decide +kernel
+
+/-- `V ‖ 00/01 ‖ x ‖ h`, with `V` and the separator byte given as the number `v`. -/
+def sampleMsg (v : Nat) : ByteArray :=
+  beN 33 v ++ beN 32 rfc6979Key ++ beN 32 0xaf2bdbe1aa9b6ec1e2ade1d694f41fc71a831d0268e9891562113d8a62add1bf
+
+/-- Step d: `K = HMAC_K(V ‖ 00 ‖ x ‖ h)`. -/
+theorem sample_k1 : hmac (beN 32 0x0000000000000000000000000000000000000000000000000000000000000000) (sampleMsg 0x010101010101010101010101010101010101010101010101010101010101010100) =
+    beN 32 0x122db1de98dae4dfa33f2da8e98494c80bff807b479fd79261b37e25f267ee58 :=
+  hmac_of (i := beN 32 0x7de600d721e39069704f15967eed8c4f1e00e9bafdb16bb09f239acbb172a907) (by rw [beN_size]; decide)
+    (by decide +kernel) (by decide +kernel)
+
+/-- Step e: `V = HMAC_K(V)`. -/
+theorem sample_v1 : hmac (beN 32 0x122db1de98dae4dfa33f2da8e98494c80bff807b479fd79261b37e25f267ee58) (beN 32 0x0101010101010101010101010101010101010101010101010101010101010101) =
+    beN 32 0xc9947803a747fc60c23535fdcc13b5ca566b48221ca67d4964d22daa48275844 :=
+  hmac_of (i := beN 32 0x5810dce2b841744cd0013cb2d3d81bdc979fe13216e763a3600810c639dbf845) (by rw [beN_size]; decide)
+    (by decide +kernel) (by decide +kernel)
+
+/-- Step f: `K = HMAC_K(V ‖ 01 ‖ x ‖ h)`. -/
+theorem sample_k2 : hmac (beN 32 0x122db1de98dae4dfa33f2da8e98494c80bff807b479fd79261b37e25f267ee58) (sampleMsg 0xc9947803a747fc60c23535fdcc13b5ca566b48221ca67d4964d22daa4827584401) =
+    beN 32 0xb6d4f98ebae70aa15a2238ade4e20ab323fc1e777d22f0c582d8ef2e6ba73569 :=
+  hmac_of (i := beN 32 0x2b43ca9b5a8ea80812fb69ed6f2e557f68d37fe02b40c719136bdae35c556e9b) (by rw [beN_size]; decide)
+    (by decide +kernel) (by decide +kernel)
+
+/-- Step g: `V = HMAC_K(V)`. -/
+theorem sample_v2 : hmac (beN 32 0xb6d4f98ebae70aa15a2238ade4e20ab323fc1e777d22f0c582d8ef2e6ba73569) (beN 32 0xc9947803a747fc60c23535fdcc13b5ca566b48221ca67d4964d22daa48275844) =
+    beN 32 0xbae57fe256de2de806b10635497237e7bae96754582566384c47c6c3416494d1 :=
+  hmac_of (i := beN 32 0xb8ce7123cdb8139a680f222b2b83f34a37e7e9afe314f47adc01dfe4924dd505) (by rw [beN_size]; decide)
+    (by decide +kernel) (by decide +kernel)
+
+/-- Step h: the candidate, `V = HMAC_K(V)`. -/
+theorem sample_v3 : hmac (beN 32 0xb6d4f98ebae70aa15a2238ade4e20ab323fc1e777d22f0c582d8ef2e6ba73569) (beN 32 0xbae57fe256de2de806b10635497237e7bae96754582566384c47c6c3416494d1) =
+    beN 32 0xa6e3c57dd01abe90086538398355dd4c3b17aa873382b0f24d6129493d8aad60 :=
+  hmac_of (i := beN 32 0xdc07196d32629ce4046d8d73d45aefff136dd10a58f2b7646f44b5521997370c) (by rw [beN_size]; decide)
+    (by decide +kernel) (by decide +kernel)
+
 /-- The deterministic nonce is the RFC's `k`. -/
 theorem rfc6979_p256_sample_k :
     Sign.rfc6979 EC.P256 rfc6979Key sampleHash =
       some 0xA6E3C57DD01ABE90086538398355DD4C3B17AA873382B0F24D6129493D8AAD60 := by
+  have a0 : mapBytes (fun _ => 1) (beN 32 0x0000000000000000000000000000000000000000000000000000000000000000) =
+      beN 32 0x0101010101010101010101010101010101010101010101010101010101010101 := by
+    decide +kernel
+  have a1 : zeros 32 = beN 32 0x0000000000000000000000000000000000000000000000000000000000000000 := by
+    decide +kernel
+  have a2 : beN 32 (Sign.bits2int EC.P256 (beN 32 0xaf2bdbe1aa9b6ec1e2ade1d694f41fc71a831d0268e9891562113d8a62add1bf) % EC.P256.n) =
+      beN 32 0xaf2bdbe1aa9b6ec1e2ade1d694f41fc71a831d0268e9891562113d8a62add1bf := by decide +kernel
+  have a3 : beN 32 0x0101010101010101010101010101010101010101010101010101010101010101 ++ u8 0 =
+      beN 33 0x010101010101010101010101010101010101010101010101010101010101010100 := by decide +kernel
+  have a4 : beN 32 0xc9947803a747fc60c23535fdcc13b5ca566b48221ca67d4964d22daa48275844 ++ u8 1 =
+      beN 33 0xc9947803a747fc60c23535fdcc13b5ca566b48221ca67d4964d22daa4827584401 := by decide +kernel
+  have a5 : EC.P256.len = 32 := rfl
+  unfold Sign.rfc6979
+  simp only [sampleHash_num, a0, a1, a2, a3, a5]
+  rw [show ∀ v, beN 33 v ++ beN 32 rfc6979Key ++ beN 32 0xaf2bdbe1aa9b6ec1e2ade1d694f41fc71a831d0268e9891562113d8a62add1bf =
+      sampleMsg v from fun _ => rfl, sample_k1, sample_v1, a4]
+  rw [show ∀ v, beN 33 v ++ beN 32 rfc6979Key ++ beN 32 0xaf2bdbe1aa9b6ec1e2ade1d694f41fc71a831d0268e9891562113d8a62add1bf =
+      sampleMsg v from fun _ => rfl, sample_k2, sample_v2]
+  simp only [Sign.nonceLoop, Sign.genT, a5, sample_v3]
   decide +kernel
 
 /-- The signature is the RFC's `(r, s)`. -/
@@ -42,7 +109,7 @@ theorem ecdsaSign_p256_sample :
     Sign.ecdsaSign EC.P256 rfc6979Key sampleHash =
       some (0xEFD48B2AACB6A8FD1140DD9CD45E81D69D2C877B56AAF991C34D0EA84EAF3716,
             0xF7CB1C942D657C41D436C7A1B6E29F65F3E900DBB9AFF4064DC4AB2F843ACDA8) := by
-  rw [Sign.ecdsaSign_eq_ref]
+  rw [Sign.ecdsaSign_eq_ref, Sign.ecdsaSignRef, rfc6979_p256_sample_k, sampleHash_num]
   decide +kernel
 
 /-- The DER encoding of that signature parses back to `(r, s)`. -/

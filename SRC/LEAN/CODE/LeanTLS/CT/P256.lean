@@ -215,7 +215,7 @@ theorem keyScalar_spec (bs : List UInt32) (hl : bs.length = 32) (hb : Bytes bs) 
 
 theorem ofAffD_rel (x y : Nat) (hx : x < EC.P256.p) (hy : y < EC.P256.p) :
     PRel FP256 (Run.run (ofAffD x y : m _)) (x, y, 1) := by
-  have hb : EC.P256.p < B ^ 8 := by decide +kernel
+  have hb : EC.P256.p < (4294967296 : Nat) ^ 8 := by decide +kernel
   have vx : val (digitsOf 8 x) = x := by rw [val_digitsOf]; exact Nat.mod_eq_of_lt (Nat.lt_trans hx hb)
   have vy : val (digitsOf 8 y) = y := by rw [val_digitsOf]; exact Nat.mod_eq_of_lt (Nat.lt_trans hy hb)
   have wx : FP256.WF (digitsOf 8 x) := ⟨by rw [digitsOf_len, FP256_n], by rw [vx]; exact hx⟩

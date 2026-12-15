@@ -26,24 +26,24 @@ open Leak
 /-- The `n` low digits of `x` (public values only: `Nat` arithmetic). -/
 def digitsOf : Nat → Nat → List UInt32
   | 0, _ => []
-  | n + 1, x => (x % B).toUInt32 :: digitsOf n (x / B)
+  | n + 1, x => (x % (4294967296 : Nat)).toUInt32 :: digitsOf n (x / (4294967296 : Nat))
 
 theorem digitsOf_len : ∀ n x, (digitsOf n x).length = n
   | 0, _ => rfl
   | n + 1, x => by simp [digitsOf, digitsOf_len n]
 
-theorem val_digitsOf : ∀ n x, val (digitsOf n x) = x % B ^ n
+theorem val_digitsOf : ∀ n x, val (digitsOf n x) = x % (4294967296 : Nat) ^ n
   | 0, x => by simp [digitsOf, Nat.mod_one]
   | n + 1, x => by
     simp only [digitsOf, val_cons, val_digitsOf n]
-    have : ((x % B).toUInt32).toNat = x % B := by
+    have : ((x % (4294967296 : Nat)).toUInt32).toNat = x % (4294967296 : Nat) := by
       rw [Nat.toUInt32_eq, UInt32.toNat_ofNat_of_lt' (Nat.mod_lt _ (by decide))]
-    rw [this, Nat.pow_succ, Nat.mul_comm (B ^ n), Nat.mod_mul]
+    rw [this, Nat.pow_succ, Nat.mul_comm ((4294967296 : Nat) ^ n), Nat.mod_mul]
 
 /-- `−p⁻¹ mod 2³²` by Newton's iteration (public `p`; checked by `Field.Ok`). -/
 def negInv32 (p : Nat) : Nat :=
-  let step := fun (x : Nat) => x * (2 + B - p * x % B) % B
-  (B - step (step (step (step (step 1))))) % B
+  let step := fun (x : Nat) => x * (2 + (4294967296 : Nat) - p * x % (4294967296 : Nat)) % (4294967296 : Nat)
+  ((4294967296 : Nat) - step (step (step (step (step 1))))) % (4294967296 : Nat)
 
 /-- An odd modulus with its digit count and Montgomery constant. -/
 structure Field where
@@ -57,18 +57,18 @@ namespace Field
 /-- The field of an odd modulus: as many digits as `p` needs. -/
 def ofModulus (p : Nat) : Field := ⟨p, Nat.log2 p / 32 + 1, (negInv32 p).toUInt32⟩
 
-def R (F : Field) : Nat := B ^ F.n
+def R (F : Field) : Nat := (4294967296 : Nat) ^ F.n
 def rinv (F : Field) : Nat := ((F.p + 1) / 2) ^ (32 * F.n) % F.p
 
 structure Ok (F : Field) : Prop where
   odd : F.p % 2 = 1
   big : 2 < F.p
-  fits : F.p < B ^ F.n
-  inv : (F.p * F.m'.toNat + 1) % B = 0
+  fits : F.p < (4294967296 : Nat) ^ F.n
+  inv : (F.p * F.m'.toNat + 1) % (4294967296 : Nat) = 0
 
 /-- The checks of `Ok`, as a `Bool` (run on public moduli). -/
 def okB (F : Field) : Bool :=
-  F.p % 2 == 1 && 2 < F.p && F.p < B ^ F.n && (F.p * F.m'.toNat + 1) % B == 0
+  F.p % 2 == 1 && 2 < F.p && F.p < (4294967296 : Nat) ^ F.n && (F.p * F.m'.toNat + 1) % (4294967296 : Nat) == 0
 
 theorem okB_ok (F : Field) (h : F.okB = true) : F.Ok := by
   simp only [okB, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h
@@ -200,7 +200,7 @@ theorem R_rinv : F.R * F.rinv % F.p = 1 := by
     rw [show 2 * ((F.p + 1) / 2) = 1 + F.p by omega, Nat.add_mod_right,
       Nat.mod_eq_of_lt (by omega)]
   unfold R rinv
-  rw [Nat.mul_mod_mod, show B = 2 ^ 32 from rfl, ← Nat.pow_mul, ← Nat.mul_pow, Nat.pow_mod, h2,
+  rw [Nat.mul_mod_mod, show (4294967296 : Nat) = 2 ^ 32 from rfl, ← Nat.pow_mul, ← Nat.mul_pow, Nat.pow_mod, h2,
     Nat.one_pow, Nat.mod_eq_of_lt (by omega)]
 
 theorem val_pd : val F.pd = F.p := by
@@ -302,7 +302,7 @@ theorem fsub_spec (A C : List UInt32) (hA : F.WF A) (hC : F.WF C) :
 
 theorem fconst_spec (x : Nat) : F.WF (fconst F x : List UInt32) ∧ F.φ (fconst F x : List UInt32) = x % F.p := by
   haveI := Field.neZero F hF
-  have hlt : x * F.R % F.p < B ^ F.n := Nat.lt_trans (Nat.mod_lt _ (Nat.pos_of_neZero _)) hF.fits
+  have hlt : x * F.R % F.p < (4294967296 : Nat) ^ F.n := Nat.lt_trans (Nat.mod_lt _ (Nat.pos_of_neZero _)) hF.fits
   have hv : val (fconst F x : List UInt32) = x * F.R % F.p := by
     simp only [fconst, litRow_u32, Field.mont, val_digitsOf, Nat.mod_eq_of_lt hlt]
   refine ⟨⟨by simp [fconst, Field.mont, digitsOf_len], by rw [hv]; exact Nat.mod_lt _ (Nat.pos_of_neZero _)⟩, ?_⟩
@@ -315,7 +315,7 @@ theorem ofPlain_spec (A : List UInt32) (hA : F.WF A) :
     F.WF (Run.run (ofPlain F A : m _)) ∧ F.φ (Run.run (ofPlain F A : m _)) = val A := by
   haveI := Field.neZero F hF
   have hr2 : F.WF F.r2 := by
-    have hlt : F.R * F.R % F.p < B ^ F.n := Nat.lt_trans (Nat.mod_lt _ (Nat.pos_of_neZero _)) hF.fits
+    have hlt : F.R * F.R % F.p < (4294967296 : Nat) ^ F.n := Nat.lt_trans (Nat.mod_lt _ (Nat.pos_of_neZero _)) hF.fits
     refine ⟨digitsOf_len _ _, ?_⟩
     rw [Field.r2, val_digitsOf, Nat.mod_eq_of_lt hlt]; exact Nat.mod_lt _ (Nat.pos_of_neZero _)
   have h := fmul_spec (m := m) F hF A F.r2 hA hr2
@@ -324,7 +324,7 @@ theorem ofPlain_spec (A : List UInt32) (hA : F.WF A) :
   rw [h.2]
   apply (fofNat_inj (Nat.mod_lt _ (Nat.pos_of_neZero _)) hA.2).mp
   have hv : val F.r2 = F.R * F.R % F.p := by
-    have hlt : F.R * F.R % F.p < B ^ F.n := Nat.lt_trans (Nat.mod_lt _ (Nat.pos_of_neZero _)) hF.fits
+    have hlt : F.R * F.R % F.p < (4294967296 : Nat) ^ F.n := Nat.lt_trans (Nat.mod_lt _ (Nat.pos_of_neZero _)) hF.fits
     rw [Field.r2, val_digitsOf, Nat.mod_eq_of_lt hlt]
   rw [fofNat_mul, Field.φ_fin F hF, Field.φ_fin F hF, hv, fofNat_mod, fofNat_mul']
   have := Field.Rr_fin F hF

@@ -31,8 +31,9 @@ what the Lean and C compilers do.
 namespace LeanTLS.CT
 open Leak
 
-/-- The digit base `2³²` (a numeral, so that `omega` reads it). -/
-scoped notation "B" => (4294967296 : Nat)
+-- The digit base 2³² is written as the numeral `(4294967296 : Nat)`, so that `omega` reads it. (It
+-- was a `scoped notation "B"`; VeriLib's Lean Comparator refuses scoped notation in the files the
+-- claimed proofs import.)
 
 /-- Public constants of the word type. -/
 class Word (W : Type) where
@@ -194,10 +195,10 @@ end RunOps
 
 /-! ## What the instructions compute (as natural numbers) -/
 
-theorem u32_lt (x : UInt32) : x.toNat < B := x.toNat_lt
+theorem u32_lt (x : UInt32) : x.toNat < (4294967296 : Nat) := x.toNat_lt
 
-private theorem split64 (s : UInt64) (h : s.toNat < B * B) :
-    s.toUInt32.toNat = s.toNat % B ∧ (s >>> 32).toUInt32.toNat = s.toNat / B := by
+private theorem split64 (s : UInt64) (h : s.toNat < (4294967296 : Nat) * (4294967296 : Nat)) :
+    s.toUInt32.toNat = s.toNat % (4294967296 : Nat) ∧ (s >>> 32).toUInt32.toNat = s.toNat / (4294967296 : Nat) := by
   refine ⟨UInt64.toNat_toUInt32 s, ?_⟩
   rw [UInt64.toNat_toUInt32, UInt64.toNat_shiftRight, Nat.shiftRight_eq_div_pow]
   have : s.toNat / 2 ^ (32 % 64) < 2 ^ 32 := by
@@ -205,7 +206,7 @@ private theorem split64 (s : UInt64) (h : s.toNat < B * B) :
   exact Nat.mod_eq_of_lt this
 
 theorem macW_spec (a b c d : UInt32) :
-    (macW a b c d).1.toNat + B * (macW a b c d).2.toNat = a.toNat * b.toNat + c.toNat + d.toNat := by
+    (macW a b c d).1.toNat + (4294967296 : Nat) * (macW a b c d).2.toNat = a.toNat * b.toNat + c.toNat + d.toNat := by
   have ha := u32_lt a; have hb := u32_lt b; have hc := u32_lt c; have hd := u32_lt d
   have hab : a.toNat * b.toNat ≤ 4294967295 * 4294967295 := Nat.mul_le_mul (by omega) (by omega)
   have hs : (a.toUInt64 * b.toUInt64 + c.toUInt64 + d.toUInt64).toNat =
@@ -218,7 +219,7 @@ theorem macW_spec (a b c d : UInt32) :
   exact Nat.mod_add_div _ _
 
 theorem adcW_spec (a b c : UInt32) :
-    (adcW a b c).1.toNat + B * (adcW a b c).2.toNat = a.toNat + b.toNat + c.toNat := by
+    (adcW a b c).1.toNat + (4294967296 : Nat) * (adcW a b c).2.toNat = a.toNat + b.toNat + c.toNat := by
   have ha := u32_lt a; have hb := u32_lt b; have hc := u32_lt c
   have hs : (a.toUInt64 + b.toUInt64 + c.toUInt64).toNat = a.toNat + b.toNat + c.toNat := by
     simp only [UInt64.toNat_add, UInt32.toNat_toUInt64]
@@ -230,38 +231,38 @@ theorem adcW_spec (a b c : UInt32) :
 theorem adcW_carry (a b c : UInt32) (hc : c.toNat ≤ 1) : (adcW a b c).2.toNat ≤ 1 := by
   have := adcW_spec a b c
   have ha := u32_lt a; have hb := u32_lt b
-  have : B * (adcW a b c).2.toNat < B * 2 := by omega
+  have : (4294967296 : Nat) * (adcW a b c).2.toNat < (4294967296 : Nat) * 2 := by omega
   exact Nat.le_of_lt_succ (Nat.lt_of_mul_lt_mul_left this)
 
 theorem sbbW_spec (a b c : UInt32) (hc : c.toNat ≤ 1) :
-    (sbbW a b c).1.toNat + b.toNat + c.toNat = a.toNat + B * (sbbW a b c).2.toNat ∧
+    (sbbW a b c).1.toNat + b.toNat + c.toNat = a.toNat + (4294967296 : Nat) * (sbbW a b c).2.toNat ∧
       (sbbW a b c).2.toNat ≤ 1 := by
   have ha := u32_lt a; have hb := u32_lt b
-  have hx : (a.toUInt64 + 0x100000000).toNat = a.toNat + B := by
+  have hx : (a.toUInt64 + 0x100000000).toNat = a.toNat + (4294967296 : Nat) := by
     simp only [UInt64.toNat_add, UInt32.toNat_toUInt64]
     exact Nat.mod_eq_of_lt (by have : (0x100000000 : UInt64).toNat = 4294967296 := rfl; omega)
   have hy : (b.toUInt64 + c.toUInt64).toNat = b.toNat + c.toNat := by
     simp only [UInt64.toNat_add, UInt32.toNat_toUInt64]
     exact Nat.mod_eq_of_lt (by omega)
   have hs : ((a.toUInt64 + 0x100000000) - (b.toUInt64 + c.toUInt64)).toNat =
-      a.toNat + B - (b.toNat + c.toNat) := by
+      a.toNat + (4294967296 : Nat) - (b.toNat + c.toNat) := by
     rw [UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.mpr (by rw [hx, hy]; omega)), hx, hy]
   obtain ⟨h1, h2⟩ := split64 ((a.toUInt64 + 0x100000000) - (b.toUInt64 + c.toUInt64))
     (by rw [hs]; omega)
-  generalize hS : a.toNat + B - (b.toNat + c.toNat) = S at hs
-  have hq : S / B ≤ 1 := by rw [Nat.div_le_iff_le_mul_add_pred (by decide)]; omega
+  generalize hS : a.toNat + (4294967296 : Nat) - (b.toNat + c.toNat) = S at hs
+  have hq : S / (4294967296 : Nat) ≤ 1 := by rw [Nat.div_le_iff_le_mul_add_pred (by decide)]; omega
   have hsub : ((1 : UInt32) - ((((a.toUInt64 + (0x100000000 : UInt64)) -
-      (b.toUInt64 + c.toUInt64)) >>> 32).toUInt32)).toNat = 1 - S / B := by
+      (b.toUInt64 + c.toUInt64)) >>> 32).toUInt32)).toNat = 1 - S / (4294967296 : Nat) := by
     rw [UInt32.toNat_sub, h2, hs]
     have : (1 : UInt32).toNat = 1 := rfl
     rw [this]; omega
-  have hm := Nat.mod_add_div S B
+  have hm := Nat.mod_add_div S (4294967296 : Nat)
   simp only [sbbW]
   rw [h1, hs, hsub]
-  rcases Nat.lt_or_ge S B with hl | hl
+  rcases Nat.lt_or_ge S (4294967296 : Nat) with hl | hl
   · rw [Nat.div_eq_of_lt hl, Nat.mod_eq_of_lt hl]; omega
-  · have e1 : S / B = 1 := by
-      have := Nat.div_le_div_right (c := B) hl
+  · have e1 : S / (4294967296 : Nat) = 1 := by
+      have := Nat.div_le_div_right (c := (4294967296 : Nat)) hl
       rw [Nat.div_self (by decide)] at this; omega
     rw [e1] at hm ⊢; omega
 
@@ -288,7 +289,7 @@ def maskOf (b : Bool) : UInt32 := if b then 0xFFFFFFFF else 0
 
 theorem nzW_eq (x : UInt32) : nzW x = maskOf (x ≠ 0) := by
   have hx := u32_lt x
-  have hs : (x.toUInt64 + 0xFFFFFFFF).toNat = x.toNat + (B - 1) := by
+  have hs : (x.toUInt64 + 0xFFFFFFFF).toNat = x.toNat + ((4294967296 : Nat) - 1) := by
     simp only [UInt64.toNat_add, UInt32.toNat_toUInt64]
     exact Nat.mod_eq_of_lt (by have : (0xFFFFFFFF : UInt64).toNat = 2 ^ 32 - 1 := rfl; omega)
   obtain ⟨-, h2⟩ := split64 (x.toUInt64 + 0xFFFFFFFF) (by rw [hs]; omega)
@@ -298,7 +299,7 @@ theorem nzW_eq (x : UInt32) : nzW x = maskOf (x ≠ 0) := by
   by_cases h0 : x = 0
   · subst h0; simp
   · have : x.toNat ≠ 0 := fun h => h0 (UInt32.toNat_inj.mp (by rw [h]; rfl))
-    have hq : (x.toNat + (B - 1)) / B = 1 := by
+    have hq : (x.toNat + ((4294967296 : Nat) - 1)) / (4294967296 : Nat) = 1 := by
       rw [Nat.div_eq_iff (by decide)]; omega
     simp [h0, hq]
 

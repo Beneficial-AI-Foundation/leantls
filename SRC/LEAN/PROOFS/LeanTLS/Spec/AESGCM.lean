@@ -1,6 +1,7 @@
 import LeanTLS.Client
 import LeanTLS.Spec.RFC8448
 import LeanTLS.Spec.Defs.Prims
+import LeanTLS.Spec.KernelEval
 /-!
 # Known-answer tests: AES-128 (FIPS 197), AES-128-GCM (SP 800-38D), and TLS_AES_128_GCM_SHA256
 # records (RFC 8448 §3)
@@ -8,8 +9,10 @@ import LeanTLS.Spec.Defs.Prims
 * FIPS 197 Appendix A.1 (last key-schedule word), Appendix B and Appendix C.1 (AES-128 block
   cipher) and the McGrew–Viega GCM test cases 1–6 for AES-128 (the vectors of "The Galois/Counter Mode of Operation (GCM)", also used by
   NIST's GCM validation): checked by the kernel (`decide +kernel`), so they rely on nothing beyond
-  Lean's kernel. They evaluate the specification functions (`AES.sbox` as `affine ∘ ginv`,
-  `GCM.gfmul` as Algorithm 1), not the compiled fast paths. Test case 4 through `AEAD.sealMsg`
+  Lean's kernel. They are statements about the specification functions (`AES.sbox` as
+  `affine ∘ ginv`, `GCM.gfmul` as Algorithm 1), not the compiled fast paths; the proofs first
+  rewrite them to the equal functions over numbers of `LeanTLS.Spec.KernelEval`, which the kernel
+  evaluates in a tenth of the memory. Test case 4 through `AEAD.sealMsg`
   / `AEAD.openMsg` uses `native_decide`.
 * RFC 8448 §3: the protected records of the "Simple 1-RTT Handshake" trace, which negotiates
   TLS_AES_128_GCM_SHA256 — the server's encrypted handshake flight, the client Finished, both
@@ -18,7 +21,7 @@ import LeanTLS.Spec.Defs.Prims
   `native_decide` (they trust Lean's compiler, and so also exercise the `@[csimp]` fast paths).
 -/
 namespace LeanTLS.Spec.AESGCM
-open LeanTLS LeanTLS.TLS13 LeanTLS.Spec.RFC8448
+open LeanTLS LeanTLS.TLS13 LeanTLS.Spec.RFC8448 LeanTLS.Spec.KernelEval
 
 /-! ## FIPS 197 -/
 
@@ -30,32 +33,57 @@ theorem sbox_examples : AES.sbox 0x53 = 0xed ∧ AES.sbox 0x00 = 0x63 := by deci
 theorem keyExpansion_appA :
     (AES.keyExpansion (ofHex "2b7e151628aed2a6abf7158809cf4f3c")).extract 172 176 =
       ofHex "b6630ca6" := by
+  rw [keyExpansion_eq _ (by decide +kernel)]
   decide +kernel
 
 /-- FIPS 197 Appendix B: the cipher example. -/
 theorem aes128_appB :
     AES.encrypt (ofHex "2b7e151628aed2a6abf7158809cf4f3c") (ofHex "3243f6a8885a308d313198a2e0370734") =
       ofHex "3925841d02dc09fbdc118597196a0b32" := by
+  rw [AES.encrypt, keyExpansion_eq _ (by decide +kernel), cipherT_eq]
   decide +kernel
 
 /-- FIPS 197 Appendix C.1: AES-128. -/
 theorem aes128_appC1 :
     AES.encrypt (ofHex "000102030405060708090a0b0c0d0e0f") (ofHex "00112233445566778899aabbccddeeff") =
       ofHex "69c4e0d86a7b0430d8cdb78070b4c55a" := by
+  rw [AES.encrypt, keyExpansion_eq _ (by decide +kernel), cipherT_eq]
   decide +kernel
 
 /-! ## GCM (McGrew–Viega test cases 1–6, AES-128) -/
+
+/-! The key, the plaintexts, the additional data and the expected ciphertexts as numbers, read from
+their hexadecimal digits once each. -/
+
+theorem k3_num : k3 = beN 16 0xfeffe9928665731c6d6a8f9467308308 := by decide +kernel
+
+theorem p3_num : p3 = beN 64 (0xd9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72 * 2 ^ 256 +
+    0x1c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b391aafd255) := by decide +kernel
+
+theorem p4_num : p4 = beN 60 (0xd9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72 * 2 ^ 224 +
+    0x1c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39) := by
+  rw [p4, p3_num]; decide +kernel
+
+theorem a4_num : a4 = beN 20 0xfeedfacedeadbeeffeedfacedeadbeefabaddad2 := by decide +kernel
 
 /-- Test case 1: empty plaintext, zero key and IV. -/
 theorem gcm_tc1 :
     GCM.encrypt (zeros 16) (zeros 12) ByteArray.empty ByteArray.empty =
       (ByteArray.empty, ofHex "58e2fccefa7e3061367f1d57a4e7455a") := by
+  rw [encrypt_eq _ _ _ _ (by decide +kernel)]
   decide +kernel
 
 /-- Test case 2: one zero block. -/
 theorem gcm_tc2 :
     GCM.encrypt (zeros 16) (zeros 12) ByteArray.empty (zeros 16) =
       (ofHex "0388dace60b6a392f328c2b971b2fe78", ofHex "ab6e47d42cec13bdf53a67b21257bddf") := by
+  rw [encrypt_eq _ _ _ _ (by decide +kernel)]
+  decide +kernel
+
+theorem tc3_num : ofHex ("42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e" ++
+              "21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091473f5985") =
+    beN 64 (0x42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e * 2 ^ 256 +
+      0x21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091473f5985) := by
   decide +kernel
 
 /-- Test case 3: four blocks, no additional data. -/
@@ -64,6 +92,13 @@ theorem gcm_tc3 :
       (ofHex ("42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e" ++
               "21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091473f5985"),
        ofHex "4d5c2af327cd64a62cf35abd2ba6fab4") := by
+  rw [tc3_num, k3_num, p3_num, encrypt_eq _ _ _ _ (beN_size _ _)]
+  decide +kernel
+
+theorem tc4_num : ofHex ("42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e" ++
+              "21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091") =
+    beN 60 (0x42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e * 2 ^ 224 +
+      0x21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091) := by
   decide +kernel
 
 /-- Test case 4: partial last block and 20 bytes of additional data. -/
@@ -72,6 +107,13 @@ theorem gcm_tc4 :
       (ofHex ("42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e" ++
               "21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091"),
        ofHex "5bc94fbc3221a5db94fae95ae7121a47") := by
+  rw [tc4_num, k3_num, a4_num, p4_num, encrypt_eq _ _ _ _ (beN_size _ _)]
+  decide +kernel
+
+theorem tc5_num : ofHex ("61353b4c2806934a777ff51fa22a4755699b2a714fcdc6f83766e5f97b6c7423" ++
+              "73806900e49f24b22b097544d4896b424989b5e1ebac0f07c23f4598") =
+    beN 60 (0x61353b4c2806934a777ff51fa22a4755699b2a714fcdc6f83766e5f97b6c7423 * 2 ^ 224 +
+      0x73806900e49f24b22b097544d4896b424989b5e1ebac0f07c23f4598) := by
   decide +kernel
 
 /-- Test case 5: 64-bit IV (J0 through GHASH). -/
@@ -80,6 +122,19 @@ theorem gcm_tc5 :
       (ofHex ("61353b4c2806934a777ff51fa22a4755699b2a714fcdc6f83766e5f97b6c7423" ++
               "73806900e49f24b22b097544d4896b424989b5e1ebac0f07c23f4598"),
        ofHex "3612d2e79e3b0785561be14aaca2fccb") := by
+  rw [tc5_num, k3_num, a4_num, p4_num, encrypt_eq _ _ _ _ (beN_size _ _)]
+  decide +kernel
+
+theorem tc6_num : ofHex ("8ce24998625615b603a033aca13fb894be9112a5c3a211a8ba262a3cca7e2ca7" ++
+              "01e4a9a4fba43c90ccdcb281d48c7c6fd62875d2aca417034c34aee5") =
+    beN 60 (0x8ce24998625615b603a033aca13fb894be9112a5c3a211a8ba262a3cca7e2ca7 * 2 ^ 224 +
+      0x01e4a9a4fba43c90ccdcb281d48c7c6fd62875d2aca417034c34aee5) := by
+  decide +kernel
+
+theorem tc6_iv_num : ofHex ("9313225df88406e555909c5aff5269aa6a7a9538534f7da1e4c303d2a318a728" ++
+        "c3c0c95156809539fcf0e2429a6b525416aedbf5a0de6a57a637b39b") =
+    beN 60 (0x9313225df88406e555909c5aff5269aa6a7a9538534f7da1e4c303d2a318a728 * 2 ^ 224 +
+      0xc3c0c95156809539fcf0e2429a6b525416aedbf5a0de6a57a637b39b) := by
   decide +kernel
 
 /-- Test case 6: 480-bit IV. -/
@@ -89,6 +144,7 @@ theorem gcm_tc6 :
       (ofHex ("8ce24998625615b603a033aca13fb894be9112a5c3a211a8ba262a3cca7e2ca7" ++
               "01e4a9a4fba43c90ccdcb281d48c7c6fd62875d2aca417034c34aee5"),
        ofHex "619cc5aefffe0bfa462af43c1699d050") := by
+  rw [tc6_num, tc6_iv_num, k3_num, a4_num, p4_num, encrypt_eq _ _ _ _ (beN_size _ _)]
   decide +kernel
 
 /-- Test case 4 through the record layer's AEAD (`AEAD.sealMsg` with a 16-byte key), and a
