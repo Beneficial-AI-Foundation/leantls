@@ -5,7 +5,7 @@ Also checks that no CODE module (what the executables are built from) imports Ma
 LeanTLSMath or uses unsafe code, @[extern] or @[implemented_by] (LeanTLS has no foreign code),
 and that every .lean file under SRC/LEAN is in one of the three layers. The VeriApps Challenge
 (SRC/LEAN/SPEC/Challenge.lean and SRC/LEAN/SPEC/Challenge/: the claims Lean's Comparator checks,
-written `:= sorry`, part of no library) is left out.
+written `:= sorry`, part of no library) and Lake's build folder .lake are left out.
 
     python3 SRC/TOOLS/check_layers.py
 """
@@ -31,7 +31,9 @@ def modname(rel: Path) -> str:
 
 def main() -> int:
     where, errors = {}, []
-    for f in sorted(LEAN.rglob("*.lean")):
+    sources = sorted(f for d in LEAN.iterdir() if d.name != ".lake"
+                     for f in (d.rglob("*.lean") if d.is_dir() else [d]) if f.suffix == ".lean")
+    for f in sources:
         rel = f.relative_to(LEAN)
         if challenge(rel):
             continue
@@ -42,7 +44,7 @@ def main() -> int:
         if m in where:
             errors.append(f"module {m} is in both {where[m]} and {rel.parts[0]}")
         where[m] = rel.parts[0]
-    for f in sorted(LEAN.rglob("*.lean")):
+    for f in sources:
         rel = f.relative_to(LEAN)
         layer = rel.parts[0]
         if layer not in LAYERS:

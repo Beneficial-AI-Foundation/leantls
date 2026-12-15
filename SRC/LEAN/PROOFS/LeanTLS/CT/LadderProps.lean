@@ -343,20 +343,29 @@ noncomputable def x25519Evs : List Ev :=
 
 def swapEvs : List Ev := List.replicate 8 (.op "sel") ++ List.replicate 8 (.op "sel")
 
-set_option maxRecDepth 100000 in
+/-- The end of the ladder after any loop `L` (a variable, so that the kernel compares the events
+without running the 255 steps). -/
+theorem ladderEnd_evs (L : Rec (LSt UInt32)) (l2 : L.val.x2.length = 8) (l3 : L.val.z2.length = 8)
+    (l4 : L.val.x3.length = 8) (l5 : L.val.z3.length = 8) :
+    let r : Rec (List UInt32 × List UInt32) := do
+      let st ← L
+      let p1 ← cswapRow st.sw st.x2 st.x3
+      let p2 ← cswapRow st.sw st.z2 st.z3
+      pure (p1.1, p2.1)
+    r.evs = L.evs ++ (swapEvs ++ swapEvs) ∧ r.val.1.length = 8 ∧ r.val.2.length = 8 := by
+  simp only [Rec.bind_evs', Rec.bind_val', Rec.pure_evs', Rec.pure_val', xr_sw_evs, xr_sw1_len,
+    l2, l3, l4, l5, List.append_nil, swapEvs, and_self]
+
 theorem ladderM_evs (kb x1 : List UInt32) (h1 : x1.length = 8) :
     (ladderM kb x1 : Rec _).evs =
       ((List.range 255).reverse.map fun t => bitEvs t ++ lstepEvs).flatten ++ (swapEvs ++ swapEvs) ∧
     (ladderM kb x1 : Rec _).val.1.length = 8 ∧ (ladderM kb x1 : Rec _).val.2.length = 8 := by
-  unfold ladderM
-  generalize (List.range 255).reverse = l
-  obtain ⟨e1, l2, l3, l4, l5⟩ := ladderLoop_evs kb x1 h1 l
+  obtain ⟨e1, l2, l3, l4, l5⟩ := ladderLoop_evs kb x1 h1 (List.range 255).reverse
     ⟨fconst F25519 1, fconst F25519 0, x1, fconst F25519 1, Word.lit 0⟩
     (xr_const_len 1) (xr_const_len 0) h1 (xr_const_len 1)
-  generalize (ladderLoop kb x1 l ⟨fconst F25519 1, fconst F25519 0, x1, fconst F25519 1, Word.lit 0⟩ :
-    Rec _) = L at e1 l2 l3 l4 l5 ⊢
-  simp only [Rec.bind_evs', Rec.bind_val', Rec.pure_evs', Rec.pure_val', xr_sw_evs, xr_sw1_len,
-    xr_sw2_len, e1, l2, l3, l4, l5, List.append_nil, swapEvs, and_self]
+  have h := ladderEnd_evs _ l2 l3 l4 l5
+  rw [e1] at h
+  exact h
 
 /-- The events of X25519 in closed form. -/
 noncomputable def x25519EvsF : List Ev :=
@@ -365,13 +374,28 @@ noncomputable def x25519EvsF : List Ev :=
     (((expBits (F25519.p - 2)).map fun b => montMulEvs 8 8 ++ if b then montMulEvs 8 8 else []).flatten ++
     (montMulEvs 8 8 ++ (montMulEvs 8 8 ++ List.replicate 32 (.op "byte")))))
 
-set_option maxRecDepth 100000 in
+/-- `x25519M` around any ladder `LM` that reports the events `E`, with any public exponent `e`
+(variables, so that the kernel compares the events without computing them). -/
+theorem x25519End_evs (LM : List UInt32 → Rec (List UInt32 × List UInt32)) (E : List Ev) (e : Nat)
+    (hLM : ∀ x1, x1.length = 8 → (LM x1).evs = E ∧ (LM x1).val.1.length = 8 ∧ (LM x1).val.2.length = 8)
+    (ud : List UInt32) (hu : ud.length = 8) :
+    (do let x1 ← ofPlain F25519 ud
+        let xz ← LM x1
+        let zi ← fpow F25519 xz.2 e
+        let r ← fmul F25519 xz.1 zi
+        let r ← toPlain F25519 r
+        unpackLE r : Rec (List UInt32)).evs =
+      montMulEvs 8 8 ++ (E ++
+        (((expBits e).map fun b => montMulEvs 8 8 ++ if b then montMulEvs 8 8 else []).flatten ++
+        (montMulEvs 8 8 ++ (montMulEvs 8 8 ++ List.replicate 32 (.op "byte"))))) := by
+  unfold ofPlain toPlain
+  obtain ⟨e1, l1, l2⟩ := hLM (fmul F25519 ud (litRow F25519.r2) : Rec _).val (xr_mul_len _ _)
+  simp only [Rec.bind_evs', Rec.bind_val', fmul_evs, fpow_evs, unpackLE_evs, xr_mul_len, hu,
+    F25519_n, e1, l1, l2]
+
 theorem x25519M_evsF (kb ud : List UInt32) (hu : ud.length = 8) :
-    (x25519M kb ud : Rec _).evs = x25519EvsF := by
-  unfold x25519M ofPlain toPlain
-  obtain ⟨e1, l1, l2⟩ := ladderM_evs kb (fmul F25519 ud (litRow F25519.r2) : Rec _).val (xr_mul_len _ _)
-  simp only [Rec.bind_evs', Rec.bind_val', Rec.pure_evs', Rec.pure_val', fmul_evs, fpow_evs,
-    unpackLE_evs, xr_mul_len, hu, F25519_n, e1, l1, l2, List.append_nil, x25519EvsF, List.append_assoc]
+    (x25519M kb ud : Rec _).evs = x25519EvsF :=
+  x25519End_evs (ladderM kb) _ (F25519.p - 2) (ladderM_evs kb) ud hu
 
 /-- **The trace of X25519 does not depend on the scalar or the u-coordinate**: for every scalar
 word list and every 8-digit u-coordinate it is `x25519Evs`, the trace of an all-zero input. -/

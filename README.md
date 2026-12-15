@@ -378,7 +378,9 @@ and the licence; every Lean file is under `SRC/LEAN`, in three layers that impor
 `LeanTLSMath` uses Mathlib and is proof-only: no CODE module imports it, so the binaries never
 link Mathlib. The tools: `SRC/TOOLS/specs_csv.py` generates [specs.csv](specs.csv), the list of
 primary specs shown on veriapps.org (`--check` fails if it is stale);
-`SRC/TOOLS/check_layers.py` checks the one-way imports; `SRC/TEST/run.sh` runs both (with
+`SRC/TOOLS/make_challenge.py` generates the VeriApps Challenge in `SRC/LEAN/SPEC`, the same specs as
+claims for Lean's Comparator, and the Lake project `SRC/LEAN/lakefile.toml` it is checked in;
+`SRC/TOOLS/check_layers.py` checks the one-way imports; `SRC/TEST/run.sh` runs all three (with
 `--lean`, also the build and the axiom audit `SRC/packaging/check_axioms.py`).
 [veriapps-build.toml](veriapps-build.toml) says how VeriLib builds a release, offline.
 

@@ -1,13 +1,12 @@
-# The Lake project VeriLib certifies (SRC/LEAN, where SPEC/Challenge.lean is). It is the
-# repository root's lakefile.toml with the same libraries, executables and Mathlib, and srcDirs
-# relative to this folder (CODE, SPECS, PROOFS); keep the two in step. Releases and CI build the
-# root project; this one is what VeriLib's certificate worker builds and Lean's Comparator checks.
-# The Challenge (SPEC/Challenge.lean, SPEC/Challenge/) is part of no library.
+# Generated from the root lakefile.toml by SRC/TOOLS/make_challenge.py; do not edit.
+# The Lake project VeriLib certifies (SRC/LEAN, where SPEC/Challenge.lean is): the same libraries,
+# executables and Mathlib, with srcDirs relative to this folder. Releases and CI build the root
+# project. The Challenge (SPEC/Challenge.lean, SPEC/Challenge/) is part of no library.
 
 name = "leantls"
 version = "0.3.0"
 # Libraries only. VeriLib's analysis loads the default targets into one environment, and the two
-# executables both define `main`: build them with `lake build tlsget lbrowse`.
+# executables each define `main`: build them with `lake build tlsget lbrowse tlsserve`.
 defaultTargets = ["LeanTLS", "LeanBrowse", "LeanTLSSpec", "LeanTLSProofs", "LeanTLSMath"]
 
 # The VeriApps layout (see AGENTS.md). Every Lean file is under SRC/LEAN, in one of three layers:
@@ -104,6 +103,12 @@ name = "lbrowse"
 srcDir = "CODE"
 root = "LBrowse"
 
+# Minimal HTTPS server, for interoperability testing: tlsserve [-n N] CERT KEY [PORT]
+[[lean_exe]]
+name = "tlsserve"
+srcDir = "CODE"
+root = "TlsServe"
+
 # ---------------------------------------------------------------- SPECS
 # Imports only CODE (and itself).
 [[lean_lib]]
@@ -158,6 +163,7 @@ globs = [
   "LeanTLS.Spec.IOModel",
   "LeanTLS.Spec.IOPaths",
   "LeanTLS.Spec.Kernel",
+  "LeanTLS.Spec.KernelEval",
   "LeanTLS.Spec.KeysProps",
   "LeanTLS.Spec.Native",
   "LeanTLS.Spec.PemProps",

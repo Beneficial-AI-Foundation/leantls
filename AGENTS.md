@@ -31,6 +31,13 @@
   reader could not tell apart.
 - specs.csv at the root is generated: `python3 SRC/TOOLS/specs_csv.py --output specs.csv`, and
   `--check` (run by `sh SRC/TEST/run.sh`) fails if it is stale. Never edit it by hand.
+- The VeriApps Challenge (`SRC/LEAN/SPEC/`) and the Lake project around it (`SRC/LEAN/lakefile.toml`,
+  `lake-manifest.json`, `lean-toolchain`) are generated too: after changing a primary spec or the
+  root lakefile run `python3 SRC/TOOLS/make_challenge.py`.
+- VeriLib checks the Challenge with about 15 GB of memory, half of it taken by Mathlib's files, and
+  several Lean processes at once. Keep every proof module under about 1.5 GB: split a `decide +kernel`
+  over many hash or cipher blocks into lemmas with literal results (`LeanTLS.Spec.Server`), or
+  evaluate with `LeanTLS.Spec.KernelEval`.
 - Never weaken a statement to make it provable; never describe a guarantee as proved without a
   checked proof; no `sorry`, no new `axiom`; `native_decide` only in the existing known-answer
   tests. Every spec in specs.csv may use only the axioms propext, Classical.choice, Quot.sound:

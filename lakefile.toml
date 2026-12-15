@@ -158,6 +158,7 @@ globs = [
   "LeanTLS.Spec.IOModel",
   "LeanTLS.Spec.IOPaths",
   "LeanTLS.Spec.Kernel",
+  "LeanTLS.Spec.KernelEval",
   "LeanTLS.Spec.KeysProps",
   "LeanTLS.Spec.Native",
   "LeanTLS.Spec.PemProps",
