@@ -3,7 +3,7 @@
 - Layout: the Lake project is the repository root (`lakefile.toml`); every Lean file is under
   `SRC/LEAN`, in CODE (implementation), SPECS (statements) and PROOFS (proofs). CODE imports
   only CODE; SPECS imports CODE and SPECS; PROOFS imports anything. `python3 SRC/TOOLS/check_layers.py`
-  checks this. The executables `tlsget` and `lbrowse` are built from CODE alone.
+  checks this. The executables `tlsget`, `lbrowse` and `tlsserve` are built from CODE alone.
 - Module names do not follow the folders: `SRC/LEAN/PROOFS/LeanTLS/Spec/IOModel.lean` is still
   `LeanTLS.Spec.IOModel`, so downstream `import`s keep working. Each library in `lakefile.toml`
   lists its modules by name (`globs`), and no module may belong to two libraries: when you add,
@@ -35,7 +35,7 @@
   checked proof; no `sorry`, no new `axiom`; `native_decide` only in the existing known-answer
   tests. Every spec in specs.csv may use only the axioms propext, Classical.choice, Quot.sound:
   `python3 SRC/packaging/check_axioms.py specs.csv LeanTLSSpec LeanTLSProofs LeanTLSSpec LeanTLSProofs`.
-- Build: `lake build` (all libraries: every proof and spec) and `lake build tlsget lbrowse` (the
+- Build: `lake build` (all libraries: every proof and spec) and `lake build tlsget lbrowse tlsserve` (the
   programs). `sh SRC/TEST/run.sh --lean` runs the build, the checks and the axiom audit.
 - veriapps-build.toml builds offline from pinned `[[source]]` files only (no URLs, no downloads);
   `SRC/packaging/deps.txt` is the same list for the build scripts. When `lake-manifest.json`
