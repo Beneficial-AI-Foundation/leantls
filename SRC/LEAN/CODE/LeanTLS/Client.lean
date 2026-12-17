@@ -5,6 +5,7 @@ import LeanTLS.KeySchedule
 import LeanTLS.X25519
 import LeanTLS.CT.P256
 import LeanTLS.X509
+import LeanTLS.Keychain
 import Std.Time
 /-!
 # TLS 1.3 client connection (IO)
@@ -1129,21 +1130,40 @@ def tcpConnect (host : String) (port : UInt16) : IO TCP.Socket.Client := do
 structure TrustStore where
   roots : List X509.Cert
 
-/-- Load roots from `$SSL_CERT_FILE` or the usual system bundle locations: the first file that
-exists and holds at least one usable certificate. A file that is not valid strict PEM
-(`X509.pemCertsE`) is an error, not skipped; certificates that `X509.parse` refuses are left
-out (they could not be used as anchors). -/
-def TrustStore.load : IO TrustStore := do
-  let candidates := ((← IO.getEnv "SSL_CERT_FILE").toList) ++
-    ["/etc/ssl/cert.pem", "/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt",
-     "/etc/ssl/ca-bundle.pem", "/usr/local/etc/openssl/cert.pem", "/opt/homebrew/etc/openssl@3/cert.pem"]
-  for f in candidates do
+/-- The roots among DER certificates: those that `X509.parse` refuses are left out (they could not
+be used as anchors). -/
+def TrustStore.ofDer (ders : List ByteArray) : TrustStore :=
+  { roots := ders.filterMap fun d => (X509.parse d).toOption }
+
+/-- Load roots from the first of `files` that exists and holds at least one usable certificate. A
+file that is not valid strict PEM (`X509.pemCertsE`) is an error, not skipped. -/
+def TrustStore.fromFiles (files : List String) : IO (Option TrustStore) := do
+  for f in files do
     if ← System.FilePath.pathExists f then
       let ders ← match X509.pemCertsE (← IO.FS.readFile f) with
         | .ok ds => pure ds
         | .error e => throw <| IO.userError s!"TLS: {f}: {e}"
-      let roots := ders.filterMap (fun d => (X509.parse d).toOption)
-      unless roots.isEmpty do return { roots }
+      let store := TrustStore.ofDer ders
+      unless store.roots.isEmpty do return some store
+  return none
+
+/-- Load the trusted roots: from `$SSL_CERT_FILE` if it names a file with a usable certificate;
+otherwise on macOS the roots the system trusts (`Keychain.systemRoots`), and elsewhere, or if this
+macOS has no such keychain, the first of the usual bundle files. If the macOS roots or trust
+settings cannot be read that is an error: the bundle file would ignore the roots that the user
+distrusts. -/
+def TrustStore.load : IO TrustStore := do
+  if let some store ← TrustStore.fromFiles (← IO.getEnv "SSL_CERT_FILE").toList then return store
+  if System.Platform.isOSX && (← Keychain.rootsPath.pathExists) then
+    let ders ← try Keychain.systemRoots catch e =>
+      throw <| IO.userError s!"TLS: cannot read the macOS system roots (set SSL_CERT_FILE to use a PEM file): {e}"
+    let store := TrustStore.ofDer ders
+    unless store.roots.isEmpty do return store
+    throw <| IO.userError "TLS: no trusted macOS system roots found (set SSL_CERT_FILE to use a PEM file)"
+  if let some store ← TrustStore.fromFiles
+    ["/etc/ssl/cert.pem", "/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt",
+     "/etc/ssl/ca-bundle.pem", "/usr/local/etc/openssl/cert.pem", "/opt/homebrew/etc/openssl@3/cert.pem"]
+    then return store
   throw <| IO.userError "TLS: no system root certificates found (set SSL_CERT_FILE)"
 
 def unixNow : IO Int := return (← Std.Time.Timestamp.now).toSecondsSinceUnixEpoch.val

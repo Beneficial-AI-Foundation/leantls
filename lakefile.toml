@@ -54,6 +54,7 @@ globs = [
   "LeanTLS.HKDF",
   "LeanTLS.IP",
   "LeanTLS.KeySchedule",
+  "LeanTLS.Keychain",
   "LeanTLS.Leak",
   "LeanTLS.Messages",
   "LeanTLS.Pem",
