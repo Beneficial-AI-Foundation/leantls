@@ -39,6 +39,7 @@ import LeanTLS.Der.Props
 import LeanTLS.Der.Spec
 import LeanTLS.Der.X509Decode
 import LeanTLS.Der.X509Spec
+import LeanTLS.Keychain
 import LeanTLS.Leak
 import LeanTLS.Pem
 /-!

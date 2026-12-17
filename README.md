@@ -51,9 +51,13 @@ the proofs on a remote Linux machine and only compile locally, see
 
 ### Root certificates
 
-LeanTLS reads trusted roots from `$SSL_CERT_FILE` if it is set. Otherwise it uses the first system
-bundle it finds: `/etc/ssl/cert.pem` (macOS), `/etc/ssl/certs/ca-certificates.crt` (Debian,
-Ubuntu) or `/etc/pki/tls/certs/ca-bundle.crt` (Fedora, RHEL).
+LeanTLS reads trusted roots from the PEM file `$SSL_CERT_FILE` if it is set. Otherwise:
+
+- **macOS**: the roots that macOS itself trusts, read with Apple's `security` tool from the
+  `SystemRootCertificates` keychain. A root marked "Never Trust" in Keychain Access is not used.
+  Roots you added to a keychain yourself are not read: put them in a file and set `SSL_CERT_FILE`.
+- **Linux**: the first system bundle it finds, such as `/etc/ssl/certs/ca-certificates.crt` (Debian,
+  Ubuntu) or `/etc/pki/tls/certs/ca-bundle.crt` (Fedora, RHEL).
 
 ## Use the browser: `lbrowse`
 
