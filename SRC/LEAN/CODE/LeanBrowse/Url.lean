@@ -486,14 +486,22 @@ def lower (s : String) : String := s.map Char.toLower
 def dropPrefixCI (s pre : String) : Option String :=
   if lower (s.take pre.length).toString == pre then some (s.drop pre.length).toString else none
 
-/-- Parse an absolute `http(s)://` URL. A bare `host/path` is treated as https. -/
+/-- The text before any `/`, `?` or `#` is `host:port` with a port of digits, as in `localhost:8443`. -/
+def isHostPort (s : String) : Bool :=
+  match ((((((s.splitOn "#").headD "").splitOn "/").headD "").splitOn "?").headD "").splitOn ":" with
+  | [h, p] => !h.isEmpty && !p.isEmpty && p.all Char.isDigit
+  | _ => false
+
+/-- Parse an absolute `http(s)://` URL. A bare `host/path` or `host:port/path` (a port of digits) is
+treated as https. Other text with a `:` and no `.` (`javascript:alert(1)`, `mailto:a@b`, `about:blank`)
+is refused; `word:digits` (`tel:911`) reads as a host and a port. -/
 def parseUrl (s : String) : Option Url := do
   let s := s.trimAscii.toString
   let (scheme, rest) ←
     match dropPrefixCI s "https://", dropPrefixCI s "http://" with
     | some r, _ => some ("https", r)
     | _, some r => some ("http", r)
-    | none, none => if s.contains ':' && !(s.contains '.') then none else some ("https", s)
+    | none, none => if s.contains ':' && !(s.contains '.') && !isHostPort s then none else some ("https", s)
   let rest := (rest.splitOn "#").headD ""
   let authEnd := rest.toList.findIdx (fun c => c == '/' || c == '?')
   let auth := (rest.take authEnd).toString

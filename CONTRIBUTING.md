@@ -21,7 +21,7 @@ curl https://elan.lean-lang.org/elan-init.sh -sSf | sh
 You also need a C toolchain (LeanTLS compiles to native code through C); the one
 Lean ships with is enough. LeanTLS builds on **macOS and Linux** only — it uses
 `Std.Async` sockets, DNS and the system certificate bundle, and there is no Windows
-support (and no AES-GCM).
+support.
 
 ## Building
 

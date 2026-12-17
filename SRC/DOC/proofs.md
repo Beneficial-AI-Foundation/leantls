@@ -42,6 +42,7 @@ are in [`rfc9846-coverage.md`](rfc9846-coverage.md).
 | HTTP/1.1 client | `Http.lean` | https over LeanTLS, plain http over TCP, Content-Length/chunked framing, read loop (`readLoopStep`), redirects |
 | HTML → text | `Html.lean` | total tokenizer (no `partial`) and renderer, numbered links |
 | Terminal output | `Term.lean`, `Screen.lean` | sanitized `Doc` segments, plain and SGR-colour output |
+| Command line of tlsget and lbrowse | `LeanBrowse/Cli.lean` | version string, DNS name length limits, plain words for common connection errors |
 | Browser specs | `LeanBrowse/Spec/Examples.lean` | concrete cases (`native_decide`) |
 
 `LeanBrowse` uses only LeanTLS's public API. The two are separate libraries in one Lake package, so
