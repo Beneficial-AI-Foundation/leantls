@@ -63,6 +63,7 @@ lbrowse https://en.wikipedia.org/wiki/Lean_(proof_assistant)
 lbrowse news.ycombinator.com              # https:// is assumed
 lbrowse --dump https://lean-lang.org      # print the page and its links, then exit
 lbrowse --insecure https://localhost:8443 # skip certificate checks (testing only)
+lbrowse --help                            # options and keys; --version prints the version
 ```
 
 Every page starts with a status line. It shows 🔒 and the chain length when the certificate was
@@ -101,6 +102,7 @@ tlsget example.com                        # GET / and print the raw HTTP respons
 tlsget github.com /about                  # another path
 tlsget localhost / 8443                   # another port
 tlsget --insecure localhost / 8443        # skip certificate checks
+tlsget --help                             # usage; --version prints the version
 ```
 
 The connection summary goes to stderr, for example
@@ -113,7 +115,7 @@ complete.
 |---|---|
 | 0 | the server ended with close_notify; everything it sent was printed |
 | 1 | error: connection, handshake or certificate failure, or a TLS error (bad record MAC, alert, ...) after the bytes printed |
-| 2 | usage error, invalid host name or port |
+| 2 | usage error: unknown option, a URL instead of a host name, invalid host name or port |
 | 3 | the server closed TCP without close_notify (RFC 9846 §6.1). The bytes printed may be the whole response or a truncated one; tlsget cannot tell. `www.google.com` ends this way. Use `lbrowse`, which decides by HTTP framing |
 
 ## Use LeanTLS as a library

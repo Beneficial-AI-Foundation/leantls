@@ -5,3 +5,4 @@ import LeanBrowse.ChunkedBytes
 import LeanBrowse.Html
 import LeanBrowse.Http
 import LeanBrowse.Screen
+import LeanBrowse.Cli

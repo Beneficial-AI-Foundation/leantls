@@ -84,6 +84,7 @@ globs = [
   "LeanBrowse",
   "LeanBrowse.Chunked",
   "LeanBrowse.ChunkedBytes",
+  "LeanBrowse.Cli",
   "LeanBrowse.Html",
   "LeanBrowse.Http",
   "LeanBrowse.Screen",

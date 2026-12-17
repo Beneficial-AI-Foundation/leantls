@@ -35,7 +35,7 @@ partial def loop (cfg : TlsConfig) (stdin : IO.FS.Stream) (hist : List View) (v 
         emit ([nl] ++ bannerDoc v' ++ linesDoc v' 0 pageLen)
         loop cfg stdin (v :: hist) v' pageLen pageLen
       catch e =>
-        emit (errorDoc (toString e))
+        emit (errorDoc (Cli.explain none (toString e)))
         loop cfg stdin hist v pos pageLen
   if cmd.isEmpty then
     if more then emit (linesDoc v pos pageLen); loop cfg stdin hist v (pos + pageLen) pageLen
@@ -59,10 +59,33 @@ partial def loop (cfg : TlsConfig) (stdin : IO.FS.Stream) (hist : List View) (v 
       | none => emit (Term.line .plain s!"  no link [{n}]"); loop cfg stdin hist v pos pageLen
     | none => go (parseUrl cmd)
 
+def usage : String := "usage: lbrowse [--dump] [--insecure] [URL]   (lbrowse --help for more)"
+
+/-- What `lbrowse --help` prints. -/
+def usageLines : List String := [
+  "usage: lbrowse [--dump] [--insecure] [URL]",
+  "A terminal web browser on LeanTLS. URL defaults to https://example.com/; without a scheme",
+  "https:// is assumed (lbrowse news.ycombinator.com, lbrowse localhost:8443).",
+  "  --dump      print the page and its links, then exit",
+  "  --insecure  do not check the server's certificate (testing only)",
+  "  --help      show this help",
+  "  --version   show the version",
+  "  --          end of options: the URL follows",
+  "Keys: " ++ helpText]
+
 def main (args : List String) : IO UInt32 := do
-  let dump := args.contains "--dump"
-  let insecure := args.contains "--insecure"
-  let args := args.filter (fun a => a != "--dump" && a != "--insecure")
+  -- Options come before `--`; what follows it is the URL even if it starts with `-`.
+  let (opts, after) := args.span (· != "--")
+  if opts.contains "--help" || opts.contains "-h" then
+    emit (usageLines.flatMap (Term.line .plain)); return 0
+  if opts.contains "--version" then
+    emit (Term.line .plain s!"lbrowse {Cli.version} (LeanTLS)"); return 0
+  let dump := opts.contains "--dump"
+  let insecure := opts.contains "--insecure"
+  let named := opts.filter (fun a => a != "--dump" && a != "--insecure")
+  if let some o := named.find? (·.startsWith "-") then
+    emitErr (Term.line .plain s!"lbrowse: unknown option: {o}" ++ Term.line .plain usage); return 2
+  let args := named ++ after.drop 1
   let start := args.headD "https://example.com/"
   let some u := parseUrl start | emitErr (Term.line .plain s!"bad URL: {start}"); return 2
   try
@@ -76,5 +99,5 @@ def main (args : List String) : IO UInt32 := do
     loop cfg (← IO.getStdin) [] v 40 40
     return 0
   catch e =>
-    emitErr (Term.line .plain s!"lbrowse: {e}")
+    emitErr (Term.line .plain s!"lbrowse: {Cli.explain none (toString e)}")
     return 1
