@@ -29,6 +29,20 @@ separate test suite.
 
 ## Install
 
+### The Mac download
+
+On a Mac: `lbrowse` and `tlsget` are Terminal programs, not apps. Double-clicking one in Finder
+does not work: macOS says it cannot be opened or is "not an app", even though it is signed with an
+Apple Developer ID and notarized by Apple. Open Terminal and run it by its path, for example
+
+```sh
+/Volumes/LeanTLS/LeanTLS/bin/lbrowse lean-lang.org
+```
+
+from the opened disk image, or copy the folder to your home folder first
+(`ditto /Volumes/LeanTLS/LeanTLS ~/LeanTLS`). The disk image has a `READ ME FIRST.txt` with these
+steps.
+
 ### From source (macOS or Linux)
 
 You need [elan](https://github.com/leanprover/elan), the Lean toolchain manager. The repository
